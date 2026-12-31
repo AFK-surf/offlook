@@ -347,6 +347,14 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         self.last_undo_toast_id.v = None
       }
     }
+    .SendFailed(draft_id, err) => {
+      match self.take_pending_send(draft_id) {
+        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.is_reply, thread_id=rec.thread_id)
+        None => ()
+      }
+      let msg = if err.trim() != "" { "发送失败：" + err } else { "发送失败，草稿已保留" }
+      let _ = self.notices.show(fn() { msg }, kind=desktop_ui::ToastKind::Danger, ms=5000.0, id="offlook-error")
+    }
     .Toast(msg) => {
       if msg.trim() != "" {
         let _ = self.notices.show(fn() { msg }, ms=3000.0, id="offlook-toast")

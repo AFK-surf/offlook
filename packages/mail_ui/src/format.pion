@@ -400,7 +400,8 @@ fn strip_one_quote_prefix(line : String) -> String {
   }
 }
 
-///| Counts remote images and tracking pixels from `body_html` (pure string scan, zero IO).
+///| Counts external remote images (`http://`, `https://`, or `//`) and tracking pixels
+///| from `body_html` (pure string scan, zero IO; never flags local `cid:` inline images).
 pub fn remote_image_counts(msg : mail_core::Message) -> (Int, Int) {
   match msg.body_html {
     None => (0, 0)
@@ -410,11 +411,48 @@ pub fn remote_image_counts(msg : mail_core::Message) -> (Int, Int) {
       if imgs > 0 || pixels > 0 {
         (imgs, pixels)
       } else {
-        let raw_imgs = count_occurrences(html, "<img ")
-        (raw_imgs, 0)
+        let lower = ascii_lower(html)
+        let n = lower.length()
+        let mut count = 0
+        let mut pos = 0
+        while pos < n {
+          let tag = index_of_from(lower, "<img", pos)
+          if tag < 0 {
+            break
+          }
+          let close = index_of_from(lower, ">", tag + 4)
+          let end = if close >= 0 { close } else { n }
+          let snippet = lower.slice(tag, end)
+          if snippet.contains("src=\"http://") ||
+          snippet.contains("src='http://") ||
+          snippet.contains("src=\"https://") ||
+          snippet.contains("src='https://") ||
+          snippet.contains("src=\"//") ||
+          snippet.contains("src='//") {
+            count = count + 1
+          }
+          pos = end + 1
+        }
+        (count, 0)
       }
     }
   }
+}
+
+fn index_of_from(hay : String, needle : String, from : Int) -> Int {
+  let n = hay.length()
+  let m = needle.length()
+  if m == 0 || from < 0 || from + m > n {
+    return -1
+  }
+  let mut i = from
+  while i + m <= n {
+    if hay.slice(i, i + m) == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
 }
 
 ///| Collapses newlines/tabs into compact single-line preview without inserting spurious spaces

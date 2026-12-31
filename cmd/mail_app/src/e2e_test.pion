@@ -626,7 +626,7 @@ test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS R
       }
 
       // Step 7: Calendar RSVP `Accepted` -> server receives real RFC 5545 METHOD:REPLY
-      backend.handle_command(.RespondInvite("gm-1", "e2e-invite-001@example.com", .Accepted), 2500L, emit)
+      backend.handle_command(.RespondInvite(gmail_acc.id, "gm-1", "e2e-invite-001@example.com", .Accepted), 2500L, emit)
       let mut rsvp_ok = false
       gmail_sent_raws.with_lock(fn(xs : Array[String]) -> Unit {
         for raw in xs {
@@ -796,6 +796,670 @@ test "oauth client_id resolution and wire command/event round-trip" {
   // Wire command & event round-trip
   let cmd : mail_core::AppCommand = .SetAccountMuted("acc-1", true)
   assert(decode_command(encode_command(cmd)) == Some(cmd), "command wire round-trip")
+  let rsvp_cmd : mail_core::AppCommand = .RespondInvite("acc-2", "msg-1", "uid-1", .Accepted)
+  assert(decode_command(encode_command(rsvp_cmd)) == Some(rsvp_cmd), "rsvp wire round-trip")
   let ev : mail_core::AppEvent = .SendCancelled("draft-9")
   assert(decode_event(encode_event(ev)) == Some(ev), "event wire round-trip")
+  let fail_ev : mail_core::AppEvent = .SendFailed("draft-9", "smtp 400")
+  assert(decode_event(encode_event(fail_ev)) == Some(fail_ev), "send_failed wire round-trip")
+}
+
+fn r2_msg_json(id : String, subject~ : String = "") -> String {
+  let subj = if subject != "" { subject } else { "Old unread " + id }
+  "{\"id\":\"" + id + "\",\"historyId\":\"100\",\"internalDate\":\"1798761600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+  "\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[" +
+  "{\"name\":\"From\",\"value\":\"Person <" + id + "@example.org>\"}," +
+  "{\"name\":\"To\",\"value\":\"lin@example.com\"}," +
+  "{\"name\":\"Subject\",\"value\":\"" + subj + "\"}," +
+  "{\"name\":\"Message-ID\",\"value\":\"<" + id + "@example.org>\"}" +
+  "],\"body\":{\"data\":\"" + b64url("historic unread mail " + id) + "\"}}}"
+}
+
+fn r2_id_list(from : Int, to : Int) -> String {
+  let parts : Array[String] = []
+  let mut i = from
+  while i <= to {
+    parts.push("{\"id\":\"old-" + i.to_string() + "\"}")
+    i = i + 1
+  }
+  parts.join(",")
+}
+
+test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-safe pending_actions, busy undo-send, silent SelectThread, transient retry + SendFailed, remove_account notice cancel" (w : World) {
+  let root_dir = e2e_temp_dir("r2_ag")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  let trash_calls = AtomicInt::new(0)
+  let untrash_calls = AtomicInt::new(0)
+  let archive_calls = AtomicInt::new(0)
+  let set_read_calls = AtomicInt::new(0)
+  let send_calls = AtomicInt::new(0)
+  let send_mode = AtomicInt::new(0) // 0=ok, 1=500 transient, 2=400 permanent
+  let history_phase = AtomicInt::new(0)
+
+  let http_ln = tcp_listen(w, "127.0.0.1", 0)
+  let http_port = tcp_local_port(w, http_ln)
+  assert(http_ln >= 0 && http_port > 0, "http listen failed")
+  let stop_http = AtomicInt::new(0)
+  let mut test_err : Option[String] = None
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_http.load() == 0 {
+        let fd = tcp_accept(w, http_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_http.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let (method, path, body) = e2e_read_http_req(w, fd)
+        let msg_prefix = "/gmail/v1/users/me/messages/"
+        if method == "POST" && path == "/oauth/token" {
+          e2e_http_reply(
+            w,
+            fd,
+            200,
+            "{\"access_token\":\"acc-1\",\"refresh_token\":\"ref-1\",\"token_type\":\"Bearer\",\"expires_in\":360000,\"scope\":\"gmail.modify\"}",
+          )
+        } else if method == "GET" && path == "/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"lin@example.com\",\"name\":\"Lin Chen\"}")
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages?") {
+          if path.contains("pageToken=p2") {
+            e2e_http_reply(w, fd, 200, "{\"messages\":[" + r2_id_list(51, 60) + "],\"historyId\":\"100\"}")
+          } else {
+            e2e_http_reply(
+              w,
+              fd,
+              200,
+              "{\"messages\":[" + r2_id_list(1, 50) + "],\"nextPageToken\":\"p2\",\"historyId\":\"100\"}",
+            )
+          }
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/history?") {
+          if history_phase.load() == 0 {
+            e2e_http_reply(w, fd, 200, "{\"historyId\":\"100\",\"history\":[]}")
+          } else {
+            e2e_http_reply(
+              w,
+              fd,
+              200,
+              "{\"historyId\":\"200\",\"history\":[{\"messagesAdded\":[{\"message\":{\"id\":\"live-new-1\"}}]}]}",
+            )
+          }
+        } else if method == "POST" && path == "/gmail/v1/users/me/messages/send" {
+          let m = send_mode.load()
+          if m == 1 {
+            e2e_http_reply(w, fd, 500, "{\"error\":\"backend unavailable\"}")
+          } else if m == 2 {
+            e2e_http_reply(w, fd, 400, "{\"error\":\"invalid recipient\"}")
+          } else {
+            let _ = send_calls.fetch_add(1)
+            e2e_http_reply(w, fd, 200, "{\"id\":\"sent-1\"}")
+          }
+        } else if method == "POST" && path.ends_with("/untrash") {
+          let _ = untrash_calls.fetch_add(1)
+          e2e_http_reply(w, fd, 200, "{}")
+        } else if method == "POST" && path.ends_with("/trash") {
+          let _ = trash_calls.fetch_add(1)
+          e2e_http_reply(w, fd, 200, "{}")
+        } else if method == "POST" && path.contains("/modify") {
+          if body.contains("removeLabelIds") && body.contains("\"INBOX\"") {
+            let _ = archive_calls.fetch_add(1)
+          }
+          if body.contains("removeLabelIds") && body.contains("\"UNREAD\"") {
+            let _ = set_read_calls.fetch_add(1)
+          }
+          e2e_http_reply(w, fd, 200, "{}")
+        } else if method == "GET" && path.starts_with(msg_prefix) {
+          let rest = path.slice(msg_prefix.length(), path.length())
+          let q = rest.index_of("?")
+          let id = if q >= 0 { rest.slice(0, q) } else { rest }
+          e2e_http_reply(w, fd, 200, r2_msg_json(id))
+        } else {
+          e2e_http_reply(w, fd, 404, "{\"error\":\"not found\"}")
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+      let http_base = "http://127.0.0.1:" + http_port.to_string()
+
+      // ---- A. Paginated initial sync (60 msgs across 2 pages): 0 notifications, full backfill ----
+      let acc = backend.bind_oauth_account(
+        .Gmail,
+        "test-client-id",
+        "http://127.0.0.1/callback",
+        "auth-code-123",
+        "pkce-verifier-123456789012345678901234567890",
+        1300L,
+        emit,
+        token_endpoint_override=http_base + "/oauth/token",
+        profile_base_override=http_base,
+        api_base_override=http_base,
+      )?
+      let n_local = backend.snapshot(1400L).threads.length()
+      if n_local != 60 {
+        return Err("A: expected 60 threads from paginated initial sync, got " + n_local.to_string())
+      }
+      if !notifier.shown.is_empty() {
+        return Err("A: paginated initial sync must fire 0 notifications, got " + notifier.shown.length().to_string())
+      }
+      if backend.store.get_account_initial_sync_done(acc.id).unwrap_or(false) != true {
+        return Err("A: expected initial_sync_done == true after complete initial sync")
+      }
+
+      // ---- B. Trash @200s, tick @206s commits remote /trash; Cmd+Z @230s must NOT restore locally ----
+      let tid1 = match backend.store.get_message_thread_id(acc.id, "old-1") {
+        Ok(Some(t)) => t
+        _ => return Err("B: missing old-1 thread id")
+      }
+      backend.handle_command(.TrashThreads([tid1]), 200000L, emit)
+      backend.tick(206000L, emit)
+      if trash_calls.load() != 1 {
+        return Err("B: expected 1 remote /trash call after 5s, got " + trash_calls.load().to_string())
+      }
+      backend.handle_command(.TriggerUndo(None), 230000L, emit)
+      match backend.store.get_message("old-1", account_id=Some(acc.id)) {
+        Ok(Some(m)) =>
+        if m.folder != .Trash {
+          return Err("B: Cmd+Z after 5s remote commit must NOT falsely restore old-1 locally")
+        }
+        _ => return Err("B: old-1 missing")
+      }
+      if untrash_calls.load() != 0 {
+        return Err("B: unexpected /untrash call")
+      }
+
+      // ---- C. Restart inside 5s window preserves persistent pending_actions and delivers archive ----
+      let tid2 = match backend.store.get_message_thread_id(acc.id, "old-2") {
+        Ok(Some(t)) => t
+        _ => return Err("C: missing old-2 thread id")
+      }
+      let archive_before = archive_calls.load()
+      backend.handle_command(.ArchiveThreads([tid2]), 300000L, emit)
+      backend.close()
+      let notifier2 = NoticeSink::new()
+      let backend2 = AppBackend::open(data_dir, creds, notifier2, tls)?
+      backend2.tick(400000L, emit)
+      if archive_calls.load() - archive_before != 1 {
+        return Err("C: restart lost deferred remote archive (calls=" + (archive_calls.load() - archive_before).to_string() + ")")
+      }
+      match backend2.store.get_message("old-2", account_id=Some(acc.id)) {
+        Ok(Some(m)) =>
+        if m.folder != .Archive {
+          return Err("C: expected old-2 in Archive after restart")
+        }
+        _ => return Err("C: old-2 missing")
+      }
+
+      // ---- D. Undo-send handled late by busy worker cancels pending send AND does NOT undo old-3 ----
+      let tid3 = match backend2.store.get_message_thread_id(acc.id, "old-3") {
+        Ok(Some(t)) => t
+        _ => return Err("D: missing old-3 thread id")
+      }
+      backend2.handle_command(.ArchiveThreads([tid3]), 500000L, emit)
+      let draft = mail_core::DraftPayload::{
+        draft_id: "repro-draft-1",
+        account_id: acc.id,
+        to: [mail_core::Address::new("Sam", "sam@example.net")],
+        cc: [],
+        subject: "Oops",
+        body_text: "user pressed undo at +3.0s",
+        in_reply_to: None,
+        references: [],
+        ical_reply: None,
+      }
+      events.clear()
+      let sends_before = send_calls.load()
+      backend2.handle_command(.QueueSend(draft), 501000L, emit)
+      backend2.tick(502000L, emit)
+      backend2.tick(503000L, emit)
+      // Worker was busy until 506.2s, outbox row is still Pending: TriggerUndo MUST cancel it!
+      backend2.handle_command(.TriggerUndo(None), 506200L, emit)
+      backend2.tick(506300L, emit)
+      let mut got_cancelled = false
+      let mut got_committed = false
+      for ev in events {
+        if ev == .SendCancelled("repro-draft-1") {
+          got_cancelled = true
+        }
+        if ev == .SendCommitted("repro-draft-1") {
+          got_committed = true
+        }
+      }
+      if !got_cancelled || got_committed || send_calls.load() != sends_before {
+        return Err("D: late TriggerUndo failed to cancel still-pending send")
+      }
+      match backend2.store.get_message("old-3", account_id=Some(acc.id)) {
+        Ok(Some(m)) =>
+        if m.folder != .Archive {
+          return Err("D: TriggerUndo mistakenly undid unrelated archived thread old-3")
+        }
+        _ => return Err("D: old-3 missing")
+      }
+
+      // ---- E. SelectThread never writes undo_log & re-selecting read thread makes 0 remote calls ----
+      let tid4 = match backend2.store.get_message_thread_id(acc.id, "old-4") {
+        Ok(Some(t)) => t
+        _ => return Err("E: missing old-4 thread id")
+      }
+      backend2.tick(580000L, emit)
+      events.clear()
+      let sr_before = set_read_calls.load()
+      backend2.handle_command(.SelectThread(tid4), 600000L, emit)
+      for ev in events {
+        match ev {
+          .SnapshotUpdated(s) =>
+          if s.pending_undo_label is Some(_) || s.pending_undo_id is Some(_) {
+            return Err("E: SelectThread must NOT create an undo_log entry")
+          }
+          _ => ()
+        }
+      }
+      if set_read_calls.load() != sr_before + 1 {
+        return Err("E: selecting unread thread should call remote set_read once")
+      }
+      let sr_mid = set_read_calls.load()
+      backend2.handle_command(.SelectThread(tid4), 601000L, emit)
+      if set_read_calls.load() != sr_mid {
+        return Err("E2: re-selecting already-read thread must make 0 remote set_read calls")
+      }
+
+      // ---- F. Transient HTTP 500 send retries and succeeds; permanent HTTP 400 emits SendFailed ----
+      send_mode.store(1)
+      let draft2 = mail_core::DraftPayload::{ ..draft, draft_id: "repro-draft-2", subject: "Will retry" }
+      events.clear()
+      backend2.handle_command(.QueueSend(draft2), 700000L, emit)
+      backend2.tick(706000L, emit) // hits HTTP 500 -> requeued with +5s backoff
+      send_mode.store(0)
+      let sends_mid = send_calls.load()
+      backend2.tick(720000L, emit) // retry succeeds!
+      if send_calls.load() != sends_mid + 1 {
+        return Err("F: transient HTTP 500 send was not retried on recovery")
+      }
+      let mut got_retry_commit = false
+      for ev in events {
+        if ev == .SendCommitted("repro-draft-2") {
+          got_retry_commit = true
+        }
+      }
+      if !got_retry_commit {
+        return Err("F: expected SendCommitted after transient retry succeeded")
+      }
+      // Permanent 400 failure -> marks failed and emits SendFailed to restore draft in UI
+      send_mode.store(2)
+      let draft3 = mail_core::DraftPayload::{ ..draft, draft_id: "repro-draft-perm", subject: "Perm fail" }
+      events.clear()
+      backend2.handle_command(.QueueSend(draft3), 800000L, emit)
+      backend2.tick(806000L, emit)
+      let mut got_send_failed = false
+      for ev in events {
+        match ev {
+          .SendFailed(did, _) if did == "repro-draft-perm" => got_send_failed = true
+          _ => ()
+        }
+      }
+      if !got_send_failed {
+        return Err("F2: permanent HTTP 400 send must emit SendFailed(draft_id, err)")
+      }
+      send_mode.store(0)
+
+      // ---- G. Incremental sync delivers notification, remove_account cancels it ----
+      history_phase.store(1)
+      backend2.sync_all(None, 900000L, emit)
+      if notifier2.shown.length() != 1 {
+        return Err("G: expected 1 live incremental notification, got " + notifier2.shown.length().to_string())
+      }
+      let live_tag = notifier2.shown[0].tag
+      backend2.remove_account(acc.id, 950000L, emit)?
+      if !notifier2.cancelled.contains(live_tag) {
+        return Err("G: remove_account did not cancel delivered notification tag " + live_tag)
+      }
+      backend2.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, http_port, stop_http)
+  })
+
+  let _ = tcp_close(w, http_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("R2 A-G regression failed: " + e)
+    None => ()
+  }
+}
+
+test "R2 remote image /rimg/ proxy fetches raster image over loopback and rejects non-image MIME" (w : World) {
+  let png_str = "\x89PNG\r\n\x1a\nRIMG_PROXY_OK"
+  let png_bytes = png_str.to_bytes()
+  let http_ln = tcp_listen(w, "127.0.0.1", 0)
+  let http_port = tcp_local_port(w, http_ln)
+  assert(http_ln >= 0 && http_port > 0, "http listen failed")
+  let stop_http = AtomicInt::new(0)
+  let mut test_err : Option[String] = None
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_http.load() == 0 {
+        let fd = tcp_accept(w, http_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_http.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let (_, path, _) = e2e_read_http_req(w, fd)
+        if path == "/banner.png" {
+          let head = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+          png_str.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n"
+          e2e_write_all(w, fd, head)
+          e2e_write_all(w, fd, png_str)
+        } else if path == "/evil.svg" {
+          let svg = "<svg onload=alert(1)></svg>"
+          let head = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: " +
+          svg.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + svg
+          e2e_write_all(w, fd, head)
+        } else {
+          let body = "<html>not an image</html>"
+          let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+          body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+          e2e_write_all(w, fd, head)
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let base = "http://127.0.0.1:" + http_port.to_string()
+      let img_url = base + "/banner.png"
+      let msg = mail_core::Message::{
+        id: "m-rimg",
+        account_id: "acc-1",
+        folder: .Inbox,
+        message_id: "<m-rimg@example.com>",
+        in_reply_to: None,
+        references: [],
+        from: mail_core::Address::new("Maya", "maya@example.org"),
+        to: [mail_core::Address::new("Lin", "lin@example.com")],
+        cc: [],
+        subject: "Remote Banner",
+        body_text: "Banner",
+        body_html: Some("<p>Hi</p><img src=\"" + img_url + "\" width=\"600\" height=\"200\">"),
+        sent_at_ms: 1000L,
+        unread: true,
+        starred: false,
+        attachments: [],
+        invite: None,
+        ical_raw: None,
+        is_bulk: false,
+      }
+      let rimg_map : Map[String, String] = Map::new()
+      let rimg_cache : Map[String, (String, Bytes)] = Map::new()
+      let reg = fn(u : String) -> String {
+        let tok = rimg_token_for_url(u)
+        rimg_map.set(tok, u)
+        tok
+      }
+      let load = fn(tok : String) -> Option[(String, Bytes)] {
+        rimg_cache.get(tok)
+      }
+      let html_resp = serve_email_site_request(
+        "/",
+        msg,
+        true,
+        false,
+        fn(_, _, _) { None },
+        register_rimg=reg,
+        load_rimg=load,
+      )
+      if html_resp.status != 200 {
+        return Err("expected 200 for /")
+      }
+      let html_str = html_resp.body.to_string()
+      let tok = rimg_token_for_url(img_url)
+      if !html_str.contains("/rimg/" + tok) {
+        return Err("expected rewritten /rimg/<token> src in HTML: " + html_str)
+      }
+      // Fetch remote image via background proxy helper
+      let (ct, fetched) = fetch_remote_image(img_url, tls)?
+      if !is_allowed_image_mime(ct) || fetched != png_bytes {
+        return Err("fetched remote image bytes mismatch")
+      }
+      rimg_cache.set(tok, (ct, fetched))
+      let rimg_resp = serve_email_site_request(
+        "/rimg/" + tok,
+        msg,
+        true,
+        false,
+        fn(_, _, _) { None },
+        register_rimg=reg,
+        load_rimg=load,
+      )
+      if rimg_resp.status != 200 || rimg_resp.body != png_bytes {
+        return Err("expected /rimg/<token> to return 200 + PNG bytes")
+      }
+      // Reject non-image HTML and SVG XSS
+      match fetch_remote_image(base + "/not-image", tls) {
+        Ok(_) => return Err("text/html must be rejected by fetch_remote_image")
+        Err(_) => ()
+      }
+      match fetch_remote_image(base + "/evil.svg", tls) {
+        Ok(_) => return Err("image/svg+xml must be rejected by fetch_remote_image")
+        Err(_) => ()
+      }
+      Ok(())
+    }
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, http_port, stop_http)
+  })
+  let _ = tcp_close(w, http_ln)
+  match test_err {
+    Some(e) => panic("rimg proxy test failed: " + e)
+    None => ()
+  }
+}
+
+test "R2 multi-account same-ID RespondInvite isolation and single-account 401 does not block sibling sync" (w : World) {
+  let root_dir = e2e_temp_dir("r2_multi")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  let acc1_fail_401 = AtomicInt::new(0)
+  let acc2_phase = AtomicInt::new(0)
+  let acc1_sent : Mutex[Array[String]] = Mutex::new([])
+  let acc2_sent : Mutex[Array[String]] = Mutex::new([])
+
+  let http_ln = tcp_listen(w, "127.0.0.1", 0)
+  let http_port = tcp_local_port(w, http_ln)
+  assert(http_ln >= 0 && http_port > 0, "http listen failed")
+  let stop_http = AtomicInt::new(0)
+  let mut test_err : Option[String] = None
+
+  let shared_ics =
+  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Cal//EN\r\nMETHOD:REQUEST\r\n" +
+  "BEGIN:VEVENT\r\nUID:shared-evt-1@example.com\r\nDTSTART:20270201T100000Z\r\nDTEND:20270201T110000Z\r\n" +
+  "SUMMARY:Dual Account Sync\r\nORGANIZER;CN=Maya:mailto:maya@example.org\r\n" +
+  "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:two@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_http.load() == 0 {
+        let fd = tcp_accept(w, http_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_http.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let (method, path, body) = e2e_read_http_req(w, fd)
+        if method == "POST" && path == "/acc1/token" {
+          e2e_http_reply(w, fd, 200, "{\"access_token\":\"tok1\",\"refresh_token\":\"ref1\",\"token_type\":\"Bearer\",\"expires_in\":360000}")
+        } else if method == "GET" && path == "/acc1/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"one@example.com\",\"name\":\"Account One\"}")
+        } else if method == "GET" && path.starts_with("/acc1/gmail/v1/users/me/messages?") {
+          e2e_http_reply(w, fd, 200, "{\"messages\":[{\"id\":\"shared-msg-1\"}],\"historyId\":\"10\"}")
+        } else if method == "GET" && path.starts_with("/acc1/gmail/v1/users/me/history?") {
+          if acc1_fail_401.load() != 0 {
+            e2e_http_reply(w, fd, 401, "{\"error\":\"unauthorized\"}")
+          } else {
+            e2e_http_reply(w, fd, 200, "{\"historyId\":\"10\",\"history\":[]}")
+          }
+        } else if method == "GET" && path.starts_with("/acc1/gmail/v1/users/me/messages/shared-msg-1?") {
+          let m = "{\"id\":\"shared-msg-1\",\"historyId\":\"10\",\"internalDate\":\"1798761600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"multipart/mixed\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Maya <maya@example.org>\"},{\"name\":\"To\",\"value\":\"one@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Dual Account Sync\"},{\"name\":\"Message-ID\",\"value\":\"<shared-1@example.org>\"}" +
+          "],\"parts\":[{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"" + b64url("Invite") + "\"}}," +
+          "{\"mimeType\":\"text/calendar\",\"filename\":\"invite.ics\",\"body\":{\"data\":\"" + b64url(shared_ics) + "\"}}]}}"
+          e2e_http_reply(w, fd, 200, m)
+        } else if method == "POST" && path == "/acc1/gmail/v1/users/me/messages/send" {
+          acc1_sent.with_lock(fn(xs : Array[String]) -> Unit { xs.push(body) })
+          e2e_http_reply(w, fd, 200, "{\"id\":\"s1\"}")
+        } else if method == "POST" && path == "/acc2/token" {
+          e2e_http_reply(w, fd, 200, "{\"access_token\":\"tok2\",\"refresh_token\":\"ref2\",\"token_type\":\"Bearer\",\"expires_in\":360000}")
+        } else if method == "GET" && path == "/acc2/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"two@example.com\",\"name\":\"Account Two\"}")
+        } else if method == "GET" && path.starts_with("/acc2/gmail/v1/users/me/messages?") {
+          e2e_http_reply(w, fd, 200, "{\"messages\":[{\"id\":\"shared-msg-1\"}],\"historyId\":\"20\"}")
+        } else if method == "GET" && path.starts_with("/acc2/gmail/v1/users/me/history?") {
+          if acc2_phase.load() == 0 {
+            e2e_http_reply(w, fd, 200, "{\"historyId\":\"20\",\"history\":[]}")
+          } else {
+            e2e_http_reply(
+              w,
+              fd,
+              200,
+              "{\"historyId\":\"21\",\"history\":[{\"messagesAdded\":[{\"message\":{\"id\":\"acc2-fresh\"}}]}]}",
+            )
+          }
+        } else if method == "GET" && path.starts_with("/acc2/gmail/v1/users/me/messages/shared-msg-1?") {
+          let m = "{\"id\":\"shared-msg-1\",\"historyId\":\"20\",\"internalDate\":\"1798761600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"multipart/mixed\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Maya <maya@example.org>\"},{\"name\":\"To\",\"value\":\"two@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Dual Account Sync\"},{\"name\":\"Message-ID\",\"value\":\"<shared-1@example.org>\"}" +
+          "],\"parts\":[{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"" + b64url("Invite") + "\"}}," +
+          "{\"mimeType\":\"text/calendar\",\"filename\":\"invite.ics\",\"body\":{\"data\":\"" + b64url(shared_ics) + "\"}}]}}"
+          e2e_http_reply(w, fd, 200, m)
+        } else if method == "GET" && path.starts_with("/acc2/gmail/v1/users/me/messages/acc2-fresh?") {
+          e2e_http_reply(w, fd, 200, r2_msg_json("acc2-fresh", subject="Sibling Survived 401"))
+        } else if method == "POST" && path == "/acc2/gmail/v1/users/me/messages/send" {
+          acc2_sent.with_lock(fn(xs : Array[String]) -> Unit { xs.push(body) })
+          e2e_http_reply(w, fd, 200, "{\"id\":\"s2\"}")
+        } else {
+          e2e_http_reply(w, fd, 404, "{\"error\":\"not found\"}")
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let emit = fn(_ev : mail_core::AppEvent) -> Unit { () }
+      let base = "http://127.0.0.1:" + http_port.to_string()
+
+      let acc1 = backend.bind_oauth_account(
+        .Gmail,
+        "cid-1",
+        "http://127.0.0.1/callback",
+        "code-1",
+        "verifier-123456789012345678901234567890",
+        1000L,
+        emit,
+        token_endpoint_override=base + "/acc1/token",
+        profile_base_override=base + "/acc1",
+        api_base_override=base + "/acc1",
+      )?
+      let acc2 = backend.bind_oauth_account(
+        .Gmail,
+        "cid-2",
+        "http://127.0.0.1/callback",
+        "code-2",
+        "verifier-123456789012345678901234567890",
+        1100L,
+        emit,
+        token_endpoint_override=base + "/acc2/token",
+        profile_base_override=base + "/acc2",
+        api_base_override=base + "/acc2",
+      )?
+
+      // 1. Both accounts have message ID "shared-msg-1"; RespondInvite targeting acc2 MUST route ONLY to acc2!
+      backend.handle_command(
+        .RespondInvite(acc2.id, "shared-msg-1", "shared-evt-1@example.com", .Accepted),
+        2000L,
+        emit,
+      )
+      let mut n1 = 0
+      let mut n2 = 0
+      acc1_sent.with_lock(fn(xs : Array[String]) -> Unit { n1 = xs.length() })
+      acc2_sent.with_lock(fn(xs : Array[String]) -> Unit { n2 = xs.length() })
+      if n1 != 0 || n2 != 1 {
+        return Err("RespondInvite leaked across accounts: acc1_sent=" + n1.to_string() + ", acc2_sent=" + n2.to_string())
+      }
+
+      // 2. Single-account 401 on acc1 must NOT block acc2 from syncing in the same sync_all pass!
+      acc1_fail_401.store(1)
+      acc2_phase.store(1)
+      backend.sync_all(None, 3000L, emit)
+      match backend.store.get_account(acc1.id) {
+        Ok(Some(a)) =>
+        match a.status {
+          .Error(_) => ()
+          _ => return Err("expected acc1 status to be Error after 401")
+        }
+        _ => return Err("acc1 missing")
+      }
+      match backend.store.get_message("acc2-fresh", account_id=Some(acc2.id)) {
+        Ok(Some(m)) =>
+        if m.subject != "Sibling Survived 401" {
+          return Err("unexpected sibling message subject")
+        }
+        _ => return Err("sibling acc2 failed to sync when acc1 returned 401")
+      }
+      backend.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, http_port, stop_http)
+  })
+  let _ = tcp_close(w, http_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("multi-account isolation test failed: " + e)
+    None => ()
+  }
 }

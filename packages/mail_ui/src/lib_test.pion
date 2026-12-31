@@ -631,7 +631,7 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
     theme_mode=ThemeMode::Light,
     observer=fn(c) {
       match c {
-        .RespondInvite(_, _, st) => rsvp_cmds.push(st)
+        .RespondInvite(_, _, _, st) => rsvp_cmds.push(st)
         _ => ()
       }
     },

@@ -178,8 +178,10 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
 fn apply_migration_v2(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreError] {
   let ddls = [
     "ALTER TABLE accounts ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE accounts ADD COLUMN initial_sync_done INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE messages ADD COLUMN is_bulk INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE messages ADD COLUMN ical_raw TEXT;",
+    "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;",
     "CREATE TABLE IF NOT EXISTS attachments (" +
     "account_id TEXT NOT NULL, " +
     "message_id TEXT NOT NULL, " +
@@ -197,6 +199,20 @@ fn apply_migration_v2(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
     "config_json TEXT NOT NULL, " +
     "updated_at_ms INTEGER NOT NULL" +
     ");",
+    "CREATE TABLE IF NOT EXISTS pending_actions (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "undo_id INTEGER NOT NULL, " +
+    "account_id TEXT NOT NULL, " +
+    "action TEXT NOT NULL, " +
+    "remote_ids_json TEXT NOT NULL, " +
+    "execute_after_ms INTEGER NOT NULL, " +
+    "state TEXT NOT NULL, " +
+    "attempts INTEGER NOT NULL DEFAULT 0, " +
+    "last_error TEXT, " +
+    "created_at_ms INTEGER NOT NULL" +
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_pending_actions_due ON pending_actions(state, execute_after_ms ASC);",
+    "CREATE INDEX IF NOT EXISTS idx_pending_actions_undo ON pending_actions(undo_id);",
   ]
   for ddl in ddls {
     match db.exec(ddl) {

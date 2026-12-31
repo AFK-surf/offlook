@@ -902,6 +902,7 @@ pub fn http_execute(
     max_retries: 0,
     max_redirects: 0,
     request_timeout_ms: effective_timeout.to_int64(),
+    max_body_bytes: 50331648,
   }
   let client = http_client::HttpClient::new(cfg)
   let headers : Array[http_client::Header] = []
@@ -1397,15 +1398,33 @@ fn wrap_base64_76(b64 : String) -> String {
   sb.to_string()
 }
 
-fn format_mailbox_header(addr : mail_core::Address) -> String {
-  let e = addr.email.trim()
-  let n = addr.name.trim()
-  if n == "" {
-    e
-  } else {
-    let clean_name = n.replace("\"", "'")
-    "\"" + clean_name + "\" <" + e + ">"
+fn validate_no_header_crlf(s : String, field : String) -> Result[Unit, ProtoError] {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 13 || c == 10 || c == 0 {
+      return Err(ProtoError::InvalidInput("CR/LF/NUL rejected in " + field))
+    }
+    i = i + 1
   }
+  Ok(())
+}
+
+fn encode_rfc2047_subject(subj : String) -> String {
+  let mut has_non_ascii = false
+  let mut i = 0
+  while i < subj.length() {
+    let c = subj.code_unit_at(i)
+    if c >= 128 || c < 32 {
+      has_non_ascii = true
+      break
+    }
+    i = i + 1
+  }
+  if !has_non_ascii {
+    return subj
+  }
+  "=?UTF-8?B?" + base64::encode(subj.to_bytes()) + "?="
 }
 
 fn build_references_header(in_reply_to : Option[String], references : Array[String]) -> Option[String] {
@@ -1437,39 +1456,50 @@ pub fn build_draft_mime(
   message_id : String,
   now_unix_secs : Int64,
 ) -> Result[Bytes, ProtoError] {
+  let _ = validate_no_header_crlf(message_id, "Message-ID")?
+  let _ = validate_no_header_crlf(draft.subject, "Subject")?
+  match draft.in_reply_to {
+    Some(parent) => {
+      let _ = validate_no_header_crlf(parent, "In-Reply-To")?
+    }
+    None => ()
+  }
+  for r in draft.references {
+    let _ = validate_no_header_crlf(r, "References")?
+  }
   let refs_hdr = build_references_header(draft.in_reply_to, draft.references)
   match draft.ical_reply {
     Some(ics_raw) if ics_raw.trim() != "" => {
-      let _ = match email::Mailbox::new(from.name, from.email) {
+      let from_mb = match email::Mailbox::new(from.name, from.email) {
         Ok(m) => m
         Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
       }
       let to_list : Array[String] = []
       for r in draft.to {
-        let _ = match email::Mailbox::new(r.name, r.email) {
+        let mb = match email::Mailbox::new(r.name, r.email) {
           Ok(m) => m
           Err(e) => return Err(ProtoError::InvalidConfig("invalid To address: " + e.to_string()))
         }
-        to_list.push(format_mailbox_header(r))
+        to_list.push(mb.format())
       }
       let cc_list : Array[String] = []
       for r in draft.cc {
-        let _ = match email::Mailbox::new(r.name, r.email) {
+        let mb = match email::Mailbox::new(r.name, r.email) {
           Ok(m) => m
           Err(e) => return Err(ProtoError::InvalidConfig("invalid Cc address: " + e.to_string()))
         }
-        cc_list.push(format_mailbox_header(r))
+        cc_list.push(mb.format())
       }
       let boundary = "offlook-ical-" + monotonic_ms().to_string()
       let sb = StringBuilder::with_capacity(ics_raw.length() * 2 + 512)
-      sb.write_string("From: " + format_mailbox_header(from) + "\r\n")
+      sb.write_string("From: " + from_mb.format() + "\r\n")
       if !to_list.is_empty() {
         sb.write_string("To: " + to_list.join(", ") + "\r\n")
       }
       if !cc_list.is_empty() {
         sb.write_string("Cc: " + cc_list.join(", ") + "\r\n")
       }
-      sb.write_string("Subject: " + draft.subject.replace("\r", "").replace("\n", " ") + "\r\n")
+      sb.write_string("Subject: " + encode_rfc2047_subject(draft.subject) + "\r\n")
       let ts = if now_unix_secs > 0L { now_unix_secs } else { 0L }
       match email::EmailDate::from_timestamp(ts, 0) {
         Ok(d) => sb.write_string("Date: " + d.format() + "\r\n")

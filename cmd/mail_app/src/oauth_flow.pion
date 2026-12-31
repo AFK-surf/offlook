@@ -99,8 +99,8 @@ pub fn OAuthFlow::start(
 
 ///| Polls the active `BrowserLogin::back()` callback; validates `state` in constant time on return.
 ///| Returns `Ok(Some(OAuthCodeReady))` when authorization succeeded, `Ok(None)` while still waiting,
-///| or `Err(reason)` if the provider returned an error or state mismatch.
-pub fn OAuthFlow::poll(self : OAuthFlow) -> Result[Option[OAuthCodeReady], String] {
+///| or `Err((attempt_seq, reason))` if the provider returned an error or state mismatch.
+pub fn OAuthFlow::poll(self : OAuthFlow) -> Result[Option[OAuthCodeReady], (Int, String)] {
   let act = match self.active {
     Some(a) => a
     None => return Ok(None)
@@ -125,7 +125,7 @@ pub fn OAuthFlow::poll(self : OAuthFlow) -> Result[Option[OAuthCodeReady], Strin
             },
           ),
         )
-        Err(e) => Err("授权回调校验失败：" + e.to_string())
+        Err(e) => Err((act.attempt_seq, "授权回调校验失败：" + e.to_string()))
       }
     }
   }

@@ -1,7 +1,10 @@
 ///| Sandboxed HTML email rendering slot powered by Invar `ui::NativeView::site` + `mail_html`.
-///| Serves `/` (sanitized HTML with strict CSP, stripped trackers, dark mode) and `/cid/<encoded>`
-///| (inline attachments from `AttachmentCache` with on-demand provider fetch and traversal guards),
-///| and gates all external navigations through `is_allowed_external_url` -> `hostapi::open_url`.
+///| Serves:
+///| - `/` (sanitized HTML with strict HTTP + meta CSP, stripped trackers, dark mode)
+///| - `/cid/<encoded>` (inline attachments from `AttachmentCache` with on-demand fetch & traversal guards)
+///| - `/rimg/<token>` (proxied remote images fetched in background worker with no cookies & no redirects
+///|   while `NativeView::site(..., bridged=false)` keeps WebView 100% network-isolated)
+///| and gates all external navigations through `is_allowed_external_url` -> `on_open_link` (once).
 
 import "mail_core"
 import "mail_html"
@@ -11,6 +14,9 @@ import "strs"
 import "ui"
 import "url"
 import "view"
+
+pub let EMAIL_SITE_CSP : String =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; script-src 'none'; form-action 'none'"
 
 ///| Pure HTTP-like response produced for a `NativeView::site` request (also directly testable).
 #derive(Eq)
@@ -24,7 +30,24 @@ fn site_error(status : Int, msg : String) -> SiteResponse {
   SiteResponse::{ status, content_type: "text/plain; charset=utf-8", body: msg.to_bytes() }
 }
 
-///| Validates a decoded `cid:` identifier to block path traversal, slashes, control chars, or abuse.
+///| Strict raster `image/*` MIME whitelist for `/cid/` and `/rimg/` (blocks `image/svg+xml` XSS).
+pub fn is_allowed_image_mime(raw_ct : String) -> Bool {
+  let base = match strs::split_once(raw_ct, ";") {
+    Some((b, _)) => strs::to_ascii_lower(b.trim())
+    None => strs::to_ascii_lower(raw_ct.trim())
+  }
+  base == "image/png" ||
+  base == "image/jpeg" ||
+  base == "image/jpg" ||
+  base == "image/gif" ||
+  base == "image/webp" ||
+  base == "image/bmp" ||
+  base == "image/avif" ||
+  base == "image/x-icon" ||
+  base == "image/vnd.microsoft.icon"
+}
+
+///| Validates a decoded `cid:` or `/rimg/` token to block path traversal, slashes, control chars, or abuse.
 pub fn validate_cid_segment(cid : String) -> Bool {
   let n = cid.length()
   if n == 0 || n > 256 {
@@ -59,13 +82,115 @@ fn strip_path_query(path : String) -> String {
   path.slice(0, end)
 }
 
-///| Handles a single `NativeView::site` request for an email message (`/` or `/cid/<encoded>`).
+fn unescape_html_attr_amp(s : String) -> String {
+  if !s.contains("&amp;") {
+    return s
+  }
+  strs::replace_n(s, "&amp;", "&", 1024)
+}
+
+fn is_http_or_https_url(u : String) -> Bool {
+  let l = strs::to_ascii_lower(u.trim())
+  l.starts_with("https://") || l.starts_with("http://")
+}
+
+///| Rewrites remote `http://` / `https://` `<img src="...">` URLs inside sanitized HTML
+///| to same-origin `/rimg/<token>` URLs so `bridged=false` WebView loads them via our background proxy.
+pub fn rewrite_remote_images_to_proxy(
+  html : String,
+  register_rimg : (String) -> String,
+) -> String {
+  let lower = strs::to_ascii_lower(html)
+  let n = html.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut pos = 0
+  while pos < n {
+    // Find next `<img` tag.
+    let mut tag_start = -1
+    let mut scan = pos
+    while scan + 4 < n {
+      if lower.code_unit_at(scan) == 60 &&
+      lower.code_unit_at(scan + 1) == 105 &&
+      lower.code_unit_at(scan + 2) == 109 &&
+      lower.code_unit_at(scan + 3) == 103 {
+        let next_c = lower.code_unit_at(scan + 4)
+        if next_c == 32 || next_c == 9 || next_c == 10 || next_c == 13 || next_c == 47 || next_c == 62 {
+          tag_start = scan
+          break
+        }
+      }
+      scan = scan + 1
+    }
+    if tag_start < 0 {
+      sb.write_string(html.slice(pos, n))
+      break
+    }
+    sb.write_string(html.slice(pos, tag_start))
+    // Find closing `>` of this `<img ...>` tag.
+    let mut tag_end = tag_start + 4
+    while tag_end < n && html.code_unit_at(tag_end) != 62 {
+      tag_end = tag_end + 1
+    }
+    if tag_end >= n {
+      sb.write_string(html.slice(tag_start, n))
+      break
+    }
+    let tag_slice = html.slice(tag_start, tag_end + 1)
+    let tag_lower = lower.slice(tag_start, tag_end + 1)
+    // Locate `src="..."` or `src='...'` inside the tag.
+    let mut replaced = false
+    let mut k = 4
+    let tlen = tag_slice.length()
+    while k + 5 < tlen {
+      let prev = tag_lower.code_unit_at(k - 1)
+      let is_boundary = prev == 32 || prev == 9 || prev == 10 || prev == 13
+      if is_boundary &&
+      tag_lower.code_unit_at(k) == 115 &&
+      tag_lower.code_unit_at(k + 1) == 114 &&
+      tag_lower.code_unit_at(k + 2) == 99 &&
+      tag_lower.code_unit_at(k + 3) == 61 {
+        let quote = tag_slice.code_unit_at(k + 4)
+        if quote == 34 || quote == 39 {
+          let val_start = k + 5
+          let mut val_end = val_start
+          while val_end < tlen && tag_slice.code_unit_at(val_end) != quote {
+            val_end = val_end + 1
+          }
+          if val_end < tlen {
+            let raw_url = unescape_html_attr_amp(tag_slice.slice(val_start, val_end).trim())
+            if is_http_or_https_url(raw_url) {
+              let token = register_rimg(raw_url)
+              if token != "" {
+                sb.write_string(tag_slice.slice(0, val_start))
+                sb.write_string("/rimg/")
+                sb.write_string(token)
+                sb.write_string(tag_slice.slice(val_end, tlen))
+                replaced = true
+              }
+            }
+          }
+        }
+        break
+      }
+      k = k + 1
+    }
+    if !replaced {
+      sb.write_string(tag_slice)
+    }
+    pos = tag_end + 1
+  }
+  sb.to_string()
+}
+
+///| Handles a single `NativeView::site` request for an email message (`/`, `/cid/<encoded>`, `/rimg/<token>`).
 pub fn serve_email_site_request(
   raw_path : String,
   msg : mail_core::Message,
   allow_remote_images : Bool,
   is_dark : Bool,
   load_cid : (String, String, String) -> Option[(String, Bytes)],
+  register_rimg~ : (String) -> String = fn(_) { "" },
+  load_rimg~ : (String) -> Option[(String, Bytes)] = fn(_) { None },
 ) -> SiteResponse {
   if raw_path.length() == 0 || raw_path.length() > 512 {
     return site_error(400, "invalid request path length")
@@ -80,10 +205,15 @@ pub fn serve_email_site_request(
       Some(html) if html.trim() != "" => mail_html::render_html_email(html, theme, allow_remote_images)
       _ => mail_html::render_plain_text(msg.body_text, theme)
     }
+    let final_html = if allow_remote_images {
+      rewrite_remote_images_to_proxy(doc.html, register_rimg)
+    } else {
+      doc.html
+    }
     return SiteResponse::{
       status: 200,
       content_type: "text/html; charset=utf-8",
-      body: doc.html.to_bytes(),
+      body: final_html.to_bytes(),
     }
   }
   if path.starts_with("/cid/") {
@@ -94,21 +224,42 @@ pub fn serve_email_site_request(
     }
     match load_cid(msg.account_id, msg.id, decoded) {
       Some((ctype, bytes)) => {
-        let safe_ct = if ctype.trim() != "" { ctype.trim() } else { "application/octet-stream" }
+        let safe_ct = ctype.trim()
+        if !is_allowed_image_mime(safe_ct) {
+          return site_error(415, "unsupported inline image mime type")
+        }
         return SiteResponse::{ status: 200, content_type: safe_ct, body: bytes }
       }
       None => return site_error(404, "inline attachment not found")
+    }
+  }
+  if path.starts_with("/rimg/") {
+    let token = path.slice(6, path.length())
+    if !validate_cid_segment(token) {
+      return site_error(400, "invalid rimg token")
+    }
+    match load_rimg(token) {
+      Some((ctype, bytes)) => {
+        let safe_ct = ctype.trim()
+        if !is_allowed_image_mime(safe_ct) {
+          return site_error(415, "unsupported remote image mime type")
+        }
+        return SiteResponse::{ status: 200, content_type: safe_ct, body: bytes }
+      }
+      None => return site_error(404, "remote image not loaded yet")
     }
   }
   site_error(404, "not found")
 }
 
 ///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site`.
-///| Mounts once per message and reloads in place on `allow_remote_images` or theme toggle.
+///| Mounts once per message and reloads in place on `allow_remote_images`, theme, or `media_rev` updates.
 pub fn offlook_html_body_slot(
   is_dark_fn : () -> Bool,
+  media_rev_fn : () -> Int,
   load_cid : (String, String, String) -> Option[(String, Bytes)],
-  on_external_link : (String) -> Unit,
+  register_rimg : (String) -> String,
+  load_rimg : (String) -> Option[(String, Bytes)],
 ) -> mail_ui::MessageBodySlot {
   mail_ui::MessageBodySlot::new(
     fn(
@@ -121,15 +272,24 @@ pub fn offlook_html_body_slot(
         let msg = signals::untracked(msg_fn)
         let allow_img = signals::untracked(images_allowed)
         let dark = signals::untracked(is_dark_fn)
-        let resp = serve_email_site_request(req.path, msg, allow_img, dark, load_cid)
-        reply.head(
-          resp.status,
-          [
-            ("Content-Type", resp.content_type),
-            ("Cache-Control", "no-store"),
-            ("X-Content-Type-Options", "nosniff"),
-          ],
+        let resp = serve_email_site_request(
+          req.path,
+          msg,
+          allow_img,
+          dark,
+          load_cid,
+          register_rimg=register_rimg,
+          load_rimg=load_rimg,
         )
+        let headers : Array[(String, String)] = [
+          ("Content-Type", resp.content_type),
+          ("Cache-Control", "no-store"),
+          ("X-Content-Type-Options", "nosniff"),
+        ]
+        if resp.content_type.starts_with("text/html") {
+          headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
+        }
+        reply.head(resp.status, headers)
         if resp.body.length() > 0 {
           reply.chunk(resp.body)
         }
@@ -138,7 +298,6 @@ pub fn offlook_html_body_slot(
       let leave = fn(href : String) -> Unit {
         if is_allowed_external_url(href) {
           on_open_link(href)
-          on_external_link(href)
         }
       }
       let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
@@ -148,18 +307,19 @@ pub fn offlook_html_body_slot(
       .min_height(view::Live::Is(Some(360.0)))
       .height(view::Live::Is(Some(480.0)))
 
-      // Reload the sandboxed site in place when remote-image permission, theme, or body changes
-      // without tearing down the mounted NativeView.
+      // Reload the sandboxed site in place when remote-image permission, theme, body, or async
+      // `/cid/` / `/rimg/` cache revision changes without tearing down the mounted NativeView.
       parent.reacts(
         fn() {
           let m = msg_fn()
           let img = images_allowed()
           let dark = is_dark_fn()
+          let rev = media_rev_fn()
           let has_html = match m.body_html {
             Some(h) => h.length()
             None => 0
           }
-          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + has_html.to_string()
+          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + has_html.to_string() + "|" + rev.to_string()
         },
         fn(_key : String) -> Unit {
           nv.reload(bypass_cache=true)

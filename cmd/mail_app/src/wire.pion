@@ -10,11 +10,13 @@ pub enum WorkerReq {
   Command(String)
   BindImap(Int, String, String, String, String)
   BindOAuth(Int, String, String, String, String, String)
+  CancelAdd(Int)
   RemoveAccount(String)
   Tick(Int64)
   PeriodicSync(Int64)
   NoticeOpened(String)
   FetchCid(String, String, String)
+  FetchRemoteImg(String, String)
 }
 
 ///| Send-clean responses from background worker thread -> render thread.
@@ -24,6 +26,8 @@ pub enum WorkerResp {
   AddConnected(Int, String)
   AddFailed(Int, String)
   CidReady(String, String, String, String, ImmBytes)
+  RemoteImgReady(String, String, ImmBytes)
+  ClearAccountCid(String)
   NoticeShow(String, String, String, String, Bool)
   NoticeCancel(String)
   SetBadge(Int)
@@ -307,9 +311,10 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
         json::field("id", idv),
       ])
     }
-    .RespondInvite(mid, uid, st) =>
+    .RespondInvite(aid, mid, uid, st) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("rsvp")),
+      json::field("aid", json::JsonValue::JStr(aid)),
       json::field("mid", json::JsonValue::JStr(mid)),
       json::field("uid", json::JsonValue::JStr(uid)),
       json::field("st", json::JsonValue::JStr(rsvp_str(st))),
@@ -361,7 +366,7 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     }
     Some(.TriggerUndo(oid))
   } else if t == "rsvp" {
-    Some(.RespondInvite(j_str(doc, "mid"), j_str(doc, "uid"), str_rsvp(j_str(doc, "st"))))
+    Some(.RespondInvite(j_str(doc, "aid"), j_str(doc, "mid"), j_str(doc, "uid"), str_rsvp(j_str(doc, "st"))))
   } else if t == "set_muted" {
     Some(.SetAccountMuted(j_str(doc, "id"), j_bool(doc, "v")))
   } else {
@@ -669,6 +674,12 @@ pub fn encode_event(ev : mail_core::AppEvent) -> String {
       json::field("t", json::JsonValue::JStr("send_cancelled")),
       json::field("id", json::JsonValue::JStr(did)),
     ])
+    .SendFailed(did, err) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("send_failed")),
+      json::field("id", json::JsonValue::JStr(did)),
+      json::field("m", json::JsonValue::JStr(err)),
+    ])
     .Toast(msg) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("toast")),
@@ -704,6 +715,8 @@ pub fn decode_event(raw : String) -> Option[mail_core::AppEvent] {
     Some(.SendCommitted(j_str(doc, "id")))
   } else if t == "send_cancelled" {
     Some(.SendCancelled(j_str(doc, "id")))
+  } else if t == "send_failed" {
+    Some(.SendFailed(j_str(doc, "id"), j_str(doc, "m")))
   } else if t == "toast" {
     Some(.Toast(j_str(doc, "m")))
   } else if t == "error" {

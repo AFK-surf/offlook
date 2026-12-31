@@ -48,7 +48,7 @@ pub enum AppCommand {
   SetStarred(String, Bool)
   QueueSend(DraftPayload)
   TriggerUndo(Option[Int64])
-  RespondInvite(String, String, RsvpStatus)
+  RespondInvite(String, String, String, RsvpStatus)
   SetAccountMuted(String, Bool)
 }
 
@@ -58,6 +58,7 @@ pub enum AppEvent {
   SyncStatusChanged(String, SyncStatus)
   SendCommitted(String)
   SendCancelled(String)
+  SendFailed(String, String)
   Toast(String)
   ErrorRaised(String)
 }

@@ -975,6 +975,7 @@ fn show_manage_accounts_modal(state : MailUiState) -> Unit {
                 .row(view::Live::Is(true))
                 .shrink(view::Live::Is(0.0))
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .padding(view::Live::Is((0.0, 0.0, desktop_tokens::sp_6, 0.0)))
                 .gap(desktop_tokens::sp_6)
                 let _ = desktop_ui::Label(
                   mute_box,

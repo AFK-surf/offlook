@@ -2,8 +2,9 @@
 ///| Dual-thread architecture via `ui::Worker::pair`:
 ///| - Background worker thread owns `AppBackend` (SQLite WAL, Keyring, IMAP/SMTP/Gmail/Graph sync & send)
 ///| - Render thread stays 100% free of blocking disk/network IO, driving `mail_ui::mail_app_with_state`,
-///|   `ui::NativeView::site` HTML sandbox, `hostapi::browser_login` OAuth, and `hostapi::notice_*`.
+///|   `ui::NativeView::site` HTML sandbox (with `/cid/` & `/rimg/` proxy), `hostapi::browser_login`, and `hostapi::notice_*`.
 
+import "crypto"
 import "fs_ops"
 import "host"
 import "hostapi"
@@ -16,6 +17,8 @@ import "strs"
 import "thread"
 import "ui"
 import "view"
+
+let max_ram_media_entries : Int = 64
 
 fn has_demo_flag(args : Array[String]) -> Bool {
   for a in args {
@@ -107,6 +110,37 @@ fn preload_inline_cids_for_active(
   }
 }
 
+fn bounded_cache_put(
+  cache : Map[String, (String, Bytes)],
+  order : Array[String],
+  key : String,
+  entry : (String, Bytes),
+) -> Unit {
+  if !cache.contains(key) {
+    order.push(key)
+    while order.length() > max_ram_media_entries {
+      let oldest = order[0]
+      let next_order : Array[String] = []
+      let mut i = 1
+      while i < order.length() {
+        next_order.push(order[i])
+        i = i + 1
+      }
+      order.clear()
+      for k in next_order {
+        order.push(k)
+      }
+      cache.remove(oldest)
+    }
+  }
+  cache.set(key, entry)
+}
+
+fn rimg_token_for_url(raw_url : String) -> String {
+  let digest = crypto::sha256(raw_url.to_bytes())
+  hex_encode_bytes(digest)
+}
+
 fn schedule_repeating(root : view::View, ms : Double, tick : () -> Unit) -> Unit {
   let _ = ui::after(root, ms, fn() -> Unit {
     tick()
@@ -126,6 +160,8 @@ pub fn main(world : World) -> Int {
 
   let data_dir = resolve_data_dir()
   let kr_dir = hostapi::env("OFFLOOK_KEYRING_DIR").trim()
+  let google_secret = hostapi::env("OFFLOOK_GOOGLE_CLIENT_SECRET").trim()
+  let ms_secret = hostapi::env("OFFLOOK_MICROSOFT_CLIENT_SECRET").trim()
   let _ = fs_ops::mkdir_p(data_dir, mode=448)
   let (worker, ctx) : (ui::Worker[WorkerReq, WorkerResp], ui::WorkerCtx[WorkerReq, WorkerResp]) =
     ui::Worker::pair()
@@ -134,19 +170,31 @@ pub fn main(world : World) -> Int {
   // Never touches render-thread `hostapi`; relays OS notifications back via `WorkerResp`.
   let bg_dir = data_dir
   let bg_kr = kr_dir
+  let bg_google_secret = google_secret
+  let bg_ms_secret = ms_secret
   let bg_world = world
   let bg_fn = fn() -> Unit {
     let creds = open_credential_store_from_dir(bg_kr)
     let tls = mail_proto::TlsOptions::from_world(bg_world)
     let notice_bridge = NoticeSink::new()
     let last_badge : signals::Ref[Int] = signals::ref_new(-1)
-    let backend = match AppBackend::open(bg_dir, creds, notice_bridge, tls) {
+    let cancelled_add_seqs : Array[Int] = []
+    let backend = match
+    AppBackend::open(
+      bg_dir,
+      creds,
+      notice_bridge,
+      tls,
+      google_client_secret=bg_google_secret,
+      microsoft_client_secret=bg_ms_secret,
+    ) {
       Ok(b) => b
       Err(err_msg) => {
         ctx.emit(.Event(encode_event(.ErrorRaised(err_msg))))
         return
       }
     }
+    // Local-first startup: emit initial SQLite snapshot immediately before any network sync (P1-7).
     let init_now = clock_now_ms(bg_world)
     let init_snap = backend.snapshot(init_now)
     ctx.emit(.Event(encode_event(.SnapshotUpdated(init_snap))))
@@ -176,7 +224,14 @@ pub fn main(world : World) -> Int {
           }
           None => ()
         }
+        .CancelAdd(seq) =>
+        if !cancelled_add_seqs.contains(seq) {
+          cancelled_add_seqs.push(seq)
+        }
         .BindImap(seq, email, password, imap_h, smtp_h) => {
+          if cancelled_add_seqs.contains(seq) {
+            return
+          }
           reply(.AddConnecting(seq, email))
           match backend.bind_imap_account(email, password, imap_h, smtp_h, now_ms, emit_ev) {
             Ok(acc) => reply(.AddConnected(seq, acc.email))
@@ -184,6 +239,9 @@ pub fn main(world : World) -> Int {
           }
         }
         .BindOAuth(seq, kind_str, client_id, redirect_uri, code, verifier) => {
+          if cancelled_add_seqs.contains(seq) {
+            return
+          }
           reply(.AddConnecting(seq, kind_str))
           let prov = wire_to_provider(kind_str)
           match backend.bind_oauth_account(prov, client_id, redirect_uri, code, verifier, now_ms, emit_ev) {
@@ -193,7 +251,7 @@ pub fn main(world : World) -> Int {
         }
         .RemoveAccount(aid) => {
           match backend.remove_account(aid, now_ms, emit_ev) {
-            Ok(_) => ()
+            Ok(_) => reply(.ClearAccountCid(aid))
             Err(err) => emit_ev(.ErrorRaised(err))
           }
         }
@@ -206,6 +264,11 @@ pub fn main(world : World) -> Int {
         match backend.load_inline_cid(aid, mid, cid, now_ms) {
           Some((ct, bytes)) => reply(.CidReady(aid, mid, cid, ct, bytes.to_imm()))
           None => ()
+        }
+        .FetchRemoteImg(token, img_url) =>
+        match fetch_remote_image(img_url, tls) {
+          Ok((ct, bytes)) => reply(.RemoteImgReady(token, ct, bytes.to_imm()))
+          Err(_) => ()
         }
       }
       flush_worker_notices(notice_bridge, last_badge, reply)
@@ -223,7 +286,13 @@ pub fn main(world : World) -> Int {
     let snap_sig = signals::signal(mail_core::MailboxSnapshot::empty())
     let oauth_flow = OAuthFlow::new()
     let cid_ram : Map[String, (String, Bytes)] = Map::new()
-    let cid_rev = signals::signal(0)
+    let cid_order : Array[String] = []
+    let rimg_ram : Map[String, (String, Bytes)] = Map::new()
+    let rimg_order : Array[String] = []
+    let rimg_urls : Map[String, String] = Map::new()
+    let rimg_inflight : Array[String] = []
+    let media_rev = signals::signal(0)
+    let active_add_seq : signals::Ref[Int] = ui::ref_new(0)
     let state_ref : signals::Ref[Option[mail_ui::MailUiState]] = ui::ref_new(None)
 
     let cbs = mail_ui::MailAppCallbacks::{
@@ -232,6 +301,7 @@ pub fn main(world : World) -> Int {
           Some(st) => st.add_attempt_seq.v
           None => 0
         }
+        active_add_seq.v = seq
         match req.kind {
           .Imap => {
             let _ = worker.send(.BindImap(seq, req.email, req.password, req.imap_host, req.smtp_host))
@@ -248,14 +318,30 @@ pub fn main(world : World) -> Int {
         }
       }),
       on_cancel_add_account: Some(fn() -> Unit {
+        let cancelled = active_add_seq.v
+        if cancelled > 0 {
+          let _ = worker.send(.CancelAdd(cancelled))
+        }
         oauth_flow.cancel()
       }),
       on_reauth_account: Some(fn(aid : String) -> Unit {
         match state_ref.v {
           Some(st) => {
-            let _ = aid
+            let snap = st.snapshot.untracked()
             st.manage_dialog.close()
             st.open_add_account()
+            match mail_ui::find_account(snap, aid) {
+              Some(acc) =>
+              match acc.provider {
+                .Gmail => st.start_oauth(.Google)
+                .Outlook => st.start_oauth(.Microsoft)
+                .Imap => {
+                  st.imap_email_field.set(acc.email)
+                  st.add_step.set(.ImapForm)
+                }
+              }
+              None => ()
+            }
           }
           None => ()
         }
@@ -291,8 +377,27 @@ pub fn main(world : World) -> Int {
         .AddFailed(seq, err) => state.set_add_account_step(.Failed(err), attempt_seq=seq)
         .CidReady(aid, mid, cid, ct, imm_bytes) => {
           let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
-          cid_ram.set(key, (ct, imm_bytes.to_bytes()))
-          cid_rev.set(cid_rev.untracked() + 1)
+          bounded_cache_put(cid_ram, cid_order, key, (ct, imm_bytes.to_bytes()))
+          media_rev.set(media_rev.untracked() + 1)
+        }
+        .RemoteImgReady(token, ct, imm_bytes) => {
+          bounded_cache_put(rimg_ram, rimg_order, token, (ct, imm_bytes.to_bytes()))
+          media_rev.set(media_rev.untracked() + 1)
+        }
+        .ClearAccountCid(aid) => {
+          let prefix = aid + "\n"
+          let kept : Array[String] = []
+          for k in cid_order {
+            if k.starts_with(prefix) {
+              cid_ram.remove(k)
+            } else {
+              kept.push(k)
+            }
+          }
+          cid_order.clear()
+          for k in kept {
+            cid_order.push(k)
+          }
         }
         .NoticeShow(tag, title, body, opens, silent) =>
         host_show_notice(tag, title, body, opens, silent=silent)
@@ -324,7 +429,7 @@ pub fn main(world : World) -> Int {
             )
           }
           Ok(None) => ()
-          Err(err_msg) => state.set_add_account_step(.Failed(err_msg))
+          Err((seq, err_msg)) => state.set_add_account_step(.Failed(err_msg), attempt_seq=seq)
         }
       }
     })
@@ -336,10 +441,8 @@ pub fn main(world : World) -> Int {
     })
 
     let body_slot = offlook_html_body_slot(
-      fn() {
-        let _ = cid_rev.get()
-        state.is_dark()
-      },
+      fn() { state.is_dark() },
+      fn() { media_rev.get() },
       fn(aid : String, mid : String, cid : String) -> Option[(String, Bytes)] {
         let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
         match cid_ram.get(key) {
@@ -350,8 +453,26 @@ pub fn main(world : World) -> Int {
           }
         }
       },
-      fn(href : String) -> Unit {
-        let _ = host_open_external_url(href)
+      fn(img_url : String) -> String {
+        let tok = rimg_token_for_url(img_url)
+        rimg_urls.set(tok, img_url)
+        tok
+      },
+      fn(token : String) -> Option[(String, Bytes)] {
+        match rimg_ram.get(token) {
+          Some(hit) => Some(hit)
+          None => {
+            match rimg_urls.get(token) {
+              Some(img_url) =>
+              if !rimg_inflight.contains(token) {
+                rimg_inflight.push(token)
+                let _ = worker.send(.FetchRemoteImg(token, img_url))
+              }
+              None => ()
+            }
+            None
+          }
+        }
       },
     )
 

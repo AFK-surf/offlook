@@ -125,18 +125,7 @@ fn graph_msg2_json() -> json::JsonValue {
         ]),
       ]),
     ),
-    json::field(
-      "attachments",
-      json::JsonValue::JArr([
-        json::JsonValue::JObj([
-          json::field("id", json::JsonValue::JStr("gatt-1")),
-          json::field("name", json::JsonValue::JStr("checklist.md")),
-          json::field("contentType", json::JsonValue::JStr("text/markdown")),
-          json::field("size", json::JsonValue::JInt(1024L)),
-          json::field("isInline", json::JsonValue::JBool(false)),
-        ]),
-      ]),
-    ),
+    json::field("hasAttachments", json::JsonValue::JBool(true)),
   ])
 }
 
@@ -165,6 +154,37 @@ fn serve_graph_stub(
         let prefer = http::header(req, "prefer").unwrap_or("")
         let resp = if auth != "Bearer graph-tok-1" {
           stub_http_json(401, "{\"error\":{\"code\":\"InvalidAuthenticationToken\"}}")
+        } else if req.method == "GET" && req.path == "/me/messages/g-2/attachments" {
+          let ics_b64 = base64::encode(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:graph-ics-1@example.org\r\nDTSTART:20270120T090000Z\r\nDTEND:20270120T100000Z\r\nSUMMARY:Graph Sync\r\nORGANIZER:mailto:maya@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".to_bytes(),
+          )
+          stub_http_json(
+            200,
+            json::stringify(
+              json::JsonValue::JObj([
+                json::field(
+                  "value",
+                  json::JsonValue::JArr([
+                    json::JsonValue::JObj([
+                      json::field("id", json::JsonValue::JStr("gatt-1")),
+                      json::field("name", json::JsonValue::JStr("checklist.md")),
+                      json::field("contentType", json::JsonValue::JStr("text/markdown")),
+                      json::field("size", json::JsonValue::JInt(1024L)),
+                      json::field("isInline", json::JsonValue::JBool(false)),
+                    ]),
+                    json::JsonValue::JObj([
+                      json::field("id", json::JsonValue::JStr("gatt-ics")),
+                      json::field("name", json::JsonValue::JStr("invite.ics")),
+                      json::field("contentType", json::JsonValue::JStr("text/calendar")),
+                      json::field("size", json::JsonValue::JInt(220L)),
+                      json::field("isInline", json::JsonValue::JBool(false)),
+                      json::field("contentBytes", json::JsonValue::JStr(ics_b64)),
+                    ]),
+                  ]),
+                ),
+              ]),
+            ),
+          )
         } else if req.method == "GET" && req.path == "/me/mailFolders/inbox/messages/delta" {
           let q = http::parse_query(req.query)
           if q.get("$skiptoken").unwrap_or("") == "page2" {
@@ -314,8 +334,10 @@ test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, mo
       check_ok(g2.starred, "g2 flagged -> starred")?
       check_eq_str(g2.in_reply_to.unwrap_or(""), "<g1@example.org>", "g2 in_reply_to")?
       check_eq_int(g2.references.length(), 2, "g2 references count")?
-      check_eq_int(g2.attachments.length(), 1, "g2 attachment count")?
+      check_eq_int(g2.attachments.length(), 2, "g2 attachment count via /attachments")?
       check_eq_str(g2.attachments[0].filename, "checklist.md", "g2 attachment filename")?
+      check_eq_str(g2.attachments[1].filename, "invite.ics", "g2 ics attachment filename")?
+      check_ok(g2.ical_raw.unwrap_or("").contains("UID:graph-ics-1@example.org"), "g2 ical_raw extracted from /attachments")?
       check_ok(g2.body_html.unwrap_or("").contains("准备就绪"), "g2 html body")?
 
       let expected_delta = base_url + "/me/mailFolders/inbox/messages/delta?$deltatoken=dt-200"
@@ -471,4 +493,65 @@ test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, mo
     parsed.text_body().unwrap_or("").contains("Looks good — ship it!"),
     "Graph MIME body",
   )
+}
+
+test "build_draft_mime ical_reply rejects CRLF header injection and RFC 2047 encodes UTF-8 Subject" {
+  let from = mail_core::Address::new("Lin Chen", "lin@example.com")
+  let to = [mail_core::Address::new("Maya", "maya@example.org")]
+  let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n"
+
+  let bad_irt = mail_core::DraftPayload::{
+    draft_id: "d-bad-1",
+    account_id: "acc-1",
+    to,
+    cc: [],
+    subject: "Accepted",
+    body_text: "ok",
+    in_reply_to: Some("<ok@example.com>\r\nBcc: evil@example.com"),
+    references: [],
+    ical_reply: Some(ics),
+  }
+  expect_test(
+    build_draft_mime(from, bad_irt, "<mid@example.com>", 1798761600L) is Err(ProtoError::InvalidInput(_)),
+    "CRLF in In-Reply-To rejected",
+  )
+
+  let bad_subj = mail_core::DraftPayload::{
+    ..bad_irt,
+    in_reply_to: None,
+    subject: "Accepted\r\nBcc: evil@example.com",
+  }
+  expect_test(
+    build_draft_mime(from, bad_subj, "<mid@example.com>", 1798761600L) is Err(ProtoError::InvalidInput(_)),
+    "CRLF in Subject rejected",
+  )
+
+  let bad_refs = mail_core::DraftPayload::{
+    ..bad_irt,
+    in_reply_to: None,
+    references: ["<r1@example.com>\r\nBcc: evil@example.com"],
+  }
+  expect_test(
+    build_draft_mime(from, bad_refs, "<mid@example.com>", 1798761600L) is Err(ProtoError::InvalidInput(_)),
+    "CRLF in References rejected",
+  )
+
+  let ok_cjk = mail_core::DraftPayload::{
+    draft_id: "d-ok-cjk",
+    account_id: "acc-1",
+    to,
+    cc: [],
+    subject: "已接受: 架构评审会议",
+    body_text: "已接受日程邀请",
+    in_reply_to: Some("<inv@example.org>"),
+    references: ["<inv@example.org>"],
+    ical_reply: Some(ics),
+  }
+  let raw = match build_draft_mime(from, ok_cjk, "<mid-cjk@example.com>", 1798761600L) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("expected valid CJK ical_reply MIME, got: " + e.to_string())
+  }
+  expect_test(raw.contains("Subject: =?UTF-8?B?"), "Chinese Subject uses RFC 2047 UTF-8 Base64")
+  expect_test(raw.contains("text/calendar; charset=\"utf-8\"; method=REPLY"), "contains text/calendar REPLY part")
+  expect_test(!raw.contains("Bcc:"), "no injected Bcc header")
 }

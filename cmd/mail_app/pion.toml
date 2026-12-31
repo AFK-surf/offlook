@@ -19,6 +19,7 @@ signals = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a4
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/ui" }
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/view" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.3", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.15", subdir = "packages/crypto" }
 email = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "email-v0.1.9", subdir = "packages/email" }
 http_client = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http_client-v0.1.2", subdir = "packages/http_client" }
 strs = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "strs-v0.1.2", subdir = "packages/strs" }

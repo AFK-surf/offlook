@@ -1318,10 +1318,10 @@ pub fn build_demo_state(
           _ => ()
         }
       }
-      .RespondInvite(msg_id, uid, status) => {
+      .RespondInvite(aid, msg_id, uid, status) => {
         let updated : Array[mail_core::Message] = []
         for m in messages_ref.v {
-          if m.id == msg_id {
+          if m.account_id == aid && m.id == msg_id {
             match m.invite {
               Some(inv) if inv.uid == uid => {
                 updated.push(mail_core::Message::{ ..m, invite: Some(mail_core::CalendarInvite::{ ..inv, status }) })

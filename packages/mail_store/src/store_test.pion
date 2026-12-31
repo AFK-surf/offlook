@@ -1339,3 +1339,77 @@ test "v2 migration: account mute, inline cid lookup, is_bulk, ical_raw, account_
   let _ = store.close()
   cleanup_temp_dir(dir)
 }
+
+test "v1 to v2 upgrade preserves legacy inline cid lookup via attachments_json fallback" {
+  let dir = make_temp_dir("v1_to_v2")
+  let db_path = dir + "/legacy.db"
+  // Create a genuine v1 schema database using `apply_migration_v1` with a pre-existing account and
+  // message having `attachments_json` (no rows in v2 `attachments` table).
+  let db = match sqlite::Db::open(db_path) {
+    Ok(d) => d
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("sqlite open failed: " + map_sql_err(e).message())
+    }
+  }
+  match schema_version(db) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = db.close()
+      cleanup_temp_dir(dir)
+      panic("schema_version failed: " + e.message())
+    }
+  }
+  match apply_migration_v1(db, 100L) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = db.close()
+      cleanup_temp_dir(dir)
+      panic("apply_migration_v1 failed: " + e.message())
+    }
+  }
+  let v1_seed =
+  "INSERT INTO accounts(id, display_name, email, provider, status_kind, updated_at_ms) " +
+  "VALUES ('acc-leg', 'Legacy', 'legacy@example.com', 'gmail', 'idle', 100);" +
+  "INSERT INTO messages(id, account_id, thread_id, folder, message_id, references_json, " +
+  "from_name, from_email, to_json, cc_json, subject, body_text, sent_at_ms, unread, starred, " +
+  "attachments_json, updated_at_ms) " +
+  "VALUES ('m-leg', 'acc-leg', 'acc-leg:leg@example.com', 'inbox', '<leg@example.com>', '[]', " +
+  "'Lin', 'lin@example.com', '[]', '[]', 'Legacy Inline', 'Body', 1000, 1, 0, " +
+  "'[{\"id\":\"att-leg-1\",\"filename\":\"logo.png\",\"content_type\":\"image/png\",\"size_bytes\":12,\"inline\":true,\"content_id\":\"<Legacy-Cid@Example.com>\"}]', 100);"
+  match db.exec(v1_seed) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = db.close()
+      cleanup_temp_dir(dir)
+      panic("v1 seed sql failed: " + map_sql_err(e).message())
+    }
+  }
+  let _ = db.close()
+
+  // Open via MailStore::open -> upgrades v1 -> v2 in place.
+  let store = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("upgrade v1->v2 failed: " + e.message())
+    }
+  }
+  match store.find_inline_attachment("acc-leg", "m-leg", "legacy-cid@example.com") {
+    Ok(Some(att)) => {
+      assert(att.id == "att-leg-1")
+      assert(att.content_type == "image/png")
+    }
+    _ => {
+      let _ = store.close()
+      cleanup_temp_dir(dir)
+      panic("expected find_inline_attachment fallback to find legacy cid after v1->v2 upgrade")
+    }
+  }
+  // Also confirm new v2 columns work cleanly on upgraded DB.
+  assert(store.get_account_initial_sync_done("acc-leg") == Ok(false))
+  assert(store.set_account_initial_sync_done("acc-leg", true, now_ms=200L) == Ok(()))
+  assert(store.get_account_initial_sync_done("acc-leg") == Ok(true))
+  let _ = store.close()
+  cleanup_temp_dir(dir)
+}
