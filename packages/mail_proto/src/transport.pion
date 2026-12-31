@@ -736,7 +736,8 @@ pub fn StreamConn::read_line(
 }
 
 ///| Reads exactly `count` bytes in O(N) time by collecting chunks before a single final copy,
-///| enforcing `MAX_LITERAL_BYTES` (32 MiB) and preserving any trailing bytes in `self.rbuf`.
+///| using an idle timeout that resets on each chunk received, enforcing `MAX_LITERAL_BYTES` (32 MiB),
+///| and preserving any trailing bytes in `self.rbuf`.
 pub fn StreamConn::read_exact(
   self : StreamConn,
   count : Int,
@@ -770,7 +771,7 @@ pub fn StreamConn::read_exact(
     self.rbuf = Bytes::new(0)
     self.rpos = 0
   }
-  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let mut deadline = monotonic_ms() + timeout_ms.to_int64()
   while collected < count {
     let rem = (deadline - monotonic_ms()).to_int()
     if rem <= 0 {
@@ -784,6 +785,8 @@ pub fn StreamConn::read_exact(
         ),
       )
     }
+    // Reset idle deadline whenever forward progress is made from the network.
+    deadline = monotonic_ms() + timeout_ms.to_int64()
     let need = count - collected
     let cur_avail = self.rbuf.length() - self.rpos
     if cur_avail <= need {
@@ -808,6 +811,59 @@ pub fn StreamConn::read_exact(
     off = off + chunk.length()
   }
   Ok(out)
+}
+
+///| Reads and discards exactly `count` bytes in O(1) memory using an idle timeout that resets
+///| on each chunk received, preserving any trailing bytes in `self.rbuf`.
+pub fn StreamConn::discard_exact(
+  self : StreamConn,
+  count : Int,
+  timeout_ms : Int,
+) -> Result[Unit, ProtoError] {
+  if count <= 0 {
+    return Ok(())
+  }
+  let mut remaining = count
+  let avail = self.rbuf.length() - self.rpos
+  if avail > 0 {
+    if avail >= remaining {
+      self.rpos = self.rpos + remaining
+      if self.rpos >= self.rbuf.length() {
+        self.rbuf = Bytes::new(0)
+        self.rpos = 0
+      }
+      return Ok(())
+    }
+    remaining = remaining - avail
+    self.rbuf = Bytes::new(0)
+    self.rpos = 0
+  }
+  let mut deadline = monotonic_ms() + timeout_ms.to_int64()
+  while remaining > 0 {
+    let rem = (deadline - monotonic_ms()).to_int()
+    if rem <= 0 {
+      return Err(ProtoError::Transport("discard_exact timed out"))
+    }
+    let added = self.fill_buffer(rem)?
+    if added == 0 {
+      return Err(
+        ProtoError::Transport(
+          "unexpected EOF in discard_exact: " + remaining.to_string() + " bytes remaining",
+        ),
+      )
+    }
+    deadline = monotonic_ms() + timeout_ms.to_int64()
+    let cur_avail = self.rbuf.length() - self.rpos
+    if cur_avail <= remaining {
+      remaining = remaining - cur_avail
+      self.rbuf = Bytes::new(0)
+      self.rpos = 0
+    } else {
+      self.rpos = self.rpos + remaining
+      remaining = 0
+    }
+  }
+  Ok(())
 }
 
 ///| Closes the connection cleanly (idempotent).

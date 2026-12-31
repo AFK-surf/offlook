@@ -181,9 +181,9 @@ fn handle_imap_conn(
         "* 2 EXISTS\r\n* OK [UIDVALIDITY " + uv.to_string() + "] UIDs valid\r\n" +
         tag + " OK [READ-WRITE] SELECT completed\r\n",
       )
-    } else if upper == "UID SEARCH ALL" {
+    } else if upper == "UID SEARCH UNDELETED" {
       let _ = stub_write_all(w, fd, "* SEARCH 10 11\r\n" + tag + " OK UID SEARCH completed\r\n")
-    } else if upper.starts_with("UID SEARCH UID ") {
+    } else if upper.starts_with("UID SEARCH UNDELETED UID ") {
       let _ = stub_write_all(w, fd, "* SEARCH\r\n" + tag + " OK UID SEARCH completed\r\n")
     } else if upper.starts_with("UID FETCH ") {
       // Simulate RFC 3501 side effect: fetching `RFC822` or non-PEEK `BODY[]` sets `\Seen` on server!
@@ -410,6 +410,7 @@ test "imap4rev1 wire-level BODY.PEEK[], UIDVALIDITY reset/guard, safe MOVE/UIDPL
   let cmds = drain_channel(cmds_ch)
   let mut saw_id = false
   let mut saw_body_peek = false
+  let mut saw_undeleted_search = false
   let mut saw_xoauth2 = false
   let mut saw_move_trash = false
   let mut saw_copy_trash = false
@@ -421,6 +422,9 @@ test "imap4rev1 wire-level BODY.PEEK[], UIDVALIDITY reset/guard, safe MOVE/UIDPL
     }
     if c.contains("BODY.PEEK[]") {
       saw_body_peek = true
+    }
+    if c.starts_with("UID SEARCH UNDELETED") {
+      saw_undeleted_search = true
     }
     if c.starts_with("AUTHENTICATE XOAUTH2 ") {
       saw_xoauth2 = true
@@ -440,6 +444,7 @@ test "imap4rev1 wire-level BODY.PEEK[], UIDVALIDITY reset/guard, safe MOVE/UIDPL
   }
   expect_test(saw_id, "expected RFC 2971 ID command before SELECT")
   expect_test(saw_body_peek, "expected BODY.PEEK[] in UID FETCH")
+  expect_test(saw_undeleted_search, "expected UID SEARCH UNDELETED")
   expect_test(saw_xoauth2, "expected IMAP AUTHENTICATE XOAUTH2")
   expect_test(saw_move_trash, "expected UID MOVE 11 \"Trash\"")
   expect_test(saw_copy_trash, "expected UID COPY fallback when MOVE absent")
@@ -796,4 +801,118 @@ test "smtp real TLS 1.3 STARTTLS loopback handshake (trusted CA succeeds, untrus
     parsed.text_body().unwrap_or("").contains("Sent over real TLS 1.3 STARTTLS!"),
     "STARTTLS body",
   )
+}
+
+fn serve_imap_oversized_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+) -> Unit {
+  let raw20 = "From: Maya <maya@example.org>\r\nTo: Lin <lin@example.com>\r\nSubject: Small First\r\nDate: Wed, 01 Jan 2025 10:00:00 +0000\r\nMessage-ID: <ov-20@example.org>\r\n\r\nHello before oversized.\r\n"
+  let big_sb = StringBuilder::new()
+  big_sb.write_string("From: Huge <huge@example.org>\r\nTo: Lin <lin@example.com>\r\nSubject: Huge Attachment\r\nDate: Wed, 01 Jan 2025 10:05:00 +0000\r\nMessage-ID: <ov-21@example.org>\r\n\r\n")
+  for _ in 0..<256 {
+    big_sb.write_string("0123456789abcdef")
+  }
+  let raw21_huge = big_sb.to_string()
+  let raw22 = "From: Alex <alex@example.net>\r\nTo: Lin <lin@example.com>\r\nSubject: Small After\r\nDate: Wed, 01 Jan 2025 10:10:00 +0000\r\nMessage-ID: <ov-22@example.net>\r\n\r\nHello after oversized!\r\n"
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let reader = StubLineReader::new(fd)
+    let _ = stub_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1] Offlook Oversized Test IMAP\r\n")
+    while true {
+      let line = match reader.read_line(w) {
+        Some(l) => l
+        None => break
+      }
+      let trimmed = line.trim()
+      if trimmed == "" {
+        continue
+      }
+      let (tag, rest) = match strs::split_once(trimmed, " ") {
+        Some((t, r)) => (t, r.trim())
+        None => break
+      }
+      let upper = strs::to_ascii_upper(rest)
+      if upper.starts_with("LOGIN ") {
+        let _ = stub_write_all(w, fd, tag + " OK [CAPABILITY IMAP4rev1] LOGIN ok\r\n")
+      } else if upper.starts_with("SELECT ") {
+        let _ = stub_write_all(w, fd, "* 3 EXISTS\r\n* OK [UIDVALIDITY 999] ok\r\n" + tag + " OK SELECT ok\r\n")
+      } else if upper == "UID SEARCH UNDELETED" {
+        let _ = stub_write_all(w, fd, "* SEARCH 20 21 22\r\n" + tag + " OK SEARCH ok\r\n")
+      } else if upper.starts_with("UID FETCH ") {
+        let f20 = "* 1 FETCH (UID 20 FLAGS () BODY[] {" + raw20.length().to_string() + "}\r\n" + raw20 + ")\r\n"
+        let f21 = "* 2 FETCH (UID 21 FLAGS () BODY[] {" + raw21_huge.length().to_string() + "}\r\n" + raw21_huge + ")\r\n"
+        let f22 = "* 3 FETCH (UID 22 FLAGS (\\Seen) BODY[] {" + raw22.length().to_string() + "}\r\n" + raw22 + ")\r\n"
+        let _ = stub_write_all(w, fd, f20 + f21 + f22 + tag + " OK FETCH ok\r\n")
+      } else if upper == "LOGOUT" {
+        let _ = stub_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT ok\r\n")
+        break
+      } else {
+        let _ = stub_write_all(w, fd, tag + " BAD unknown\r\n")
+      }
+    }
+    let _ = tcp_close(w, fd)
+  }
+}
+
+test "imap4rev1 skips oversized literal via discard_exact without stalling cursor" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_imap_oversized_stub(w, listener, stop)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let endpoints = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::Plain,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::Plain,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-ov",
+      "lin@example.com",
+      endpoints,
+      ImapSmtpAuth::Password("lin@example.com", "pw"),
+      tls,
+      max_literal_bytes=512,
+    )
+    let provider = ImapSmtpProvider::new(cfg)
+
+    test_res = (fn() -> Result[Unit, String] {
+      let b = match provider.sync_delta(None, 50) {
+        Ok(batch) => batch
+        Err(e) => return Err("oversized sync_delta must skip, not error: " + e.to_string())
+      }
+      check_eq_int(b.messages.length(), 2, "kept UID 20 and UID 22, skipped oversized UID 21")?
+      check_eq_str(b.messages[0].id, "imap:999:20", "first message UID 20")?
+      check_eq_str(b.messages[0].subject, "Small First", "first message subject")?
+      check_eq_str(b.messages[1].id, "imap:999:22", "second message UID 22 intact after discard")?
+      check_eq_str(b.messages[1].subject, "Small After", "second message subject")?
+      check_ok(
+        b.next_cursor == Some(mail_core::SyncCursor::ImapUid(pack_imap_cursor(999L, 22L))),
+        "cursor advanced cleanly past oversized UID 21 to UID 22",
+      )?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
 }

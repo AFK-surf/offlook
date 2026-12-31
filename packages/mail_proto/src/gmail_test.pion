@@ -203,19 +203,27 @@ fn serve_gmail_stub(
           let q = http::parse_query(req.query)
           let start_hid = q.get("startHistoryId").unwrap_or("")
           let pt = q.get("pageToken").unwrap_or("")
+          let mr = q.get("maxResults").unwrap_or("")
           if start_hid == "1001" && pt == "" {
             msg1_unread = false
-            let _ = actions_ch.send("HISTORY:1001:p1")
+            let _ = actions_ch.send("HISTORY:1001:p1:max=" + mr)
             // Multi-page history: page 1 returns nextPageToken + latest historyId 1008; page 2 holds msg-4 + deletion!
             stub_http_json(
               200,
               "{\"historyId\":\"1008\",\"nextPageToken\":\"hist-p2\",\"history\":[{\"id\":\"1003\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-3\"}}],\"labelsRemoved\":[{\"message\":{\"id\":\"msg-1\"},\"labelIds\":[\"UNREAD\"]}]}]}",
             )
           } else if start_hid == "1001" && pt == "hist-p2" {
-            let _ = actions_ch.send("HISTORY:1001:p2")
+            let _ = actions_ch.send("HISTORY:1001:p2:max=" + mr)
             stub_http_json(
               200,
               "{\"historyId\":\"1008\",\"history\":[{\"id\":\"1007\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-4\"}}],\"messagesDeleted\":[{\"message\":{\"id\":\"msg-2\"}}]}]}",
+            )
+          } else if start_hid == "overflow-1" {
+            let _ = actions_ch.send("HISTORY_OVERFLOW:" + pt)
+            // Always returns another pageToken to trigger max_history_pages self-healing fallback.
+            stub_http_json(
+              200,
+              "{\"historyId\":\"9999\",\"nextPageToken\":\"still-more\",\"history\":[]}",
             )
           } else {
             let _ = actions_ch.send("HISTORY_404:" + start_hid)
@@ -366,6 +374,53 @@ test "gmail rest multi-page list & history sync, 404 full_reset, remote_id valid
         "404 fallback cursor restored",
       )?
 
+      // 3b. History pagination exceeding max_history_pages automatically self-heals via full_reset=true!
+      let small_cap_cfg = GmailConfig::new(
+        "acc-gmail",
+        "lin@example.com",
+        "gmail-tok-1",
+        tls,
+        account_name="Lin",
+        base_url=base_url,
+        max_history_pages=2,
+      )
+      let small_cap_provider = GmailProvider::new(small_cap_cfg)
+      let b_over = match small_cap_provider.sync_delta(Some(mail_core::SyncCursor::GmailHistory("overflow-1")), 25) {
+        Ok(b) => b
+        Err(e) => return Err("history overflow self-heal failed: " + e.to_string())
+      }
+      check_ok(b_over.full_reset, "history overflow MUST set full_reset=true")?
+      check_eq_int(b_over.messages.length(), 2, "history overflow refetched full list")?
+      check_ok(
+        b_over.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "history overflow restored plain historyId cursor",
+      )?
+
+      // 3c. Resumable multi-batch full sync (limit=1 per call): batch 1 returns encoded page cursor
+      //     with has_more=true; batch 2 resumes pageToken and settles on plain GmailHistory("1001")!
+      let r1 = match provider.sync_delta(None, 1) {
+        Ok(b) => b
+        Err(e) => return Err("resumable full sync batch 1 failed: " + e.to_string())
+      }
+      check_eq_int(r1.messages.length(), 1, "resumable batch 1 count")?
+      check_eq_str(r1.messages[0].id, "msg-1", "resumable batch 1 msg-1")?
+      check_ok(r1.has_more, "resumable batch 1 MUST report has_more=true")?
+      check_ok(
+        r1.next_cursor == Some(mail_core::SyncCursor::GmailHistory("full:1001|page:list-p2")),
+        "resumable batch 1 encodes full cursor with pageToken",
+      )?
+      let r2 = match provider.sync_delta(r1.next_cursor, 1) {
+        Ok(b) => b
+        Err(e) => return Err("resumable full sync batch 2 failed: " + e.to_string())
+      }
+      check_eq_int(r2.messages.length(), 1, "resumable batch 2 count")?
+      check_eq_str(r2.messages[0].id, "msg-2", "resumable batch 2 msg-2")?
+      check_ok(!r2.has_more, "resumable batch 2 drained all pages")?
+      check_ok(
+        r2.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "resumable batch 2 settles on plain GmailHistory cursor",
+      )?
+
       // 4. Label modify & trash actions
       match provider.archive_message("msg-1") {
         Ok(_) => ()
@@ -415,10 +470,10 @@ test "gmail rest multi-page list & history sync, 404 full_reset, remote_id valid
   let mut saw_archive = false
   let mut saw_trash = false
   for a in actions {
-    if a == "HISTORY:1001:p1" {
+    if a == "HISTORY:1001:p1:max=500" {
       saw_hist_p1 = true
     }
-    if a == "HISTORY:1001:p2" {
+    if a == "HISTORY:1001:p2:max=500" {
       saw_hist_p2 = true
     }
     if a == "HISTORY_404:expired-99" {

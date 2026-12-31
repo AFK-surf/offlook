@@ -20,6 +20,7 @@ pub struct GmailConfig {
   pub access_token : String
   pub base_url : String
   pub timeout_ms : Int
+  pub max_history_pages : Int
   pub tls : TlsOptions
 }
 
@@ -32,6 +33,7 @@ pub fn GmailConfig::new(
   account_name~ : String = "",
   base_url~ : String = GMAIL_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+  max_history_pages~ : Int = GMAIL_MAX_PAGES,
 ) -> GmailConfig {
   GmailConfig::{
     account_id,
@@ -40,6 +42,7 @@ pub fn GmailConfig::new(
     access_token,
     base_url: strs::trim_suffix(base_url, "/"),
     timeout_ms,
+    max_history_pages,
     tls,
   }
 }
@@ -413,15 +416,39 @@ fn GmailProvider::gmail_fetch_message(
 
 let GMAIL_MAX_PAGES : Int = 64
 
+fn encode_gmail_full_cursor(best_hid : Option[String], next_page_token : String) -> String {
+  "full:" + best_hid.unwrap_or("") + "|page:" + next_page_token
+}
+
+fn parse_gmail_full_cursor(raw : String) -> Option[(Option[String], String)] {
+  if !raw.starts_with("full:") {
+    return None
+  }
+  let rest = raw.slice(5, raw.length())
+  let (hid_part, page_part) = match strs::split_once(rest, "|page:") {
+    Some(p) => p
+    None => return None
+  }
+  let tok = page_part.trim()
+  if tok == "" {
+    return None
+  }
+  let hid = if hid_part.trim() != "" { Some(hid_part.trim()) } else { None }
+  Some((hid, tok))
+}
+
 fn GmailProvider::gmail_full_sync(
   self : GmailProvider,
   max_results : Int,
   full_reset : Bool,
+  resume_hid : Option[String],
+  resume_page_token : Option[String],
 ) -> Result[SyncBatch, ProtoError] {
   let limit = if max_results > 0 { max_results } else { 50 }
   let messages : Array[mail_core::Message] = []
-  let mut best_hid : Option[String] = None
-  let mut page_token : Option[String] = None
+  let mut best_hid : Option[String] = resume_hid
+  let mut page_token : Option[String] = resume_page_token
+  let mut pending_next_token : Option[String] = None
   let mut has_more = false
   let mut page = 0
   while page < GMAIL_MAX_PAGES && messages.length() < limit {
@@ -485,25 +512,32 @@ fn GmailProvider::gmail_full_sync(
     }
     if skipped_due_to_limit {
       has_more = true
+      pending_next_token = next_tok
       break
     }
     match next_tok {
       Some(nt) => {
         if messages.length() >= limit || page >= GMAIL_MAX_PAGES {
           has_more = true
+          pending_next_token = Some(nt)
           break
         }
         page_token = Some(nt)
       }
       None => {
         has_more = false
+        pending_next_token = None
         break
       }
     }
   }
-  let next_cursor = match best_hid {
-    Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
-    None => None
+  let next_cursor = match pending_next_token {
+    Some(nt) => Some(mail_core::SyncCursor::GmailHistory(encode_gmail_full_cursor(best_hid, nt)))
+    None =>
+    match best_hid {
+      Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
+      None => None
+    }
   }
   Ok(SyncBatch::{ messages, deleted_ids: [], next_cursor, has_more, full_reset })
 }
@@ -543,24 +577,34 @@ fn collect_history_msg_ids(
   }
 }
 
-///| Syncs Gmail messages from `cursor` (`None` -> full initial sync; `GmailHistory` -> incremental
-///| history sync draining all `nextPageToken` pages before advancing `historyId`, and automatically
-///| falling back to full resync with `full_reset = true` on HTTP `404` expired historyId).
+///| Syncs Gmail messages from `cursor` (`None` -> full initial sync; `"full:<hid>|page:<tok>"` ->
+///| resumable multi-batch full sync; plain `GmailHistory` -> incremental history sync draining all
+///| `nextPageToken` pages before advancing `historyId`, automatically falling back to full resync
+///| with `full_reset = true` on HTTP `404` or when history pagination exceeds `max_history_pages`).
 pub fn GmailProvider::sync_delta(
   self : GmailProvider,
   cursor : Option[mail_core::SyncCursor],
   max_results : Int,
 ) -> Result[SyncBatch, ProtoError] {
   let start_hid = match cursor {
-    Some(mail_core::SyncCursor::GmailHistory(h)) =>
-    if h.trim() != "" {
-      h.trim()
-    } else {
-      return self.gmail_full_sync(max_results, false)
+    Some(mail_core::SyncCursor::GmailHistory(h)) => {
+      let trimmed = h.trim()
+      if trimmed == "" {
+        return self.gmail_full_sync(max_results, false, None, None)
+      }
+      match parse_gmail_full_cursor(trimmed) {
+        Some((resume_hid, resume_tok)) =>
+        return self.gmail_full_sync(max_results, false, resume_hid, Some(resume_tok))
+        None => trimmed
+      }
     }
-    _ => return self.gmail_full_sync(max_results, false)
+    _ => return self.gmail_full_sync(max_results, false, None, None)
   }
-  let limit = if max_results > 0 { max_results } else { 50 }
+  let max_hist_pages = if self.config.max_history_pages > 0 {
+    self.config.max_history_pages
+  } else {
+    GMAIL_MAX_PAGES
+  }
   let mut best_hid : Option[String] = Some(start_hid)
   let changed_ids : Array[String] = []
   let changed_seen : Map[String, Bool] = Map::new()
@@ -569,11 +613,11 @@ pub fn GmailProvider::sync_delta(
   let mut page_token : Option[String] = None
   let mut completed_all_pages = false
   let mut page = 0
-  while page < GMAIL_MAX_PAGES {
+  while page < max_hist_pages {
     page = page + 1
     let qp = url::QueryParams::new()
     qp.append("startHistoryId", start_hid)
-    qp.append("maxResults", limit.to_string())
+    qp.append("maxResults", "500")
     match page_token {
       Some(tok) => qp.append("pageToken", tok)
       None => ()
@@ -582,7 +626,7 @@ pub fn GmailProvider::sync_delta(
     let resp = self.gmail_request("GET", path, "")?
     if resp.status == 404 {
       // Expired historyId -> safely fall back to full resync and signal `full_reset = true`.
-      return self.gmail_full_sync(max_results, true)
+      return self.gmail_full_sync(max_results, true, None, None)
     }
     if resp.status < 200 || resp.status >= 300 {
       return Err(ProtoError::Http(resp.status, resp.body.to_string()))
@@ -627,12 +671,8 @@ pub fn GmailProvider::sync_delta(
     }
   }
   if !completed_all_pages {
-    return Err(
-      ProtoError::Protocol(
-        "gmail history pagination exceeded " + GMAIL_MAX_PAGES.to_string() +
-        " pages; refusing to advance historyId prematurely",
-      ),
-    )
+    // History pagination exceeded safety cap -> self-heal via full resync (`full_reset = true`).
+    return self.gmail_full_sync(max_results, true, None, None)
   }
   let messages : Array[mail_core::Message] = []
   for mid in changed_ids {

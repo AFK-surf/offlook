@@ -115,6 +115,20 @@ test "parse_authorization_response validates state in constant time and surfaces
   )
   expect_test(bad_state is Err(ProtoError::Auth(_)), "mismatched state must return Auth error")
 
+  // Forged error callback with wrong state MUST be rejected for state mismatch before reading `error`.
+  let forged_err = parse_authorization_response(
+    "http://127.0.0.1:41234/cb?error=access_denied&state=wrong-state",
+    "st-secret-123",
+  )
+  match forged_err {
+    Err(ProtoError::Auth(msg)) =>
+    expect_test(
+      msg.contains("state mismatch") && !msg.contains("access_denied"),
+      "forged error must fail state check first: " + msg,
+    )
+    _ => panic("expected Auth state mismatch on forged error callback")
+  }
+
   let denied = parse_authorization_response(
     "http://127.0.0.1:41234/cb?error=access_denied&error_description=User+declined+consent&state=st-secret-123",
     "st-secret-123",
@@ -180,6 +194,15 @@ fn serve_oauth_token_stub(
         if req.path == "/redirect-trap" {
           let raw_307 = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
           let _ = stub_write_all(w, fd, raw_307)
+          let _ = tcp_close(w, fd)
+          continue
+        }
+        if req.path == "/token-503" {
+          let resp_503 = stub_http_json(
+            503,
+            "{\"error\":\"temporarily_unavailable\",\"error_description\":\"backend restarting\"}",
+          )
+          let _ = http::write_http_response_ka(w, fd, resp_503, false)
           let _ = tcp_close(w, fd)
           continue
         }
@@ -311,11 +334,18 @@ test "oauth2 pkce exchange_code, refresh-only keyring (<2560B), cold restart ref
       )?
       check_eq_i64(refreshed.expires_at_ms, t_restart + 7_200_000L, "refreshed expires_at_ms")?
 
-      // Revoked refresh token (`invalid_grant`) must map to ProtoError::Auth (triggering re-auth in UI).
+      // Revoked refresh token (`invalid_grant` on HTTP 400) must map to ProtoError::Auth.
       match refresh_token(cfg, "revoked-rt", t_restart) {
         Err(ProtoError::Auth(msg)) =>
         check_ok(msg.contains("invalid_grant"), "expected invalid_grant in Auth error: " + msg)?
         other => return Err("expected ProtoError::Auth for invalid_grant, got " + (match other { Ok(_) => "Ok"; Err(e) => e.to_string() }))
+      }
+
+      // Transient HTTP 503 (even with OAuth JSON error body) MUST stay ProtoError::Http(503, _), NOT Auth!
+      let cfg_503 = cfg.with_token_endpoint("http://127.0.0.1:" + port.to_string() + "/token-503")
+      match refresh_token(cfg_503, "ref-keep-999", t_restart) {
+        Err(ProtoError::Http(503, _)) => ()
+        other => return Err("expected ProtoError::Http(503) for transient outage, got " + (match other { Ok(_) => "Ok"; Err(e) => e.to_string() }))
       }
 
       // 307 redirect must NOT be followed (`max_redirects: 0`).
@@ -347,12 +377,13 @@ test "oauth2 pkce exchange_code, refresh-only keyring (<2560B), cold restart ref
   unwrap_test_result(test_res)
 
   let events = drain_channel(log)
-  // 1) auth code, 2) cold-restart refresh, 3) invalid_grant refresh, 4) 307 redirect trap (NOT followed!)
-  expect_test(events.length() == 4, "expected exactly 4 HTTP calls, got " + events.length().to_string())
+  // 1) auth code, 2) cold-restart refresh, 3) invalid_grant 400, 4) transient 503, 5) 307 redirect trap (NOT followed!)
+  expect_test(events.length() == 5, "expected exactly 5 HTTP calls, got " + events.length().to_string())
   expect_test(events[0].contains("grant=authorization_code"), "first call auth code")
   expect_test(events[0].contains("application/x-www-form-urlencoded"), "form-urlencoded ct")
   expect_test(events[1].contains("grant=refresh_token"), "second call refresh token")
-  expect_test(events[3].contains("/redirect-trap"), "fourth call stopped at 307 without following")
+  expect_test(events[3].contains("/token-503"), "fourth call hit transient 503")
+  expect_test(events[4].contains("/redirect-trap"), "fifth call stopped at 307 without following")
   let _ = url::EncodeSet::Component
 }
 

@@ -137,6 +137,7 @@ pub struct ImapSmtpConfig {
   pub archive_folder : String
   pub trash_folder : String
   pub timeout_ms : Int
+  pub max_literal_bytes : Int
   pub tls : TlsOptions
 }
 
@@ -152,6 +153,7 @@ pub fn ImapSmtpConfig::new(
   archive_folder~ : String = "Archive",
   trash_folder~ : String = "Trash",
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+  max_literal_bytes~ : Int = MAX_LITERAL_BYTES,
 ) -> ImapSmtpConfig {
   ImapSmtpConfig::{
     account_id,
@@ -163,6 +165,7 @@ pub fn ImapSmtpConfig::new(
     archive_folder,
     trash_folder,
     timeout_ms,
+    max_literal_bytes,
     tls,
   }
 }
@@ -708,9 +711,9 @@ pub fn ImapSmtpProvider::sync_delta(
     cursor_uid
   }
   let search_cmd = if last_uid > 0L {
-    "UID SEARCH UID " + (last_uid + 1L).to_string() + ":*"
+    "UID SEARCH UNDELETED UID " + (last_uid + 1L).to_string() + ":*"
   } else {
-    "UID SEARCH ALL"
+    "UID SEARCH UNDELETED"
   }
   let (_, search_lines) = match sess.send_cmd(search_cmd) {
     Ok(r) => r
@@ -784,13 +787,35 @@ pub fn ImapSmtpProvider::sync_delta(
     }
     match imap_parse_literal_size(line) {
       Some(lit_len) => {
-        if lit_len > MAX_LITERAL_BYTES {
-          sess.conn.close()
-          return Err(
-            ProtoError::Protocol(
-              "IMAP literal size " + lit_len.to_string() + " exceeds 32 MiB limit",
-            ),
-          )
+        let max_lit = if self.config.max_literal_bytes > 0 && self.config.max_literal_bytes <= MAX_LITERAL_BYTES {
+          self.config.max_literal_bytes
+        } else {
+          MAX_LITERAL_BYTES
+        }
+        if lit_len > max_lit {
+          // Stream-discard oversized literal without aborting the session or stalling `max_uid`.
+          match sess.conn.discard_exact(lit_len, sess.timeout_ms) {
+            Ok(_) => ()
+            Err(e) => {
+              sess.conn.close()
+              return Err(e)
+            }
+          }
+          let tail = match sess.conn.read_line(sess.timeout_ms) {
+            Ok(l) => l
+            Err(e) => {
+              sess.conn.close()
+              return Err(e)
+            }
+          }
+          let meta = line + " " + tail
+          let fallback_uid = if fetch_idx < take_n { found_uids[fetch_idx] } else { max_uid + 1L }
+          let uid = imap_extract_uid(meta).unwrap_or(fallback_uid)
+          fetch_idx = fetch_idx + 1
+          if uid > max_uid {
+            max_uid = uid
+          }
+          continue
         }
         let raw_msg = match sess.conn.read_exact(lit_len, sess.timeout_ms) {
           Ok(b) => b

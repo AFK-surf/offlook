@@ -95,6 +95,13 @@ pub fn parse_authorization_response(
     Err(_) => return Err(ProtoError::InvalidInput("invalid OAuth callback URL"))
   }
   let qp = parsed.query_params()
+  let got_state = match qp.get("state") {
+    Some(s) => s
+    None => return Err(ProtoError::Auth("OAuth callback missing state parameter"))
+  }
+  if !ct_eq_str(got_state, expected_state) {
+    return Err(ProtoError::Auth("OAuth callback state mismatch"))
+  }
   match qp.get("error") {
     Some(err_code) => {
       let desc = qp.get("error_description").unwrap_or("")
@@ -102,13 +109,6 @@ pub fn parse_authorization_response(
       return Err(ProtoError::Auth("OAuth authorization failed: " + msg))
     }
     None => ()
-  }
-  let got_state = match qp.get("state") {
-    Some(s) => s
-    None => return Err(ProtoError::Auth("OAuth callback missing state parameter"))
-  }
-  if !ct_eq_str(got_state, expected_state) {
-    return Err(ProtoError::Auth("OAuth callback state mismatch"))
   }
   let code = match qp.get("code") {
     Some(c) => c.trim()
@@ -398,12 +398,16 @@ fn post_token_form(
   let resp = http_execute(req, cfg.timeout_ms, cfg.tls)?
   let body = resp.body.to_string()
   if resp.status < 200 || resp.status >= 300 {
-    match parse_oauth_error_body(body) {
-      Some(msg) => return Err(ProtoError::Auth(msg))
-      None => ()
-    }
     if resp.status == 400 || resp.status == 401 {
-      return Err(ProtoError::Auth("OAuth token endpoint rejected request (HTTP " + resp.status.to_string() + "): " + body))
+      match parse_oauth_error_body(body) {
+        Some(msg) => return Err(ProtoError::Auth(msg))
+        None =>
+        return Err(
+          ProtoError::Auth(
+            "OAuth token endpoint rejected request (HTTP " + resp.status.to_string() + "): " + body,
+          ),
+        )
+      }
     }
     return Err(ProtoError::Http(resp.status, body))
   }
