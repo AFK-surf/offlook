@@ -1,39 +1,214 @@
-///| Minimal Mail UI root skeleton using Invar + invar-ui (desktop_ui).
+///| Offlook desktop mail workspace UI built on Invar + `AFK-surf/invar-ui` (`desktop_ui`).
+///| Render-thread pure: zero network/disk IO, 0-account onboarding + calm two-panel floating layout,
+///| `ui::Worker` + `AppEvent` contract, and focus-aware keyboard shortcuts.
 
 import "desktop_tokens"
 import "desktop_ui"
-import "invar_icons"
 import "mail_core"
-import "motion"
 import "signals"
 import "ui"
 import "view"
 
-///| Renders the minimal Mail workspace shell into `root`.
-pub fn app_root(root : view::View) -> Unit {
-  let _ = motion::spring(stiffness=260.0, ratio=1.0)
-  let _ = invar_icons::mail_dot()
-  let snapshot = signals::signal(mail_core::MailboxSnapshot::empty())
-  let notices = desktop_ui::SonnerHost::new()
+///| Renders the complete Offlook workspace driven by `state`.
+///| - Binds `state.worker` (if present) via `Worker::bind_in(root, ...)` and registers `ui::after` timer scheduler.
+///| - Shows the centered 0-account onboarding card when `snapshot.accounts.is_empty()`, transitioning
+///|   automatically to the two-panel workspace once the first account is connected.
+///| - Accepts an optional reactive `body_slot` (`MessageBodySlot`) for Wave 3 `NativeView::site` HTML sandboxing.
+#render_thread
+pub fn MailAppView(
+  root : view::View,
+  state : MailUiState,
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  desktop_ui::provide_words(root, fn() { desktop_ui::Words::zh() })
   desktop_tokens::provide_suite(root, fn() {
-    desktop_tokens::SuitePreset::default().with_dark(ui::system_dark())
-  })
-  let page = root
-  .fill()
-  .ground(fn() { desktop_tokens::theme(root).canvas })
-  .as_col()
-  .pad(24.0)
-  .gap(8.0)
-  let _ = page.box(fn(v) {
-    let _ = v.words("Mail").ink(fn() { desktop_tokens::theme(v).ink })
-  })
-  let _ = page.box(fn(v) {
-    let _ = v
-    .words(fn() {
-      let s = snapshot.get()
-      mail_core::folder_label(s.active_folder) + " · 0 messages"
+    let is_dark = state.is_dark()
+    desktop_tokens::SuitePreset::default()
+    .with_dark(is_dark)
+    .with_canvas_tone(if is_dark {
+      desktop_tokens::CanvasTone::OledBlack
+    } else {
+      desktop_tokens::CanvasTone::RecessedLight
     })
-    .ink(fn() { desktop_tokens::theme(v).ink2 })
   })
-  desktop_ui::Sonner(root, host=notices)
+
+  // Bind worker event pump to `root` lifecycle (exact same path for inline demo and Wave 3 pair() worker)
+  match state.worker {
+    Some(w) => w.bind_in(root, fn(ev : mail_core::AppEvent) -> Unit { state.apply_event(ev) })
+    None => ()
+  }
+  match state.on_scheduler_ready {
+    Some(wire) =>
+    wire(fn(ms : Double, f : () -> Unit) -> Unit {
+      let _ = ui::after(root, ms, f)
+    })
+    None => ()
+  }
+
+  let shell = root
+  .fill()
+  .ground(view::Live::By(fn() { desktop_tokens::theme(root).canvas }))
+  .row(view::Live::Is(true))
+  .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
+  .gap(desktop_tokens::sp_8)
+
+  shell.pick(
+    fn() { state.snapshot.get().accounts.is_empty() },
+    fn(slot : view::View, no_accounts : Bool) -> Unit {
+      if no_accounts {
+        onboarding_view(slot, state)
+      } else {
+        list_pane(slot, state)
+        read_pane(slot, state, body_slot?=body_slot)
+      }
+    },
+    at_once=true,
+    contents=true,
+  )
+
+  mount_overlays(root, state)
+
+  // Invar Rule 1.10 focus-aware keyboard dispatch via `view::Keymap` + `on_action`:
+  // - Single-key shortcuts opt out of focused text inputs automatically via `Not(In("Field"))`
+  // - Platform command chords (`⌘` on macOS, `Ctrl` on Linux/Windows) never hijack `Ctrl+K`/`Ctrl+Z` on macOS
+  let _ = root.keymap(view::Live::By(fn() { offlook_keymap(root) }))
+  let _ = root.on_action("mail.next", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.move_selection(1)
+    true
+  })
+  let _ = root.on_action("mail.prev", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.move_selection(-1)
+    true
+  })
+  let _ = root.on_action("mail.archive", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.archive_selected()
+    true
+  })
+  let _ = root.on_action("mail.reply", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.open_reply()
+    true
+  })
+  let _ = root.on_action("mail.compose", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.open_compose()
+    true
+  })
+  let _ = root.on_action("mail.search", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.focus_search()
+    true
+  })
+  let _ = root.on_action("mail.send", fn(_a : view::ActionAt) -> Bool {
+    if state.compose_dialog.is_open() {
+      submit_compose(state)
+      return true
+    }
+    if !can_run_main_shortcut(state) { return false }
+    if state.reply_open_for.untracked() is Some(_) {
+      state.send_reply()
+      return true
+    }
+    false
+  })
+  let _ = root.on_action("mail.undo", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.trigger_undo(None)
+    true
+  })
+  let _ = root.on_action("mail.escape", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    if state.reply_open_for.untracked() is Some(_) {
+      state.close_reply()
+      return true
+    }
+    if state.search_field.focused() || state.search_field.text() != "" {
+      state.clear_search()
+      return true
+    }
+    false
+  })
+}
+
+///| Convenience entry point accepting an external `Signal[MailboxSnapshot]`, `on_command`, and `MailAppCallbacks`.
+#render_thread
+pub fn mail_app_root(
+  root : view::View,
+  snapshot : signals::Signal[mail_core::MailboxSnapshot],
+  on_command : (mail_core::AppCommand) -> Unit,
+  theme_mode? : signals::Signal[ThemeMode],
+  callbacks~ : MailAppCallbacks = MailAppCallbacks::empty(),
+  body_slot? : MessageBodySlot,
+  now_ms? : () -> Int64,
+  tz_offset_min? : () -> Int,
+) -> Unit {
+  let mode_sig = theme_mode.unwrap_or(signals::signal(ThemeMode::System))
+  let state = MailUiState::new(
+    snapshot~,
+    on_command~,
+    theme_mode=mode_sig,
+    callbacks~,
+    now_ms?=now_ms,
+    tz_offset_min?=tz_offset_min,
+  )
+  MailAppView(root, state, body_slot?=body_slot)
+}
+
+///| Entry point accepting a pre-constructed external `MailUiState` directly (Wave 3 `Worker::pair` wiring).
+#render_thread
+pub fn mail_app_with_state(
+  root : view::View,
+  state : MailUiState,
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  MailAppView(root, state, body_slot?=body_slot)
+}
+
+///| Default desktop application root wired to the out-of-box interactive demo mailbox.
+#render_thread
+pub fn app_root(root : view::View) -> Unit {
+  let state = MailUiState::demo(theme_mode=ThemeMode::System)
+  MailAppView(root, state, body_slot=demo_body_slot())
+}
+
+///| Returns the platform primary command modifier (`⌘` on macOS, `Ctrl` elsewhere).
+fn platform_cmd_mod(root : view::View) -> Int {
+  if desktop_tokens::platform_now(root) == desktop_tokens::DesktopPlatform::Mac {
+    ui::mod_cmd
+  } else {
+    ui::mod_ctrl
+  }
+}
+
+///| True when main workspace shortcuts are eligible (no open menu/modal and at least one account bound).
+fn can_run_main_shortcut(state : MailUiState) -> Bool {
+  !state.scope_menu.is_up() &&
+  !state.compose_from_menu.is_up() &&
+  !state.has_modal_open() &&
+  !state.snapshot.untracked().accounts.is_empty()
+}
+
+///| Declarative focus-aware keymap for Offlook (Invar Rule 1.10).
+fn offlook_keymap(root : view::View) -> view::Keymap {
+  let cmd = platform_cmd_mod(root)
+  let not_field = view::KeyWhen::Not(view::KeyWhen::In("Field"))
+  let undo_when = view::KeyWhen::Any([not_field, view::KeyWhen::In("FieldEmpty")])
+  let nav_when = view::KeyWhen::Any([not_field, view::KeyWhen::In("MailSearch")])
+  view::Keymap::new([
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('j'), mods: 0 }], action: "mail.next", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('k'), mods: 0 }], action: "mail.prev", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_down, mods: 0 }], action: "mail.next", when: nav_when },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_up, mods: 0 }], action: "mail.prev", when: nav_when },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('e'), mods: 0 }], action: "mail.archive", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('r'), mods: 0 }], action: "mail.reply", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('c'), mods: 0 }], action: "mail.compose", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('/'), mods: 0 }], action: "mail.search", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('k'), mods: cmd }], action: "mail.search", when: view::KeyWhen::Always },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_enter, mods: cmd }], action: "mail.send", when: view::KeyWhen::Always },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('z'), mods: cmd }], action: "mail.undo", when: undo_when },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_escape, mods: 0 }], action: "mail.escape", when: view::KeyWhen::Always },
+  ])
 }

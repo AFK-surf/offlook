@@ -1,0 +1,1318 @@
+///| Fictional demo dataset, demo `ui::Worker::inline` backend, and demo newsletter `MessageBodySlot`.
+///| Strictly isolated from production rendering paths in `read_pane.pion` and `state.pion`.
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "mail_core"
+import "signals"
+import "ui"
+import "view"
+
+///| Logical "now" anchor for the demo dataset: 2027-01-02 09:50:00 UTC+8.
+///| (2027-01-02 00:00 UTC = 1798848000000; minus 8h = 1798819200000; plus 9h50m = 1798854600000)
+pub let demo_anchor_ms : Int64 = 1798854600000L
+
+///| Fixed timezone offset (UTC+8 = +480 min) for deterministic demo formatting.
+pub let demo_tz_offset_min : Int = 480
+
+let demo_day_start_ms : Int64 = 1798819200000L
+let demo_ms_per_minute : Int64 = 60000L
+let demo_ms_per_hour : Int64 = 3600000L
+let demo_ms_per_day : Int64 = 86400000L
+
+fn day_time(day_offset : Int64, hour : Int64, minute : Int64) -> Int64 {
+  demo_day_start_ms + day_offset * demo_ms_per_day + hour * demo_ms_per_hour + minute * demo_ms_per_minute
+}
+
+///| Complete fictional demo dataset: 2 accounts and 13 threads (9 Inbox, 3 Archive, 1 Sent).
+///| All addresses use reserved `@example.com` / `@example.org` / `@example.net` domains.
+pub struct DemoMailbox {
+  pub accounts : Array[mail_core::Account]
+  pub messages : Array[mail_core::Message]
+}
+
+pub fn demo_mailbox() -> DemoMailbox {
+  let me_o = mail_core::Address::new("我", "lin.chen@example.org")
+  let me_g = mail_core::Address::new("我", "lin@example.com")
+  let kenji = mail_core::Address::new("Kenji Sato", "kenji@example.com")
+  let maya = mail_core::Address::new("Maya Reyes", "maya@example.org")
+  let priya = mail_core::Address::new("Priya Nair", "priya@example.org")
+  let fieldnotes = mail_core::Address::new("Fieldnotes", "hello@example.net")
+  let suqing = mail_core::Address::new("苏晴", "suqing@example.net")
+  let ledgerline = mail_core::Address::new("Ledgerline", "billing@example.com")
+  let zhouhang = mail_core::Address::new("周航", "zhouhang@example.net")
+  let skyward = mail_core::Address::new("Skyward 出行", "trips@example.net")
+
+  let accounts : Array[mail_core::Account] = [
+    mail_core::Account::{
+      id: "acct-gmail",
+      display_name: "Gmail",
+      email: "lin@example.com",
+      provider: .Gmail,
+      cursor: Some(.GmailHistory("10482")),
+      status: .Idle,
+    },
+    mail_core::Account::{
+      id: "acct-outlook",
+      display_name: "Outlook",
+      email: "lin.chen@example.org",
+      provider: .Outlook,
+      cursor: Some(.GraphDelta("delta-92")),
+      status: .Idle,
+    },
+  ]
+
+  let messages : Array[mail_core::Message] = [
+    mail_core::Message::{
+      id: "review-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: kenji,
+      to: [maya, me_o],
+      cc: [],
+      subject: "设计评审改到周四下午",
+      body_text: "Hi both，周三下午我这边排了客户走查，评审能不能往后挪一天？\n\n材料已经更新到共享盘，主要变化在导航和空状态两处。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 16L, 20L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "review-2",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-2@example.org>",
+      in_reply_to: Some("<review-1@example.com>"),
+      references: ["<review-1@example.com>"],
+      from: me_o,
+      to: [kenji, maya],
+      cc: [],
+      subject: "Re: 设计评审改到周四下午",
+      body_text: "周四可以。我周四上午把动效那部分补完，下午一起过。\n---quote:1---\nKenji Sato 写于 12月30日 16:20\nHi both，周三下午我这边排了客户走查，评审能不能往后挪一天？\n材料已经更新到共享盘，主要变化在导航和空状态两处。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 17L, 5L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "review-3",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-3@example.org>",
+      in_reply_to: Some("<review-2@example.org>"),
+      references: ["<review-1@example.com>", "<review-2@example.org>"],
+      from: maya,
+      to: [me_o, kenji],
+      cc: [],
+      subject: "Re: 设计评审改到周四下午",
+      body_text: "那就定周四 15:00，还是老会议室。\n\nLin，评审前能把移动端那两屏也带上吗？上次大家对窄屏下的搜索入口意见最多，想当面定掉。\n\n另外 Kenji 的新导航我看了，方向对，细节周四聊。\n---quote:2---\n我 写于 12月30日 17:05\n周四可以。我周四上午把动效那部分补完，下午一起过。\n\nKenji Sato 写于 12月30日 16:20\nHi both，周三下午我这边排了客户走查，评审能不能往后挪一天？",
+      body_html: None,
+      sent_at_ms: day_time(0L, 9L, 42L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "invite-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<invite-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: priya,
+      to: [me_o, kenji, zhouhang],
+      cc: [],
+      subject: "邀请：新版结算流程走查",
+      body_text: "Hi Lin，想约你和支付组一起过一遍新版结算流程，重点是失败重试和退款两条路径。\n\n议程和原型都放在日历邀请里了，时间不合适直接说。",
+      body_html: None,
+      sent_at_ms: day_time(0L, 8L, 15L),
+      unread: true,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-ics",
+          filename: "invite.ics",
+          content_type: "text/calendar",
+          size_bytes: 2048L,
+          inline: false,
+        },
+        mail_core::Attachment::{
+          id: "att-checkout-notes",
+          filename: "checkout-flow-notes.pdf",
+          content_type: "application/pdf",
+          size_bytes: 184320L,
+          inline: false,
+        },
+      ],
+      invite: Some(mail_core::CalendarInvite::{
+        uid: "uid-checkout-walkthrough",
+        summary: "新版结算流程走查",
+        start_ms: day_time(5L, 14L, 0L),
+        end_ms: day_time(5L, 14L, 45L),
+        location: "视频会议",
+        organizer: priya,
+        status: .NeedsAction,
+      }),
+    },
+    mail_core::Message::{
+      id: "news-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<news-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: fieldnotes,
+      to: [me_g],
+      cc: [],
+      subject: "一月刊：把桌面收拾干净的 5 个小习惯",
+      body_text: "新年第一期，我们请六位读者拍了自己的书桌。看下来差别不在买了什么收纳，而在每天收工前的两分钟。",
+      body_html: Some("<div data-newsletter=\"fieldnotes\" data-remote-img=\"hero\" data-remote-img=\"t1\" data-remote-img=\"t2\" data-tracking-pixel=\"px1\"></div>"),
+      sent_at_ms: day_time(-1L, 20L, 10L),
+      unread: true,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "logo-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<logo-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: me_g,
+      to: [kenji],
+      cc: [],
+      subject: "Re: Brand refresh — final logo files",
+      body_text: "Hi Kenji, could you send over the final logo exports when they're ready? We need SVG plus 1x and 2x PNG for the launch page.",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 11L, 2L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "logo-2",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<logo-2@example.com>",
+      in_reply_to: Some("<logo-1@example.com>"),
+      references: ["<logo-1@example.com>"],
+      from: kenji,
+      to: [me_g],
+      cc: [],
+      subject: "Re: Brand refresh — final logo files",
+      body_text: "Hi Lin,\n\nFinal files attached. The wordmark now sits 2px lower to balance the cap height, and I've added a monochrome variant for small sizes.\n\nLet me know if the export sizes work for the launch page.\n\nThanks,\nKenji\n\nOn Dec 30 at 11:02, Lin wrote:\n> Hi Kenji, could you send over the final logo exports when they're ready?",
+      body_html: None,
+      sent_at_ms: day_time(-1L, 18L, 30L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-logo-zip",
+          filename: "logo-final.zip",
+          content_type: "application/zip",
+          size_bytes: 4404019L,
+          inline: false,
+        },
+        mail_core::Attachment::{
+          id: "att-brand-pdf",
+          filename: "brand-guidelines.pdf",
+          content_type: "application/pdf",
+          size_bytes: 1153433L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "hike-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<hike-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: suqing,
+      to: [me_g],
+      cc: [],
+      subject: "周末徒步路线和集合时间",
+      body_text: "周六早上 7:30 在地铁口集合，路线走北线，全程 12 公里左右，中午在山顶吃饭。\n\n记得带够水和一件防风外套，山上风大。要搭车的今晚前回我。",
+      body_html: None,
+      sent_at_ms: day_time(-1L, 12L, 48L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "inv12-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<inv12-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: ledgerline,
+      to: [me_o],
+      cc: [],
+      subject: "你的 12 月发票已出",
+      body_text: "12 月账单金额 ¥1,280.00，已从尾号 4417 的卡扣款。\n\n发票 PDF 见附件，如需修改抬头，请在 7 天内回复本邮件。",
+      body_html: None,
+      sent_at_ms: day_time(-2L, 8L, 0L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-inv12",
+          filename: "invoice-2026-12.pdf",
+          content_type: "application/pdf",
+          size_bytes: 88064L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "contract-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<contract-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: zhouhang,
+      to: [me_o],
+      cc: [],
+      subject: "合同修订版 v3，请确认第 4 条",
+      body_text: "Lin 你好，\n\n按上次电话里说的，第 4 条的交付节点从「签约后 30 天」改成了「首款到账后 30 天」，其余条款没动。修订版见附件，没问题的话我这边周五前走盖章。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 10L, 15L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-contract",
+          filename: "服务合同-v3.docx",
+          content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          size_bytes: 319488L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "lunch-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<lunch-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: priya,
+      to: [me_g],
+      cc: [],
+      subject: "Lunch next week?",
+      body_text: "Back in town from the 5th. Tuesday or Wednesday lunch? There's a new noodle place near your office I've been meaning to try.",
+      body_html: None,
+      sent_at_ms: day_time(-4L, 19L, 21L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "trip-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<trip-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: skyward,
+      to: [me_g],
+      cc: [],
+      subject: "行程确认：上海虹桥 → 北京南，1 月 12 日",
+      body_text: "你的行程已确认。\n\n1 月 12 日 09:00 上海虹桥出发，13:28 到达北京南，二等座 07 车 12F。开车前 30 分钟可免费改签一次。",
+      body_html: None,
+      sent_at_ms: day_time(-5L, 14L, 3L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "tokens-1",
+      account_id: "acct-gmail",
+      folder: .Archive,
+      message_id: "<tokens-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: maya,
+      to: [me_g],
+      cc: [],
+      subject: "Design tokens handoff",
+      body_text: "Hi Lin,\n\nThe token sheet is ready for handoff: spacing, radii and the neutral ramp are final. Colour roles for dark mode still need one more pass, so treat those as draft.",
+      body_html: None,
+      sent_at_ms: day_time(-15L, 15L, 40L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "photos-1",
+      account_id: "acct-gmail",
+      folder: .Archive,
+      message_id: "<photos-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: suqing,
+      to: [me_g],
+      cc: [],
+      subject: "上次徒步的照片",
+      body_text: "上周徒步的照片整理好了，一共 46 张，放在共享相册里。山顶那张合影拍得最好。",
+      body_html: None,
+      sent_at_ms: day_time(-13L, 21L, 15L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "inv11-1",
+      account_id: "acct-outlook",
+      folder: .Archive,
+      message_id: "<inv11-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: ledgerline,
+      to: [me_o],
+      cc: [],
+      subject: "你的 11 月发票已出",
+      body_text: "11 月账单金额 ¥1,280.00，已从尾号 4417 的卡扣款。发票 PDF 见附件。",
+      body_html: None,
+      sent_at_ms: day_time(-33L, 8L, 0L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-inv11",
+          filename: "invoice-2026-11.pdf",
+          content_type: "application/pdf",
+          size_bytes: 87040L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "sent1-1",
+      account_id: "acct-outlook",
+      folder: .Sent,
+      message_id: "<sent1-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: me_o,
+      to: [zhouhang],
+      cc: [],
+      subject: "Re: 合同修订版 v2",
+      body_text: "第 4 条的交付节点建议改成按首款到账起算，其余没有问题。改好后发我确认。",
+      body_html: None,
+      sent_at_ms: day_time(-6L, 16L, 32L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+  ]
+
+  DemoMailbox::{ accounts, messages }
+}
+
+///| Builds a `MailboxSnapshot` from accounts + all messages using `mail_core::build_threads` and `mail_core::parse_query`.
+pub fn build_snapshot(
+  accounts : Array[mail_core::Account],
+  all_messages : Array[mail_core::Message],
+  active_account_id : Option[String],
+  active_folder : mail_core::FolderKind,
+  search_text : String,
+  selected_thread_id : Option[String],
+  pending_undo_id : Option[Int64],
+  pending_undo_label : Option[String],
+) -> mail_core::MailboxSnapshot {
+  let acct_msgs : Array[mail_core::Message] = []
+  for m in all_messages {
+    let keep = match active_account_id {
+      Some(aid) => m.account_id == aid
+      None => true
+    }
+    if keep {
+      acct_msgs.push(m)
+    }
+  }
+  let q_trimmed = search_text.trim().to_string()
+  let searching = q_trimmed != ""
+  let query = mail_core::parse_query(q_trimmed)
+  let matching_msgs : Array[mail_core::Message] = []
+  for m in acct_msgs {
+    if searching {
+      if mail_core::matches_message(query, m) {
+        matching_msgs.push(m)
+      }
+    } else if m.folder == active_folder {
+      matching_msgs.push(m)
+    }
+  }
+  let threads = mail_core::build_threads(matching_msgs)
+  let mut sel = selected_thread_id
+  let mut sel_found = false
+  match sel {
+    Some(sid) => {
+      for t in threads {
+        if t.thread_id == sid {
+          sel_found = true
+          break
+        }
+      }
+    }
+    None => ()
+  }
+  if !sel_found {
+    sel = if threads.length() > 0 { Some(threads[0].thread_id) } else { None }
+  }
+  let active_messages : Array[mail_core::Message] = []
+  match sel {
+    Some(sid) => {
+      let mut ids : Array[String] = []
+      for t in threads {
+        if t.thread_id == sid {
+          ids = t.message_ids
+          break
+        }
+      }
+      for mid in ids {
+        for m in all_messages {
+          if m.id == mid {
+            active_messages.push(m)
+            break
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  let mut unread_inbox = 0
+  let mut unread_sent = 0
+  let mut unread_drafts = 0
+  let mut unread_archive = 0
+  let mut unread_trash = 0
+  for m in acct_msgs {
+    if m.unread {
+      match m.folder {
+        .Inbox => unread_inbox = unread_inbox + 1
+        .Sent => unread_sent = unread_sent + 1
+        .Drafts => unread_drafts = unread_drafts + 1
+        .Archive => unread_archive = unread_archive + 1
+        .Trash => unread_trash = unread_trash + 1
+      }
+    }
+  }
+  mail_core::MailboxSnapshot::{
+    accounts,
+    active_account_id,
+    active_folder,
+    search_text,
+    threads,
+    selected_thread_id: sel,
+    active_messages,
+    pending_undo_id,
+    pending_undo_label,
+    unread_by_folder: [
+      (.Inbox, unread_inbox),
+      (.Sent, unread_sent),
+      (.Drafts, unread_drafts),
+      (.Archive, unread_archive),
+      (.Trash, unread_trash),
+    ],
+  }
+}
+
+///| Returns the initial fictional demo `MailboxSnapshot` ready for offscreen rendering, tests, and out-of-box preview.
+pub fn demo_snapshot() -> mail_core::MailboxSnapshot {
+  let box_data = demo_mailbox()
+  build_snapshot(box_data.accounts, box_data.messages, None, .Inbox, "", None, None, None)
+}
+
+///| Demo-only `MessageBodySlot` rendering the Fieldnotes newsletter illustration cleanly in pure Invar,
+///| falling back to the production `default_message_body` for all other messages.
+pub fn demo_body_slot() -> MessageBodySlot {
+  MessageBodySlot::new(fn(
+    parent : view::View,
+    msg_fn : () -> mail_core::Message,
+    images_allowed : () -> Bool,
+    on_open_link : (String) -> Unit,
+  ) -> Unit {
+    let is_nl = fn() -> Bool {
+      match msg_fn().body_html {
+        Some(html) => find_substring(html, "data-newsletter=\"fieldnotes\"") is Some(_)
+        None => false
+      }
+    }
+    parent.pick(
+      is_nl,
+      fn(slot : view::View, nl : Bool) -> Unit {
+        if nl {
+          demo_newsletter_body(slot, images_allowed, on_open_link)
+        } else {
+          default_message_body(slot, msg_fn, images_allowed, on_open_link)
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+  })
+}
+
+///| Pure-Invar rendering of the Fieldnotes demo newsletter (matches `31-desktop-dark-html.png` in light & dark).
+#render_thread
+fn demo_newsletter_body(
+  parent : view::View,
+  images_allowed : () -> Bool,
+  on_open_link : (String) -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(nl : view::View) -> Unit {
+    let _ = nl
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    .gap(desktop_tokens::sp_16)
+    .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+
+    nl.pick(
+      images_allowed,
+      fn(slot : view::View, shown : Bool) -> Unit {
+        if shown {
+          demo_newsletter_hero_art(slot)
+        } else {
+          demo_blocked_image_box(slot, 560.0, 220.0, "收拾整齐的书桌", true)
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    let _ = nl.box(fn(intro : view::View) -> Unit {
+      let _ = intro.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_8)
+      let _ = desktop_ui::Label(
+        intro,
+        text=fn() { "把桌面收拾干净的 5 个小习惯" },
+        style=desktop_tokens::TextStyle::Title2,
+        weight=desktop_tokens::w_semibold,
+        ink=desktop_ui::Ink::Primary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+      let _ = desktop_ui::Label(
+        intro,
+        text=fn() { "新年第一期，我们请六位读者拍了自己的书桌。看下来差别不在买了什么收纳，而在每天收工前的两分钟。" },
+        style=desktop_tokens::TextStyle::Subheadline,
+        line=24.0,
+        ink=desktop_ui::Ink::Primary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+    })
+
+    demo_newsletter_item(
+      nl,
+      images_allowed,
+      true,
+      "桌面只留三样东西",
+      "电脑、笔记本、一杯水。其余的进抽屉，用到再拿。",
+      "https://example.net/three-things",
+      on_open_link,
+    )
+
+    demo_newsletter_item(
+      nl,
+      images_allowed,
+      false,
+      "线缆收纳：一个盒子就够",
+      "不用理线器，也不用贴标签。一个带盖的盒子，够用三年。",
+      "https://example.net/one-box",
+      on_open_link,
+    )
+
+    let _ = nl.box(fn(foot : view::View) -> Unit {
+      let _ = foot.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0))).gap(desktop_tokens::sp_12)
+      let _ = desktop_ui::Separator(foot, tone=desktop_ui::SeparatorTone::RuleHair)
+      let _ = desktop_ui::Label(
+        foot,
+        text=fn() { "你收到这封邮件，是因为订阅了 Fieldnotes 月刊。" },
+        style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Tertiary,
+      )
+    })
+  })
+}
+
+#render_thread
+fn demo_newsletter_hero_art(parent : view::View) -> Unit {
+  let _ = parent.box(fn(art : view::View) -> Unit {
+    let _ = art
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(220.0)))
+    .radius(view::Live::Is(desktop_tokens::r_m))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() { if desktop_tokens::is_dark(art) { 0xC4BFB6FFL } else { 0xE7E2D8FFL } }))
+    .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(art).hair) }))
+
+    let _ = art.box(fn(desk : view::View) -> Unit {
+      let _ = desk
+      .over(view::Live::Is(true))
+      .over_at(view::Live::Is((Some(0.0), Some(150.0), Some(0.0), Some(0.0))))
+      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(desk) { 0xAA9E89FFL } else { 0xC9BBA3FFL } }))
+    })
+    let _ = art.box(fn(lamp_post : view::View) -> Unit {
+      let _ = lamp_post.over(view::Live::Is(true)).over_xy(58.0, 68.0).fixed(4.0, 86.0).radius(view::Live::Is(2.0)).ground(view::Live::Is(0x55595FFFL))
+    })
+    let _ = art.box(fn(lamp_arm : view::View) -> Unit {
+      let _ = lamp_arm.over(view::Live::Is(true)).over_xy(58.0, 56.0).fixed(36.0, 4.0).radius(view::Live::Is(2.0)).ground(view::Live::Is(0x55595FFFL))
+    })
+    let _ = art.box(fn(lamp_shade : view::View) -> Unit {
+      let _ = lamp_shade.over(view::Live::Is(true)).over_xy(82.0, 44.0).fixed(26.0, 18.0).radius(view::Live::Is(4.0)).ground(view::Live::Is(0x55595FFFL))
+    })
+    let _ = art.box(fn(mug : view::View) -> Unit {
+      let _ = mug
+      .over(view::Live::Is(true))
+      .over_xy(92.0, 128.0)
+      .fixed(38.0, 26.0)
+      .radius(view::Live::Is(4.0))
+      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(mug) { 0xD2CFC9FFL } else { 0xF4F1EAFFL } }))
+    })
+    let _ = art.box(fn(laptop : view::View) -> Unit {
+      let _ = laptop
+      .over(view::Live::Is(true))
+      .over_xy(205.0, 72.0)
+      .fixed(150.0, 82.0)
+      .radius(view::Live::Is(6.0))
+      .ground(view::Live::Is(0x3D4148FFL))
+      .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+      let _ = laptop.box(fn(screen : view::View) -> Unit {
+        let _ = screen
+        .fill()
+        .radius(view::Live::Is(2.0))
+        .ground(view::Live::By(fn() { if desktop_tokens::is_dark(screen) { 0xB8BCC2FFL } else { 0xD7DBE0FFL } }))
+      })
+    })
+    let _ = art.box(fn(base : view::View) -> Unit {
+      let _ = base.over(view::Live::Is(true)).over_xy(184.0, 154.0).fixed(192.0, 7.0).radius(view::Live::Is(3.5)).ground(view::Live::Is(0x55595FFFL))
+    })
+    let _ = art.box(fn(leaf1 : view::View) -> Unit {
+      let _ = leaf1
+      .over(view::Live::Is(true))
+      .over_xy(434.0, 62.0)
+      .fixed(12.0, 48.0)
+      .radius(view::Live::Is(6.0))
+      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(leaf1) { 0x62735EFFL } else { 0x74876FFFL } }))
+    })
+    let _ = art.box(fn(leaf2 : view::View) -> Unit {
+      let _ = leaf2
+      .over(view::Live::Is(true))
+      .over_xy(452.0, 76.0)
+      .fixed(22.0, 14.0)
+      .radius(view::Live::Is(7.0))
+      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(leaf2) { 0x62735EFFL } else { 0x74876FFFL } }))
+    })
+    let _ = art.box(fn(pot : view::View) -> Unit {
+      let _ = pot
+      .over(view::Live::Is(true))
+      .over_xy(428.0, 108.0)
+      .fixed(34.0, 46.0)
+      .radius(view::Live::Is(5.0))
+      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(pot) { 0x995941FFL } else { 0xB4694DFFL } }))
+    })
+  })
+}
+
+#render_thread
+fn demo_blocked_image_box(parent : view::View, w : Double, h : Double, alt : String, show_text : Bool) -> Unit {
+  let _ = parent.box(fn(ph : view::View) -> Unit {
+    let _ = ph
+    .width(view::Live::Is(Some(w)))
+    .height(view::Live::Is(Some(h)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(desktop_tokens::r_m))
+    .ground(view::Live::By(fn() { desktop_tokens::theme(ph).well }))
+    .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(ph).hair) }))
+    .center()
+    .gap(desktop_tokens::sp_4)
+
+    let _ = desktop_ui::Glyph(ph, name=invar_icons::image(), size=18.0, ink=desktop_ui::Ink::Tertiary)
+    if show_text {
+      let _ = desktop_ui::Label(
+        ph,
+        text=fn() { alt },
+        style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Tertiary,
+      )
+    }
+  })
+}
+
+#render_thread
+fn demo_newsletter_item(
+  parent : view::View,
+  images_allowed : () -> Bool,
+  is_notebook : Bool,
+  title : String,
+  desc : String,
+  href : String,
+  on_open_link : (String) -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(desktop_tokens::sp_16)
+
+    row.pick(
+      images_allowed,
+      fn(slot : view::View, shown : Bool) -> Unit {
+        if shown {
+          let _ = slot.box(fn(thumb : view::View) -> Unit {
+            let _ = thumb
+            .fixed(120.0, 90.0)
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::Is(desktop_tokens::r_m))
+            .clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() {
+              if is_notebook {
+                if desktop_tokens::is_dark(thumb) { 0xBEC2C0FFL } else { 0xDFE3E1FFL }
+              } else if desktop_tokens::is_dark(thumb) {
+                0xC4BFB6FFL
+              } else {
+                0xE7E2D8FFL
+              }
+            }))
+            .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(thumb).hair) }))
+
+            if is_notebook {
+              let _ = thumb.box(fn(book : view::View) -> Unit {
+                let _ = book.over(view::Live::Is(true)).over_xy(26.0, 16.0).fixed(52.0, 62.0).radius(view::Live::Is(4.0)).ground(view::Live::Is(0xDCDAD4FFL))
+              })
+              let _ = thumb.box(fn(spine : view::View) -> Unit {
+                let _ = spine.over(view::Live::Is(true)).over_xy(26.0, 16.0).fixed(9.0, 62.0).radius(view::Live::Is(4.0)).ground(view::Live::Is(0x62735EFFL))
+              })
+              let _ = thumb.box(fn(pen : view::View) -> Unit {
+                let _ = pen.over(view::Live::Is(true)).over_xy(88.0, 20.0).fixed(6.0, 52.0).radius(view::Live::Is(3.0)).ground(view::Live::Is(0x3D4148FFL))
+              })
+            } else {
+              let _ = thumb.box(fn(lid : view::View) -> Unit {
+                let _ = lid.over(view::Live::Is(true)).over_xy(18.0, 22.0).fixed(84.0, 14.0).radius(view::Live::Is(4.0)).ground(view::Live::Is(0x988A73FFL))
+              })
+              let _ = thumb.box(fn(bx : view::View) -> Unit {
+                let _ = bx.over(view::Live::Is(true)).over_xy(18.0, 32.0).fixed(84.0, 44.0).radius(view::Live::Is(5.0)).ground(view::Live::Is(0xAA9E89FFL))
+              })
+              let _ = thumb.box(fn(c1 : view::View) -> Unit {
+                let _ = c1.over(view::Live::Is(true)).over_xy(35.0, 44.0).fixed(22.0, 22.0).radius(view::Live::Is(11.0)).edge(view::Live::Is((3.0, 0x3D4148FFL)))
+              })
+              let _ = thumb.box(fn(c2 : view::View) -> Unit {
+                let _ = c2.over(view::Live::Is(true)).over_xy(65.0, 44.0).fixed(22.0, 22.0).radius(view::Live::Is(11.0)).edge(view::Live::Is((3.0, 0xDCDAD4FFL)))
+              })
+            }
+          })
+        } else {
+          demo_blocked_image_box(slot, 120.0, 90.0, title, false)
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    let _ = row.box(fn(copy : view::View) -> Unit {
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_4)
+      let _ = desktop_ui::Label(
+        copy,
+        text=fn() { title },
+        style=desktop_tokens::TextStyle::Subheadline,
+        weight=desktop_tokens::w_medium,
+        ink=desktop_ui::Ink::Primary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+      let _ = desktop_ui::Label(
+        copy,
+        text=fn() { desc },
+        style=desktop_tokens::TextStyle::Body,
+        ink=desktop_ui::Ink::Secondary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+      let _ = copy.box(fn(link_row : view::View) -> Unit {
+        let _ = link_row.row(view::Live::Is(true))
+        let _ = desktop_ui::Button(
+          link_row,
+          label=fn() { "阅读全文" },
+          kind=desktop_ui::ButtonKind::Link,
+          size=desktop_ui::ButtonSize::Xs,
+          flush=desktop_ui::ControlFlush::Start,
+          link=true,
+          on_press=fn() { on_open_link(href) },
+        )
+      })
+    })
+  })
+}
+
+///| Pending send record owned strictly inside the demo `ui::Worker::inline` backend.
+struct DemoPendingSend {
+  draft_id : String
+  undo_id : Int64
+  message_id : String
+}
+
+///| Builds an in-memory `ui::Worker::inline[AppCommand, AppEvent]` backend for demo & tests.
+///| Uses the exact same `AppCommand` -> `AppEvent` contract as Wave 3's background worker,
+///| including `mail_core::UndoStack::tick(now_ms)` for 5-second undo-send expiration.
+pub fn build_demo_state(
+  theme_mode~ : ThemeMode = ThemeMode::System,
+  empty_accounts~ : Bool = false,
+  observer? : (mail_core::AppCommand) -> Unit,
+  callbacks? : MailAppCallbacks,
+) -> MailUiState {
+  let box_data = demo_mailbox()
+  let init_accounts : Array[mail_core::Account] = if empty_accounts { [] } else { box_data.accounts }
+  let init_messages : Array[mail_core::Message] = if empty_accounts { [] } else { box_data.messages }
+
+  let accounts_ref : signals::Ref[Array[mail_core::Account]] = ui::ref_new(init_accounts)
+  let messages_ref : signals::Ref[Array[mail_core::Message]] = ui::ref_new(init_messages)
+  let active_acct : signals::Ref[Option[String]] = ui::ref_new(None)
+  let active_folder : signals::Ref[mail_core::FolderKind] = ui::ref_new(.Inbox)
+  let search_text : signals::Ref[String] = ui::ref_new("")
+  let selected_tid : signals::Ref[Option[String]] = ui::ref_new(None)
+  let undo_stack : signals::Ref[mail_core::UndoStack] = ui::ref_new(mail_core::UndoStack::new())
+  let undo_labels : Map[Int64, String] = Map::new()
+  let pending_sends : signals::Ref[Array[DemoPendingSend]] = ui::ref_new([])
+  let logical_now_ms : signals::Ref[Int64] = ui::ref_new(demo_anchor_ms)
+  let msg_seq : signals::Ref[Int] = ui::ref_new(100)
+  let schedule_ref : signals::Ref[Option[(Double, () -> Unit) -> Unit]] = ui::ref_new(None)
+  let emit_ref : signals::Ref[Option[(mail_core::AppEvent) -> Unit]] = ui::ref_new(None)
+
+  let make_snap = fn() -> mail_core::MailboxSnapshot {
+    let entries = undo_stack.v.entries
+    let last_undo_id = if entries.length() > 0 { Some(entries[entries.length() - 1].id) } else { None }
+    let last_undo_label = match last_undo_id {
+      Some(uid) => undo_labels.get(uid)
+      None => None
+    }
+    let next = build_snapshot(
+      accounts_ref.v,
+      messages_ref.v,
+      active_acct.v,
+      active_folder.v,
+      search_text.v,
+      selected_tid.v,
+      last_undo_id,
+      last_undo_label,
+    )
+    selected_tid.v = next.selected_thread_id
+    next
+  }
+
+  let initial_snap = signals::signal(make_snap())
+
+  let find_thread_msg_ids = fn(tid : String) -> Array[String] {
+    for t in make_snap().threads {
+      if t.thread_id == tid {
+        return t.message_ids
+      }
+    }
+    []
+  }
+
+  let mark_thread_read = fn(tid : String) {
+    let ids = find_thread_msg_ids(tid)
+    if ids.is_empty() {
+      return
+    }
+    let updated : Array[mail_core::Message] = []
+    for m in messages_ref.v {
+      if ids.contains(m.id) && m.unread {
+        updated.push(mail_core::Message::{ ..m, unread: false })
+      } else {
+        updated.push(m)
+      }
+    }
+    messages_ref.v = updated
+  }
+
+  let tick_pending = fn(advance_ms : Int64) {
+    logical_now_ms.v = logical_now_ms.v + advance_ms
+    let (st2, effects) = undo_stack.v.tick(logical_now_ms.v)
+    undo_stack.v = st2
+    if effects.is_empty() {
+      return
+    }
+    for eff in effects {
+      match eff {
+        .CommitSend(draft) => {
+          let kept : Array[DemoPendingSend] = []
+          for p in pending_sends.v {
+            if p.draft_id == draft.draft_id {
+              undo_labels.remove(p.undo_id)
+            } else {
+              kept.push(p)
+            }
+          }
+          pending_sends.v = kept
+          match emit_ref.v {
+            Some(emit) => {
+              emit(.SendCommitted(draft.draft_id))
+              emit(.SnapshotUpdated(make_snap()))
+            }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+
+  let worker = ui::Worker::inline(fn(cmd : mail_core::AppCommand, emit : (mail_core::AppEvent) -> Unit) -> Unit {
+    emit_ref.v = Some(emit)
+    match observer {
+      Some(obs) => obs(cmd)
+      None => ()
+    }
+    logical_now_ms.v = logical_now_ms.v + 1L
+    match cmd {
+      .SelectAccount(aid) => {
+        active_acct.v = aid
+        selected_tid.v = None
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SelectFolder(folder) => {
+        active_folder.v = folder
+        selected_tid.v = None
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SelectThread(tid) => {
+        selected_tid.v = Some(tid)
+        mark_thread_read(tid)
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SetSearch(q) => {
+        search_text.v = q
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SyncNow(_) => emit(.Toast("已是最新邮件"))
+      .ArchiveThreads(tids) => {
+        let cur_snap = make_snap()
+        let mut next_sel = selected_tid.v
+        let moved_msg_ids : Array[String] = []
+        let mut prev_folder : mail_core::FolderKind = active_folder.v
+        for tid in tids {
+          for i, t in cur_snap.threads {
+            if t.thread_id == tid {
+              prev_folder = t.folder
+              for mid in t.message_ids {
+                moved_msg_ids.push(mid)
+              }
+              if selected_tid.v == Some(tid) {
+                if i + 1 < cur_snap.threads.length() {
+                  next_sel = Some(cur_snap.threads[i + 1].thread_id)
+                } else if i > 0 {
+                  next_sel = Some(cur_snap.threads[i - 1].thread_id)
+                } else {
+                  next_sel = None
+                }
+              }
+              break
+            }
+          }
+        }
+        if moved_msg_ids.is_empty() {
+          return
+        }
+        let target_folder : mail_core::FolderKind = if prev_folder == .Archive { .Inbox } else { .Archive }
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if moved_msg_ids.contains(m.id) {
+            updated.push(mail_core::Message::{ ..m, folder: target_folder })
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        let (st2, uid) = undo_stack.v.push(.Archive(moved_msg_ids, prev_folder), logical_now_ms.v)
+        undo_stack.v = st2
+        let label = if target_folder == .Archive { "已归档" } else { "已移回收件箱" }
+        undo_labels.set(uid, label)
+        selected_tid.v = next_sel
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .TrashThreads(tids) => {
+        let cur_snap = make_snap()
+        let mut next_sel = selected_tid.v
+        let moved : Array[String] = []
+        let mut prev_folder : mail_core::FolderKind = active_folder.v
+        for tid in tids {
+          for i, t in cur_snap.threads {
+            if t.thread_id == tid {
+              prev_folder = t.folder
+              for mid in t.message_ids {
+                moved.push(mid)
+              }
+              if selected_tid.v == Some(tid) {
+                if i + 1 < cur_snap.threads.length() {
+                  next_sel = Some(cur_snap.threads[i + 1].thread_id)
+                } else if i > 0 {
+                  next_sel = Some(cur_snap.threads[i - 1].thread_id)
+                } else {
+                  next_sel = None
+                }
+              }
+              break
+            }
+          }
+        }
+        if moved.is_empty() {
+          return
+        }
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if moved.contains(m.id) {
+            updated.push(mail_core::Message::{ ..m, folder: .Trash })
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        let (st2, uid) = undo_stack.v.push(.Trash(moved, prev_folder), logical_now_ms.v)
+        undo_stack.v = st2
+        undo_labels.set(uid, "已移至回收站")
+        selected_tid.v = next_sel
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SetRead(tids, is_read) => {
+        let target_ids : Array[String] = []
+        for tid in tids {
+          for mid in find_thread_msg_ids(tid) {
+            target_ids.push(mid)
+          }
+        }
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if target_ids.contains(m.id) {
+            updated.push(mail_core::Message::{ ..m, unread: !is_read })
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SetStarred(tid, starred) => {
+        let target_ids = find_thread_msg_ids(tid)
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if target_ids.contains(m.id) {
+            updated.push(mail_core::Message::{ ..m, starred })
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .QueueSend(draft) => {
+        msg_seq.v = msg_seq.v + 1
+        let mid = "sent-\{msg_seq.v}"
+        let mut from_addr = mail_core::Address::new("我", "")
+        for a in accounts_ref.v {
+          if a.id == draft.account_id {
+            from_addr = mail_core::Address::new("我", a.email)
+            break
+          }
+        }
+        let is_reply = draft.in_reply_to is Some(_)
+        let folder : mail_core::FolderKind = if is_reply { active_folder.v } else { .Sent }
+        let refs : Array[String] = []
+        match draft.in_reply_to {
+          Some(parent_mid) => {
+            for m in make_snap().active_messages {
+              refs.push(m.message_id)
+            }
+            if !refs.contains(parent_mid) {
+              refs.push(parent_mid)
+            }
+          }
+          None => ()
+        }
+        let new_msg = mail_core::Message::{
+          id: mid,
+          account_id: draft.account_id,
+          folder,
+          message_id: "<\{mid}@example.org>",
+          in_reply_to: draft.in_reply_to,
+          references: refs,
+          from: from_addr,
+          to: draft.to,
+          cc: draft.cc,
+          subject: draft.subject,
+          body_text: draft.body_text,
+          body_html: None,
+          sent_at_ms: logical_now_ms.v,
+          unread: false,
+          starred: false,
+          attachments: [],
+          invite: None,
+        }
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          updated.push(m)
+        }
+        updated.push(new_msg)
+        messages_ref.v = updated
+        let (st2, uid) = undo_stack.v.schedule_send(draft, logical_now_ms.v)
+        undo_stack.v = st2
+        undo_labels.set(uid, "将在 5 秒后发送")
+        pending_sends.v.push(DemoPendingSend::{ draft_id: draft.draft_id, undo_id: uid, message_id: mid })
+        emit(.SnapshotUpdated(make_snap()))
+        match schedule_ref.v {
+          Some(sched) => sched(mail_core::undo_send_window_ms.to_double(), fn() { tick_pending(mail_core::undo_send_window_ms) })
+          None => ()
+        }
+      }
+      .TriggerUndo(opt_id) => {
+        let popped_id = match opt_id {
+          Some(uid) => Some(uid)
+          None =>
+          if undo_stack.v.entries.length() > 0 {
+            Some(undo_stack.v.entries[undo_stack.v.entries.length() - 1].id)
+          } else {
+            None
+          }
+        }
+        let (st2, effect) = match opt_id {
+          Some(uid) => undo_stack.v.undo_by_id(uid, logical_now_ms.v)
+          None => undo_stack.v.undo_last(logical_now_ms.v)
+        }
+        undo_stack.v = st2
+        match popped_id {
+          Some(uid) => undo_labels.remove(uid)
+          None => ()
+        }
+        match effect {
+          Some(.RestoreFolder(msg_ids, prev_folder)) => {
+            let updated : Array[mail_core::Message] = []
+            for m in messages_ref.v {
+              if msg_ids.contains(m.id) {
+                updated.push(mail_core::Message::{ ..m, folder: prev_folder })
+              } else {
+                updated.push(m)
+              }
+            }
+            messages_ref.v = updated
+            if search_text.v.trim() == "" {
+              active_folder.v = prev_folder
+            }
+            if msg_ids.length() > 0 {
+              let next_all = build_snapshot(
+                accounts_ref.v,
+                messages_ref.v,
+                active_acct.v,
+                active_folder.v,
+                search_text.v,
+                None,
+                None,
+                None,
+              )
+              for t in next_all.threads {
+                if t.message_ids.contains(msg_ids[0]) {
+                  selected_tid.v = Some(t.thread_id)
+                  break
+                }
+              }
+            }
+            emit(.SnapshotUpdated(make_snap()))
+          }
+          Some(.RestoreUnread(msg_ids, prev_unread)) => {
+            let updated : Array[mail_core::Message] = []
+            for m in messages_ref.v {
+              if msg_ids.contains(m.id) {
+                updated.push(mail_core::Message::{ ..m, unread: prev_unread })
+              } else {
+                updated.push(m)
+              }
+            }
+            messages_ref.v = updated
+            emit(.SnapshotUpdated(make_snap()))
+          }
+          Some(.CancelSend(draft)) => {
+            let kept : Array[DemoPendingSend] = []
+            let mut removed_mid = ""
+            for p in pending_sends.v {
+              if p.draft_id == draft.draft_id {
+                removed_mid = p.message_id
+                undo_labels.remove(p.undo_id)
+              } else {
+                kept.push(p)
+              }
+            }
+            pending_sends.v = kept
+            if removed_mid != "" {
+              let updated : Array[mail_core::Message] = []
+              for m in messages_ref.v {
+                if m.id != removed_mid {
+                  updated.push(m)
+                }
+              }
+              messages_ref.v = updated
+            }
+            emit(.SnapshotUpdated(make_snap()))
+            emit(.SendCancelled(draft.draft_id))
+          }
+          _ => ()
+        }
+      }
+      .RespondInvite(msg_id, uid, status) => {
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if m.id == msg_id {
+            match m.invite {
+              Some(inv) if inv.uid == uid => {
+                updated.push(mail_core::Message::{ ..m, invite: Some(mail_core::CalendarInvite::{ ..inv, status }) })
+              }
+              _ => updated.push(m)
+            }
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        emit(.SnapshotUpdated(make_snap()))
+        let toast_text = match status {
+          .Accepted => "已接受邀请"
+          .Tentative => "已回复暂定"
+          .Declined => "已婉拒邀请"
+          .NeedsAction => ""
+        }
+        if toast_text != "" {
+          emit(.Toast(toast_text))
+        }
+      }
+    }
+  })
+
+  let cbs = callbacks.unwrap_or(MailAppCallbacks::empty())
+  let st = MailUiState::with_worker(
+    snapshot=initial_snap,
+    worker=worker,
+    theme_mode=signals::signal(theme_mode),
+    callbacks=cbs,
+    now_ms=fn() { logical_now_ms.v },
+    tz_offset_min=fn() { demo_tz_offset_min },
+    on_scheduler_ready=fn(sched) { schedule_ref.v = Some(sched) },
+  )
+  st
+}

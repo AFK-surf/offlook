@@ -23,6 +23,13 @@ rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
 subdir = "packages/color"
 
 [[package]]
+name = "desktop_audit"
+git = "https://github.com/AFK-surf/invar-ui.git"
+ref = "rev:ba50aa5fce55f2a0e8069fb88b55c011a1b571f1"
+rev = "ba50aa5fce55f2a0e8069fb88b55c011a1b571f1"
+subdir = "packages/desktop_audit"
+
+[[package]]
 name = "desktop_tokens"
 git = "https://github.com/AFK-surf/invar-ui.git"
 ref = "rev:ba50aa5fce55f2a0e8069fb88b55c011a1b571f1"
@@ -49,6 +56,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:flate-v0.1.18"
 rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
+
+[[package]]
+name = "halt"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:04d1d823c800a49b6dc95b742e73762a448621b4"
+rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
+subdir = "packages/halt"
 
 [[package]]
 name = "headless"

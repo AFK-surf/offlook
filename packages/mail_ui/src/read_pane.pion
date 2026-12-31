@@ -1,0 +1,1109 @@
+///| Right floating panel: thread-only action bar, thread header, folded/expanded messages,
+///| remote-image privacy banner, `.ics` RSVP card, reactive `MessageBodySlot`, and inline quick reply.
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "mail_core"
+import "signals"
+import "view"
+
+///| Reactive pluggable message body renderer slot (Wave 3 injects `NativeView::site` HTML sandbox here).
+///| Parameters: `(parent_view, reactive_message, reactive_images_allowed, on_open_link)`.
+///| Because `msg` and `images_allowed` are reactive getters, toggling remote images or updating
+///| message HTML in place does NOT tear down the mounted host view.
+pub struct MessageBodySlot {
+  pub render : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit
+}
+
+///| Constructs a custom `MessageBodySlot`.
+pub fn MessageBodySlot::new(
+  render : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit,
+) -> MessageBodySlot {
+  MessageBodySlot::{ render }
+}
+
+///| Renders the right floating reading panel into `parent`.
+#render_thread
+pub fn read_pane(
+  parent : view::View,
+  state : MailUiState,
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  // Single O(N) lookup shared across top bar and thread header via broadcast_computed
+  let cur_thread = signals::broadcast_computed(fn(_) {
+    let s = state.snapshot.get()
+    match s.selected_thread_id {
+      Some(tid) => {
+        for t in s.threads {
+          if t.thread_id == tid {
+            return Some(t)
+          }
+        }
+        None
+      }
+      None => None
+    }
+  })
+
+  let _ = desktop_ui::Surface(
+    parent,
+    kind=desktop_ui::SurfaceKind::Raised,
+    radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Lg),
+    children=fn(panel : view::View) -> Unit {
+      let _ = panel
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .min_height(view::Live::Is(Some(0.0)))
+
+      read_top_bar(panel, state, cur_thread)
+
+      let _ = desktop_ui::ScrollArea(
+        panel,
+        scroll=state.read_scroll,
+        label=fn() { "邮件正文" },
+        children=fn(scroll_body : view::View) -> Unit {
+          let _ = scroll_body
+          .fills_across(view::Live::Is(true))
+          .row(view::Live::Is(true))
+          .justify(view::Lies::Middle)
+
+          let _ = scroll_body.box(fn(col : view::View) -> Unit {
+            let _ = col
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .max_width(view::Live::Is(Some(736.0)))
+            .padding(view::Live::Is((desktop_tokens::sp_32, desktop_tokens::sp_4, desktop_tokens::sp_32, desktop_tokens::sp_40)))
+
+            col.pick(
+              fn() { state.snapshot.get().selected_thread_id },
+              fn(slot : view::View, sel : Option[String]) -> Unit {
+                match sel {
+                  None => read_empty_state(slot)
+                  Some(tid) => thread_content(slot, state, tid, cur_thread, body_slot?=body_slot)
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        },
+      )
+    },
+  )
+}
+
+///| Top action bar strictly scoped to current thread actions:
+///| Reply (`R`), Archive (`E`), Star, Mark Unread/Read, Move to Trash.
+#render_thread
+fn read_top_bar(
+  panel : view::View,
+  state : MailUiState,
+  cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
+) -> Unit {
+  let _ = panel.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(44.0)))
+    .padding(view::Live::Is((desktop_tokens::sp_16, 0.0, desktop_tokens::sp_12, 0.0)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(desktop_tokens::sp_4)
+
+    let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+
+    let has_sel = fn() -> Bool { cur_thread.get() is Some(_) }
+    let sel_is_archive = fn() -> Bool {
+      match cur_thread.get() {
+        Some(t) => t.folder == .Archive
+        None => false
+      }
+    }
+    let sel_is_starred = fn() -> Bool {
+      match cur_thread.get() {
+        Some(t) => t.starred
+        None => false
+      }
+    }
+    let sel_is_unread = fn() -> Bool {
+      match cur_thread.get() {
+        Some(t) => t.unread_count > 0
+        None => false
+      }
+    }
+
+    // Reply (R)
+    let _ = desktop_ui::IconButton(
+      bar,
+      icon=invar_icons::reply(),
+      label=fn() { "回复" },
+      kind=desktop_ui::IconButtonKind::Ghost,
+      size=desktop_ui::IconButtonSize::Small,
+      disabled=fn() { !has_sel() },
+      on_press=fn() { state.open_reply() },
+    )
+
+    // Archive / Unarchive (E)
+    let _ = desktop_ui::IconButton(
+      bar,
+      icon=invar_icons::archive(),
+      label=fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
+      kind=desktop_ui::IconButtonKind::Ghost,
+      size=desktop_ui::IconButtonSize::Small,
+      disabled=fn() { !has_sel() },
+      on_press=fn() { state.archive_selected() },
+    )
+
+    // Star toggle (filled when starred)
+    let _ = desktop_ui::IconButton(
+      bar,
+      label=fn() { if sel_is_starred() { "取消标星" } else { "标星" } },
+      kind=desktop_ui::IconButtonKind::Ghost,
+      size=desktop_ui::IconButtonSize::Small,
+      disabled=fn() { !has_sel() },
+      on_press=fn() { state.toggle_star_selected() },
+      mark=fn(at : view::View, sz : Double, ink : () -> Int64) -> Unit {
+        let _ = desktop_ui::Glyph(
+          at,
+          name=invar_icons::star(),
+          name_by=fn() { if sel_is_starred() { invar_icons::star_filled() } else { invar_icons::star() } },
+          size=sz,
+          ink_by=fn() {
+            if sel_is_starred() {
+              desktop_tokens::theme(at).warning_mark
+            } else {
+              ink()
+            }
+          },
+        )
+      },
+    )
+
+    // Mark unread / Mark read
+    let _ = desktop_ui::IconButton(
+      bar,
+      label=fn() { if sel_is_unread() { "标为已读" } else { "标为未读" } },
+      kind=desktop_ui::IconButtonKind::Ghost,
+      size=desktop_ui::IconButtonSize::Small,
+      disabled=fn() { !has_sel() },
+      on_press=fn() { state.toggle_read_selected() },
+      mark=fn(at : view::View, sz : Double, ink : () -> Int64) -> Unit {
+        let _ = desktop_ui::Glyph(
+          at,
+          name=invar_icons::mail(),
+          name_by=fn() { if sel_is_unread() { invar_icons::mail_open() } else { invar_icons::mail() } },
+          size=sz,
+          ink_by=ink,
+        )
+      },
+    )
+
+    // Move to Trash
+    let _ = desktop_ui::IconButton(
+      bar,
+      icon=invar_icons::trash(),
+      label=fn() { "移至回收站" },
+      kind=desktop_ui::IconButtonKind::Ghost,
+      size=desktop_ui::IconButtonSize::Small,
+      disabled=fn() { !has_sel() },
+      on_press=fn() { state.trash_selected() },
+    )
+  })
+}
+
+///| Empty state when no thread is selected.
+#render_thread
+fn read_empty_state(parent : view::View) -> Unit {
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((desktop_tokens::sp_24, 120.0, desktop_tokens::sp_24, desktop_tokens::sp_40)))
+    .center()
+    .gap(desktop_tokens::sp_8)
+
+    let _ = desktop_ui::Label(
+      box,
+      text=fn() { "Offlook" },
+      style=desktop_tokens::TextStyle::Title3,
+      weight=desktop_tokens::w_semibold,
+      ink=desktop_ui::Ink::Primary,
+      centered=true,
+    )
+    let _ = desktop_ui::Label(
+      box,
+      text=fn() { "在左侧选一封邮件，或按 J / K 上下切换。" },
+      style=desktop_tokens::TextStyle::Body,
+      ink=desktop_ui::Ink::Secondary,
+      centered=true,
+    )
+  })
+}
+
+///| Full reading view for the currently selected thread `tid`.
+#render_thread
+fn thread_content(
+  parent : view::View,
+  state : MailUiState,
+  tid : String,
+  cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  // Thread subject
+  let _ = desktop_ui::Label(
+    parent,
+    text=fn() {
+      match cur_thread.get() {
+        Some(t) => t.subject
+        None => {
+          let msgs = state.snapshot.get().active_messages
+          if msgs.length() > 0 { msgs[0].subject } else { "" }
+        }
+      }
+    },
+    style=desktop_tokens::TextStyle::Title2,
+    weight=desktop_tokens::w_semibold,
+    ink=desktop_ui::Ink::Primary,
+    lines=desktop_ui::Lines::Wrap,
+  )
+
+  // Account provider tag + receiving email (separated by space, zero middle dot)
+  let _ = parent.box(fn(meta : view::View) -> Unit {
+    let _ = meta
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(desktop_tokens::sp_8)
+    .padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, desktop_tokens::sp_20)))
+
+    let acct_of_thread = fn() -> Option[mail_core::Account] {
+      let s = state.snapshot.get()
+      match cur_thread.get() {
+        Some(t) => find_account(s, t.account_id)
+        None =>
+        if s.active_messages.length() > 0 {
+          find_account(s, s.active_messages[0].account_id)
+        } else {
+          None
+        }
+      }
+    }
+
+    let _ = desktop_ui::Tag(
+      meta,
+      text=fn() {
+        match acct_of_thread() {
+          Some(a) => provider_label(a.provider)
+          None => "Mail"
+        }
+      },
+      size=desktop_tokens::TagSize::Regular20,
+      tone=fn() { desktop_ui::NoticeTone::Neutral },
+      fill=fn() { desktop_tokens::TagFill::Soft },
+      radius=desktop_tokens::TagRadius::Micro25,
+    )
+
+    let _ = desktop_ui::Label(
+      meta,
+      text=fn() {
+        match acct_of_thread() {
+          Some(a) => a.email
+          None => ""
+        }
+      },
+      style=desktop_tokens::TextStyle::Footnote,
+      ink=desktop_ui::Ink::Secondary,
+      lines=desktop_ui::Lines::One,
+    )
+  })
+
+  // Messages in thread (keyed by message id so unfolding/replies update cleanly)
+  parent.each(
+    fn() { state.snapshot.get().active_messages },
+    fn(m : mail_core::Message) { m.id },
+    fn(slot : view::View, msg_sig : signals::Signal[mail_core::Message]) -> Unit {
+      let msg_fn = fn() { msg_sig.get() }
+      let mid = msg_sig.untracked().id
+      let is_expanded = fn() -> Bool {
+        let msgs = state.snapshot.get().active_messages
+        let is_last = msgs.length() > 0 && msgs[msgs.length() - 1].id == mid
+        is_last ||
+        state.expanded_messages.get().contains(mid) ||
+        state.pending_send_for_message(msg_fn()) is Some(_)
+      }
+
+      let _ = desktop_ui::Separator(slot, tone=desktop_ui::SeparatorTone::RuleHair)
+
+      slot.pick(
+        is_expanded,
+        fn(at : view::View, open : Bool) -> Unit {
+          if open {
+            expanded_message(at, state, tid, msg_fn, body_slot?=body_slot)
+          } else {
+            folded_message(at, state, msg_fn)
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
+    },
+    at_once=true,
+    contents=true,
+  )
+
+  // Bottom inline quick reply bar
+  inline_reply_section(parent, state, tid)
+}
+
+///| Folded earlier message row: single-line summary with `sp_8` horizontal padding & AA contrast.
+#render_thread
+fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_core::Message) -> Unit {
+  let mid = signals::untracked(msg_fn).id
+  let btn = desktop_ui::Pressable(
+    parent,
+    label=fn() {
+      let m = msg_fn()
+      "展开 \{m.from.display()} 的邮件"
+    },
+    on_press=fn() { state.toggle_message_expanded(mid) },
+    feel=desktop_ui::PressFeel::None,
+    radius_by=fn() { desktop_tokens::theme(parent).corner(desktop_tokens::r_m) },
+    children=fn(row : view::View) -> Unit {
+      let _ = row
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_10, desktop_tokens::sp_8, desktop_tokens::sp_10)))
+      .gap(desktop_tokens::sp_12)
+      .radius(view::Live::By(fn() { desktop_tokens::theme(row).corner(desktop_tokens::r_m) }))
+      .ground(view::Live::By(fn() {
+        let th = desktop_tokens::theme(row)
+        if row.pointed_in() { desktop_tokens::over(th.floating, th.hover) } else { 0L }
+      }))
+
+      let _ = row.box(fn(who : view::View) -> Unit {
+        let _ = who.width(view::Live::Is(Some(96.0))).shrink(view::Live::Is(0.0))
+        let _ = desktop_ui::Label(
+          who,
+          text=fn() { msg_fn().from.display() },
+          style=desktop_tokens::TextStyle::Body,
+          ink=desktop_ui::Ink::Primary,
+          lines=desktop_ui::Lines::One,
+        )
+      })
+      let _ = row.box(fn(snip_slot : view::View) -> Unit {
+        let _ = snip_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = desktop_ui::Label(
+          snip_slot,
+          text=fn() {
+            let (main, _, _) = split_quoted_body(msg_fn().body_text)
+            collapse_whitespace(main)
+          },
+          style=desktop_tokens::TextStyle::Body,
+          ink=desktop_ui::Ink::Secondary,
+          lines=desktop_ui::Lines::One,
+        )
+      })
+      let _ = desktop_ui::Label(
+        row,
+        text=fn() { format_msg_time(msg_fn().sent_at_ms, (state.now_ms)(), (state.tz_offset_min)()) },
+        style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Secondary,
+        tabular=true,
+        lines=desktop_ui::Lines::NoCut,
+      )
+    },
+  )
+  let _ = btn.fills_across(view::Live::Is(true))
+}
+
+///| Expanded message view with sender header, privacy banner, reactive `MessageBodySlot`,
+///| quote toggle, invite card, non-ics attachments, and targeted 5-second undo-send bar.
+#render_thread
+fn expanded_message(
+  parent : view::View,
+  state : MailUiState,
+  tid : String,
+  msg_fn : () -> mail_core::Message,
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  let mid = signals::untracked(msg_fn).id
+  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let on_open_link = fn(href : String) -> Unit { state.open_link(href) }
+
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((0.0, desktop_tokens::sp_16, 0.0, desktop_tokens::sp_20)))
+    .gap(desktop_tokens::sp_12)
+
+    // Sender header
+    let _ = sec.box(fn(head : view::View) -> Unit {
+      let _ = head.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_2)
+      let _ = head.box(fn(line1 : view::View) -> Unit {
+        let _ = line1.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+
+        let _ = desktop_ui::Label(
+          line1,
+          text=fn() { msg_fn().from.display() },
+          style=desktop_tokens::TextStyle::Body,
+          weight=desktop_tokens::w_medium,
+          ink=desktop_ui::Ink::Primary,
+          lines=desktop_ui::Lines::NoCut,
+        )
+        let _ = line1.box(fn(addr_slot : view::View) -> Unit {
+          let _ = addr_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(
+            addr_slot,
+            text=fn() { msg_fn().from.email },
+            style=desktop_tokens::TextStyle::Footnote,
+            ink=desktop_ui::Ink::Secondary,
+            lines=desktop_ui::Lines::One,
+          )
+        })
+        let _ = desktop_ui::Label(
+          line1,
+          text=fn() { format_msg_time(msg_fn().sent_at_ms, (state.now_ms)(), (state.tz_offset_min)()) },
+          style=desktop_tokens::TextStyle::Footnote,
+          ink=desktop_ui::Ink::Secondary,
+          tabular=true,
+          lines=desktop_ui::Lines::NoCut,
+        )
+      })
+      let _ = desktop_ui::Label(
+        head,
+        text=fn() { "发给 \{join_addresses(msg_fn().to)}" },
+        style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Secondary,
+        lines=desktop_ui::Lines::One,
+      )
+    })
+
+    // Remote image privacy banner (shown whenever message references remote images or trackers)
+    sec.pick(
+      fn() {
+        let (imgs, pixels) = remote_image_counts(msg_fn())
+        imgs > 0 || pixels > 0
+      },
+      fn(slot : view::View, has_remote : Bool) -> Unit {
+        if has_remote {
+          remote_image_banner(slot, state, tid, msg_fn)
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    // Reactive MessageBodySlot: mounted once per message so toggling remote images or async body fill
+    // updates in place without tearing down an embedded NativeView::site.
+    let _ = sec.box(fn(body_host : view::View) -> Unit {
+      let _ = body_host.fills_across(view::Live::Is(true))
+      match body_slot {
+        Some(custom) => (custom.render)(body_host, msg_fn, images_allowed, on_open_link)
+        None => default_message_body(body_host, msg_fn, images_allowed, on_open_link)
+      }
+    })
+
+    // Quoted older messages toggle ("显示引用的 N 封较早邮件 ▾")
+    sec.pick(
+      fn() {
+        let (_, qn, _) = split_quoted_body(msg_fn().body_text)
+        qn > 0
+      },
+      fn(slot : view::View, has_quote : Bool) -> Unit {
+        if has_quote {
+          let is_open = fn() -> Bool { state.expanded_quotes.get().contains(mid) }
+          let _ = slot.box(fn(qwrap : view::View) -> Unit {
+            let _ = qwrap.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
+            let _ = qwrap.box(fn(btn_row : view::View) -> Unit {
+              let _ = btn_row.row(view::Live::Is(true))
+              let _ = desktop_ui::Button(
+                btn_row,
+                label=fn() {
+                  let (_, qn, _) = split_quoted_body(msg_fn().body_text)
+                  if is_open() { "收起引用" } else { "显示引用的 \{qn} 封较早邮件" }
+                },
+                kind=desktop_ui::ButtonKind::Secondary,
+                size=desktop_ui::ButtonSize::Xs,
+                trailing_icon=invar_icons::chevron_down(),
+                on_press=fn() { state.toggle_quote(mid) },
+              )
+            })
+            qwrap.pick(
+              is_open,
+              fn(qslot : view::View, open : Bool) -> Unit {
+                if open {
+                  let _ = qslot.box(fn(qbox : view::View) -> Unit {
+                    let _ = qbox
+                    .row(view::Live::Is(true))
+                    .fills_across(view::Live::Is(true))
+                    .max_width(view::Live::Is(Some(580.0)))
+                    .gap(desktop_tokens::sp_12)
+                    let _ = qbox.box(fn(bar : view::View) -> Unit {
+                      let _ = bar
+                      .width(view::Live::Is(Some(2.0)))
+                      .shrink(view::Live::Is(0.0))
+                      .ground(view::Live::By(fn() { desktop_tokens::theme(bar).rule }))
+                    })
+                    let _ = qbox.box(fn(qtext : view::View) -> Unit {
+                      let _ = qtext.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_6)
+                      let (_, _, quoted) = split_quoted_body(signals::untracked(msg_fn).body_text)
+                      for line in quoted.split("\n") {
+                        let s = line.to_string().trim().to_string()
+                        if s != "" {
+                          let _ = desktop_ui::Label(
+                            qtext,
+                            text=fn() { s },
+                            style=desktop_tokens::TextStyle::Body,
+                            ink=desktop_ui::Ink::Secondary,
+                            lines=desktop_ui::Lines::Wrap,
+                          )
+                        }
+                      }
+                    })
+                  })
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    // Calendar invite card (when `.ics` invite is present)
+    sec.pick(
+      fn() { msg_fn().invite is Some(_) },
+      fn(slot : view::View, has_inv : Bool) -> Unit {
+        if has_inv {
+          calendar_invite_card(slot, state, msg_fn)
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    // Non-`.ics` attachment chips (remains visible even when a message also has a calendar invite)
+    sec.pick(
+      fn() { non_ics_attachments(msg_fn()).length() > 0 },
+      fn(slot : view::View, has_atts : Bool) -> Unit {
+        if has_atts {
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .wraps(view::Live::Is(Some(desktop_tokens::sp_8)))
+            .gap(desktop_tokens::sp_8)
+            .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+            let atts = non_ics_attachments(signals::untracked(msg_fn))
+            for att in atts {
+              let a = att
+              let _ = desktop_ui::Button(
+                row,
+                label=fn() { a.filename },
+                value=fn() { format_size_bytes(a.size_bytes) },
+                kind=desktop_ui::ButtonKind::Outline,
+                size=desktop_ui::ButtonSize::M,
+                icon=invar_icons::file(),
+                on_press=fn() { state.save_attachment(a) },
+              )
+            }
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
+    // Pending 5-second undo-send bar with targeted `undo_id` (never `None`!)
+    sec.pick(
+      fn() { state.pending_send_for_message(msg_fn()) },
+      fn(slot : view::View, pending : Option[PendingSendRecord]) -> Unit {
+        match pending {
+          Some(rec) => {
+            let _ = slot.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+              let _ = desktop_ui::Label(
+                row,
+                text=fn() { "将在 5 秒后发送" },
+                style=desktop_tokens::TextStyle::Footnote,
+                ink=desktop_ui::Ink::Secondary,
+              )
+              let _ = desktop_ui::Button(
+                row,
+                label=fn() { "撤销发送" },
+                kind=desktop_ui::ButtonKind::Ghost,
+                size=desktop_ui::ButtonSize::Xs,
+                on_press=fn() { state.trigger_undo(rec.undo_id) },
+              )
+            })
+          }
+          None => ()
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+  })
+}
+
+///| Privacy banner for messages with remote images / tracking pixels.
+#render_thread
+fn remote_image_banner(
+  parent : view::View,
+  state : MailUiState,
+  tid : String,
+  msg_fn : () -> mail_core::Message,
+) -> Unit {
+  let shown = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let _ = desktop_ui::Surface(
+    parent,
+    kind=desktop_ui::SurfaceKind::Well,
+    radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Ml),
+    children=fn(bar : view::View) -> Unit {
+      let _ = bar
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_6, desktop_tokens::sp_8, desktop_tokens::sp_6)))
+      .gap(desktop_tokens::sp_8)
+      .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(bar).hair) }))
+
+      let _ = desktop_ui::Glyph(bar, name=invar_icons::shield(), size=16.0, ink=desktop_ui::Ink::Secondary)
+      let _ = bar.box(fn(msg_slot : view::View) -> Unit {
+        let _ = msg_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = desktop_ui::Label(
+          msg_slot,
+          text=fn() {
+            if shown() {
+              "图片已显示，追踪像素仍被拦截"
+            } else {
+              let (imgs, _) = remote_image_counts(msg_fn())
+              "已拦截 \{imgs} 张远程图片与追踪像素"
+            }
+          },
+          style=desktop_tokens::TextStyle::Body,
+          ink=desktop_ui::Ink::Secondary,
+          lines=desktop_ui::Lines::One,
+        )
+      })
+      bar.pick(
+        shown,
+        fn(slot : view::View, is_shown : Bool) -> Unit {
+          if is_shown {
+            let _ = desktop_ui::Button(
+              slot,
+              label=fn() { "重新隐藏" },
+              kind=desktop_ui::ButtonKind::Secondary,
+              size=desktop_ui::ButtonSize::S,
+              on_press=fn() { state.toggle_remote_images(tid) },
+            )
+          } else {
+            let _ = desktop_ui::Button(
+              slot,
+              label=fn() { "显示图片" },
+              kind=desktop_ui::ButtonKind::Outline,
+              size=desktop_ui::ButtonSize::S,
+              on_press=fn() { state.toggle_remote_images(tid) },
+            )
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
+    },
+  )
+}
+
+///| Generic pure-Invar message body renderer (zero demo special-casing).
+///| Reacts cleanly to async body updates.
+#render_thread
+pub fn default_message_body(
+  parent : view::View,
+  msg_fn : () -> mail_core::Message,
+  _images_allowed : () -> Bool,
+  _on_open_link : (String) -> Unit,
+) -> Unit {
+  parent.pick(
+    fn() { msg_fn().body_text },
+    fn(slot : view::View, raw_body : String) -> Unit {
+      let (main_body, _, _) = split_quoted_body(raw_body)
+      let _ = slot.box(fn(col : view::View) -> Unit {
+        let _ = col
+        .fills_across(view::Live::Is(true))
+        .max_width(view::Live::Is(Some(580.0)))
+        .gap(desktop_tokens::sp_12)
+        .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+
+        for para in main_body.split("\n\n") {
+          let p = para.to_string().trim().to_string()
+          if p != "" {
+            let _ = desktop_ui::Label(
+              col,
+              text=fn() { p },
+              style=desktop_tokens::TextStyle::Subheadline,
+              line=24.0,
+              ink=desktop_ui::Ink::Primary,
+              lines=desktop_ui::Lines::Wrap,
+            )
+          }
+        }
+      })
+    },
+    at_once=true,
+    contents=true,
+  )
+}
+
+///| `.ics` calendar invite card with immediate RSVP feedback (zero `·` middle dot).
+///| Clicking "更改" expands the choice buttons locally without emitting `RespondInvite(NeedsAction)`.
+#render_thread
+fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () -> mail_core::Message) -> Unit {
+  let _ = desktop_ui::Surface(
+    parent,
+    kind=desktop_ui::SurfaceKind::Well,
+    radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Lg),
+    children=fn(card : view::View) -> Unit {
+      let _ = card
+      .fills_across(view::Live::Is(true))
+      .max_width(view::Live::Is(Some(520.0)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16)))
+      .gap(desktop_tokens::sp_16)
+      .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(card).hair) }))
+
+      // Left date block
+      let _ = card.box(fn(cal : view::View) -> Unit {
+        let _ = cal.width(view::Live::Is(Some(48.0))).shrink(view::Live::Is(0.0)).center().gap(desktop_tokens::sp_2)
+        let _ = desktop_ui::Label(
+          cal,
+          text=fn() {
+            match msg_fn().invite {
+              Some(inv) => format_invite_display(inv, (state.tz_offset_min)()).0
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Footnote,
+          ink=desktop_ui::Ink::Secondary,
+          centered=true,
+        )
+        let _ = desktop_ui::Label(
+          cal,
+          text=fn() {
+            match msg_fn().invite {
+              Some(inv) => format_invite_display(inv, (state.tz_offset_min)()).1
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Title1,
+          weight=desktop_tokens::w_semibold,
+          ink=desktop_ui::Ink::Primary,
+          tabular=true,
+          centered=true,
+        )
+        let _ = desktop_ui::Label(
+          cal,
+          text=fn() {
+            match msg_fn().invite {
+              Some(inv) => format_invite_display(inv, (state.tz_offset_min)()).2
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Footnote,
+          ink=desktop_ui::Ink::Secondary,
+          centered=true,
+        )
+      })
+
+      // Right details + RSVP actions
+      let _ = card.box(fn(main : view::View) -> Unit {
+        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_4)
+
+        let _ = desktop_ui::Label(
+          main,
+          text=fn() {
+            match msg_fn().invite {
+              Some(inv) => inv.summary
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Subheadline,
+          weight=desktop_tokens::w_medium,
+          ink=desktop_ui::Ink::Primary,
+          lines=desktop_ui::Lines::Wrap,
+        )
+        let _ = desktop_ui::Label(
+          main,
+          text=fn() {
+            match msg_fn().invite {
+              Some(inv) => format_invite_display(inv, (state.tz_offset_min)()).3
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Body,
+          ink=desktop_ui::Ink::Secondary,
+          tabular=true,
+          lines=desktop_ui::Lines::Wrap,
+        )
+        let _ = desktop_ui::Label(
+          main,
+          text=fn() {
+            let m = msg_fn()
+            match m.invite {
+              Some(inv) => {
+                let others = m.to.length() - 1
+                if others <= 0 {
+                  "\{inv.organizer.display()} 邀请了你"
+                } else {
+                  "\{inv.organizer.display()} 邀请了你和另外 \{others} 人"
+                }
+              }
+              None => ""
+            }
+          },
+          style=desktop_tokens::TextStyle::Footnote,
+          ink=desktop_ui::Ink::Secondary,
+          lines=desktop_ui::Lines::Wrap,
+        )
+
+        let _ = main.box(fn(acts : view::View) -> Unit {
+          let _ = acts.padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0)))
+          acts.pick(
+            fn() {
+              let m = msg_fn()
+              let editing = state.editing_rsvp_ids.get().contains(m.id)
+              let st = match m.invite {
+                Some(inv) => inv.status
+                None => mail_core::RsvpStatus::NeedsAction
+              }
+              (st, editing)
+            },
+            fn(slot : view::View, pair : (mail_core::RsvpStatus, Bool)) -> Unit {
+              let (status, editing) = pair
+              let m = signals::untracked(msg_fn)
+              let uid = match m.invite {
+                Some(inv) => inv.uid
+                None => ""
+              }
+              let org = match m.invite {
+                Some(inv) => short_name(inv.organizer.display())
+                None => ""
+              }
+              let choose = fn(next_st : mail_core::RsvpStatus) {
+                state.set_editing_rsvp(m.id, false)
+                state.emit(.RespondInvite(m.id, uid, next_st))
+              }
+              let _ = slot.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+                if status == .NeedsAction || editing {
+                  let _ = desktop_ui::Button(
+                    row,
+                    label=fn() { "接受" },
+                    kind=desktop_ui::ButtonKind::Ink,
+                    size=desktop_ui::ButtonSize::S,
+                    on_press=fn() { choose(.Accepted) },
+                  )
+                  let _ = desktop_ui::Button(
+                    row,
+                    label=fn() { "暂定" },
+                    kind=desktop_ui::ButtonKind::Outline,
+                    size=desktop_ui::ButtonSize::S,
+                    on_press=fn() { choose(.Tentative) },
+                  )
+                  let _ = desktop_ui::Button(
+                    row,
+                    label=fn() { "婉拒" },
+                    kind=desktop_ui::ButtonKind::Outline,
+                    size=desktop_ui::ButtonSize::S,
+                    on_press=fn() { choose(.Declined) },
+                  )
+                  if editing {
+                    let _ = desktop_ui::Button(
+                      row,
+                      label=fn() { "取消" },
+                      kind=desktop_ui::ButtonKind::Ghost,
+                      size=desktop_ui::ButtonSize::Xs,
+                      on_press=fn() { state.set_editing_rsvp(m.id, false) },
+                    )
+                  }
+                } else {
+                  let text = match status {
+                    .Accepted => "已接受"
+                    .Tentative => "已暂定"
+                    .Declined => "已婉拒"
+                    .NeedsAction => ""
+                  }
+                  let _ = desktop_ui::Glyph(row, name=invar_icons::check(), size=14.0, ink=desktop_ui::Ink::Primary)
+                  let _ = desktop_ui::Label(
+                    row,
+                    text=fn() { text },
+                    style=desktop_tokens::TextStyle::Body,
+                    weight=desktop_tokens::w_medium,
+                    ink=desktop_ui::Ink::Primary,
+                  )
+                  let _ = desktop_ui::Label(
+                    row,
+                    text=fn() { "已回复 \{org}" },
+                    style=desktop_tokens::TextStyle::Footnote,
+                    ink=desktop_ui::Ink::Secondary,
+                  )
+                  let _ = desktop_ui::Button(
+                    row,
+                    label=fn() { "更改" },
+                    kind=desktop_ui::ButtonKind::Ghost,
+                    size=desktop_ui::ButtonSize::Xs,
+                    on_press=fn() { state.set_editing_rsvp(m.id, true) },
+                  )
+                }
+              })
+            },
+            at_once=true,
+            contents=true,
+          )
+        })
+      })
+    },
+  )
+}
+
+///| Bottom inline quick reply stub (`↩ 回复 ... [R]`) and expandable inline composer.
+#render_thread
+fn inline_reply_section(parent : view::View, state : MailUiState, tid : String) -> Unit {
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0))).gap(desktop_tokens::sp_16)
+    let _ = desktop_ui::Separator(wrap, tone=desktop_ui::SeparatorTone::RuleHair)
+
+    let target_label = fn() -> String { join_addresses(reply_recipients(state.snapshot.get())) }
+
+    wrap.pick(
+      fn() { state.reply_open_for.get() == Some(tid) },
+      fn(slot : view::View, is_open : Bool) -> Unit {
+        if !is_open {
+          let stub = desktop_ui::Pressable(
+            slot,
+            label=fn() { "回复 \{target_label()}" },
+            on_press=fn() { state.open_reply() },
+            feel=desktop_ui::PressFeel::None,
+            radius_by=fn() { desktop_tokens::theme(slot).corner(desktop_tokens::r_ml) },
+            children=fn(bar : view::View) -> Unit {
+              let _ = desktop_ui::surface(
+                bar,
+                desktop_ui::SurfaceKind::Field,
+                radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Ml),
+              )
+              let _ = bar
+              .fills_across(view::Live::Is(true))
+              .row(view::Live::Is(true))
+              .height(view::Live::Is(Some(40.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12, 0.0)))
+              .gap(desktop_tokens::sp_8)
+              .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(bar).hair) }))
+
+              let _ = desktop_ui::Glyph(bar, name=invar_icons::reply(), size=16.0, ink=desktop_ui::Ink::Secondary)
+              let _ = bar.box(fn(lbl_slot : view::View) -> Unit {
+                let _ = lbl_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = desktop_ui::Label(
+                  lbl_slot,
+                  text=fn() {
+                    let draft = state.reply_drafts.get(tid).unwrap_or("").trim().to_string()
+                    if draft != "" { "草稿：\{draft}" } else { "回复 \{target_label()}" }
+                  },
+                  style=desktop_tokens::TextStyle::Body,
+                  ink_by=fn() {
+                    let th = desktop_tokens::theme(bar)
+                    let draft = state.reply_drafts.get(tid).unwrap_or("").trim().to_string()
+                    if draft != "" { th.ink } else { th.ink2 }
+                  },
+                  lines=desktop_ui::Lines::One,
+                )
+              })
+              let _ = desktop_ui::Kbd(bar, keys=["R"], look=desktop_tokens::KbdLook::Flat)
+            },
+          )
+          let _ = stub.fills_across(view::Live::Is(true))
+        } else {
+          let _ = desktop_ui::Surface(
+            slot,
+            kind=desktop_ui::SurfaceKind::Field,
+            radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Ml),
+            children=fn(box : view::View) -> Unit {
+              let _ = box
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+              .gap(desktop_tokens::sp_8)
+              .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(box).hair) }))
+
+              let _ = desktop_ui::Label(
+                box,
+                text=fn() { "回复 \{target_label()}" },
+                style=desktop_tokens::TextStyle::Footnote,
+                ink=desktop_ui::Ink::Secondary,
+              )
+
+              let _ = desktop_ui::Textarea(
+                box,
+                field=state.reply_field,
+                placeholder=fn() { "写回复" },
+                label=fn() { "回复内容" },
+                rows=3,
+                max_rows=10,
+                size=desktop_tokens::FieldSize::M,
+                on_change=fn(v : String) { state.reply_drafts.set(tid, v) },
+                on_submit=fn(_) { state.send_reply() },
+              )
+
+              let _ = box.box(fn(foot : view::View) -> Unit {
+                let _ = foot
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(desktop_tokens::sp_8)
+
+                let _ = foot.box(fn(from_slot : view::View) -> Unit {
+                  let _ = from_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  let _ = desktop_ui::Label(
+                    from_slot,
+                    text=fn() {
+                      let s = state.snapshot.get()
+                      let aid = if s.active_messages.length() > 0 { s.active_messages[0].account_id } else { "" }
+                      match find_account(s, aid) {
+                        Some(a) => "从 \{a.email} 发出"
+                        None => ""
+                      }
+                    },
+                    style=desktop_tokens::TextStyle::Footnote,
+                    ink=desktop_ui::Ink::Secondary,
+                    lines=desktop_ui::Lines::One,
+                  )
+                })
+
+                let _ = desktop_ui::Button(
+                  foot,
+                  label=fn() { "收起" },
+                  kind=desktop_ui::ButtonKind::Ghost,
+                  size=desktop_ui::ButtonSize::S,
+                  on_press=fn() { state.close_reply() },
+                )
+
+                let _ = desktop_ui::Button(
+                  foot,
+                  label=fn() { "发送 ⌘↵" },
+                  kind=desktop_ui::ButtonKind::Ink,
+                  size=desktop_ui::ButtonSize::S,
+                  disabled=fn() { state.reply_field.text().trim() == "" },
+                  on_press=fn() { state.send_reply() },
+                )
+              })
+            },
+          )
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+  })
+}
