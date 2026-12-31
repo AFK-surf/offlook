@@ -597,7 +597,8 @@ fn expanded_message(
             .wraps(view::Live::Is(Some(desktop_tokens::sp_8)))
             .gap(desktop_tokens::sp_8)
             .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
-            let atts = non_ics_attachments(signals::untracked(msg_fn))
+            let m0 = signals::untracked(msg_fn)
+            let atts = non_ics_attachments(m0)
             for att in atts {
               let a = att
               let _ = desktop_ui::Button(
@@ -607,7 +608,7 @@ fn expanded_message(
                 kind=desktop_ui::ButtonKind::Outline,
                 size=desktop_ui::ButtonSize::M,
                 icon=invar_icons::file(),
-                on_press=fn() { state.save_attachment(a) },
+                on_press=fn() { state.save_attachment(m0.account_id, m0.id, a) },
               )
             }
           })

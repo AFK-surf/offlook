@@ -836,6 +836,14 @@ fn add_connecting_step(parent : view::View, state : MailUiState, email : String)
 
 #render_thread
 fn add_failed_step(parent : view::View, state : MailUiState, err : String) -> Unit {
+  let is_oauth = match state.last_add_request.v {
+    Some(req) =>
+    match req.kind {
+      .Google | .Microsoft => true
+      .Imap => false
+    }
+    None => false
+  }
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
     let _ = desktop_ui::Label(
@@ -845,6 +853,34 @@ fn add_failed_step(parent : view::View, state : MailUiState, err : String) -> Un
       ink=desktop_ui::Ink::Danger,
       lines=desktop_ui::Lines::Wrap,
     )
+    if is_oauth {
+      let _ = col.box(fn(g : view::View) -> Unit {
+        let _ = g.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_4)
+        let _ = desktop_ui::Label(
+          g,
+          text=fn() { "自定义 OAuth Client ID" },
+          style=desktop_tokens::TextStyle::Footnote,
+          ink=desktop_ui::Ink::Secondary,
+        )
+        let _ = desktop_ui::Input(
+          g,
+          field=state.oauth_client_id_field,
+          placeholder=fn() { "输入自定义 OAuth Client ID 后点击重试" },
+          label=fn() { "OAuth Client ID" },
+          size=desktop_tokens::FieldSize::M,
+        )
+      })
+      let _ = col.box(fn(alt_row : view::View) -> Unit {
+        let _ = alt_row.row(view::Live::Is(true)).gap(desktop_tokens::sp_8)
+        let _ = desktop_ui::Button(
+          alt_row,
+          label=fn() { "改用应用专用密码 (IMAP)" },
+          kind=desktop_ui::ButtonKind::Ghost,
+          size=desktop_ui::ButtonSize::S,
+          on_press=fn() { state.add_step.set(AddAccountStep::ImapForm) },
+        )
+      })
+    }
     let _ = col.box(fn(foot : view::View) -> Unit {
       let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End).gap(desktop_tokens::sp_8)
       let _ = desktop_ui::Button(

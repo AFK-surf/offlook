@@ -142,6 +142,7 @@ jobs:
           set -eu
           "$PIONC" check .
           "$PIONC" check cmd/mail_app
+          "$PIONC" check cmd/mail_shots
           "$PIONC" test .
           "$PIONC" test cmd/mail_app
 

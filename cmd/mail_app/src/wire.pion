@@ -17,6 +17,7 @@ pub enum WorkerReq {
   NoticeOpened(String)
   FetchCid(String, String, String)
   FetchRemoteImg(String, String)
+  SaveAttachment(String, String, String, String)
 }
 
 ///| Send-clean responses from background worker thread -> render thread.
@@ -27,6 +28,7 @@ pub enum WorkerResp {
   AddFailed(Int, String)
   CidReady(String, String, String, String, ImmBytes)
   RemoteImgReady(String, String, ImmBytes)
+  RemoteImgFailed(String)
   ClearAccountCid(String)
   NoticeShow(String, String, String, String, Bool)
   NoticeCancel(String)

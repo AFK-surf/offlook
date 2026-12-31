@@ -4484,3 +4484,26 @@ pub fn MailStore::requeue_send_retry(
   let _ = stmt.finalize()
   res
 }
+
+///| Counts unread Inbox messages belonging to non-muted accounts (used for OS Dock/taskbar badge).
+pub fn MailStore::count_unmuted_inbox_unread(self : MailStore) -> Result[Int, StoreError] {
+  let stmt = match
+  self.db.prepare(
+    "SELECT COUNT(*) FROM messages m JOIN accounts a ON a.id = m.account_id " +
+    "WHERE m.folder = 'inbox' AND m.unread != 0 AND a.muted = 0;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(n) => Ok(n.to_int())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}

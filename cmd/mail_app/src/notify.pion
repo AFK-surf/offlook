@@ -50,6 +50,7 @@ pub struct NoticeSink {
   pub shown : Array[ShownNotice]
   pub cancelled : Array[String]
   pub opened_urls : Array[String]
+  pub badges : Array[Int]
   pub mut badge : Int
   pub mut pending_opened : String
 }
@@ -59,6 +60,7 @@ pub fn NoticeSink::new() -> NoticeSink {
     shown: [],
     cancelled: [],
     opened_urls: [],
+    badges: [],
     badge: 0,
     pending_opened: "",
   }
@@ -101,7 +103,9 @@ pub fn NoticeSink::poll_opened(self : NoticeSink) -> String {
 }
 
 pub fn NoticeSink::set_badge(self : NoticeSink, unread : Int) -> Unit {
-  self.badge = if unread < 0 { 0 } else { unread }
+  let clamped = if unread < 0 { 0 } else { unread }
+  self.badge = clamped
+  self.badges.push(clamped)
 }
 
 pub fn NoticeSink::open_external_url(self : NoticeSink, raw_url : String) -> Bool {
