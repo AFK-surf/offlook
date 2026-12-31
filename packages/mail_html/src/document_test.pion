@@ -1,0 +1,95 @@
+///| Document builder, CSP switching, light/dark CSS, and plain-text rendering tests.
+
+import "strs"
+
+test "render_html_email switches CSP, adds x-dns-prefetch-control, and applies light/dark theme CSS" {
+  let raw = "<p style=\"color:#000\">Hi team</p>" +
+  "<img src=\"https://cdn.example.com/banner.png\" width=\"600\" height=\"200\">" +
+  "<img src=\"https://track.example.com/pixel.gif\" width=\"1\" height=\"1\">" +
+  "<img src=\"cid:sig@example.com\" width=\"80\" height=\"24\">"
+
+  let blocked_doc = render_html_email(raw, .Light, false)
+  assert_eq(
+    blocked_doc.csp,
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; script-src 'none'; form-action 'none'",
+  )
+  assert_eq(blocked_doc.blocked_remote_images, 1)
+  assert_eq(blocked_doc.stripped_tracker_count, 1)
+  assert_eq(blocked_doc.referenced_cids, ["sig@example.com"])
+  assert_eq(strs::index_of_from(blocked_doc.html, "x-dns-prefetch-control", 0) >= 0, true)
+  assert_eq(strs::index_of_from(blocked_doc.html, "#FAF9F7", 0) >= 0, true)
+  assert_eq(strs::index_of_from(blocked_doc.html, "offlook-light", 0) >= 0, true)
+  assert_eq(strs::index_of_from(blocked_doc.html, "img-src 'self' data: https:", 0), -1)
+
+  let allowed_dark = render_html_email(raw, .Dark, true)
+  assert_eq(
+    allowed_dark.csp,
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'none'; script-src 'none'; form-action 'none'",
+  )
+  assert_eq(allowed_dark.blocked_remote_images, 0)
+  assert_eq(allowed_dark.stripped_tracker_count, 1)
+  assert_eq(allowed_dark.referenced_cids, ["sig@example.com"])
+  assert_eq(strs::index_of_from(allowed_dark.html, "#141619", 0) >= 0, true)
+  assert_eq(strs::index_of_from(allowed_dark.html, "#EAECEF", 0) >= 0, true)
+  assert_eq(strs::index_of_from(allowed_dark.html, "filter:brightness(0.88)", 0) >= 0, true)
+  // Bare `#000` stripped in dark mode so body inherits `#EAECEF`.
+  assert_eq(strs::index_of_from(allowed_dark.html, "color: #000", 0), -1)
+}
+
+test "render_plain_text stops URLs before CJK, rejects bare mailto, preserves bottom reply and pure forwards" {
+  let text = "Hello <script>alert(1)</script>\n" +
+  "请看 https://docs.example.com/spec。请查收，并联系 mailto:maya@example.org 或 bare mailto:。\n" +
+  "Ignore javascript:alert(1) here.\n\n" +
+  "> Previous line 1\n" +
+  "> Previous line 2\n\n" +
+  "Bottom reply stays visible."
+
+  let doc = render_plain_text(text, .Dark)
+  assert_eq(doc.has_collapsed_quote, true)
+  assert_eq(strs::index_of_from(doc.html, "<script>", 0), -1)
+  assert_eq(strs::index_of_from(doc.html, "&lt;script&gt;alert(1)&lt;/script&gt;", 0) >= 0, true)
+  // URL cleanly truncated before Chinese `。请查收`.
+  assert_eq(
+    strs::index_of_from(
+      doc.html,
+      "<a href=\"https://docs.example.com/spec\" data-offlook-href=\"https://docs.example.com/spec\" rel=\"noopener noreferrer\">https://docs.example.com/spec</a>。请查收",
+      0,
+    ) >= 0,
+    true,
+  )
+  assert_eq(strs::index_of_from(doc.html, "href=\"mailto:maya@example.org\"", 0) >= 0, true)
+  // Bare `mailto:` must NOT become `<a href="mailto">`.
+  assert_eq(strs::index_of_from(doc.html, "href=\"mailto\"", 0), -1)
+  assert_eq(strs::index_of_from(doc.html, "href=\"javascript:", 0), -1)
+  // Bottom reply stays outside `</details>`.
+  let close_details = strs::index_of_from(doc.html, "</details>", 0)
+  let bottom_idx = strs::index_of_from(doc.html, "Bottom reply stays visible.", 0)
+  assert_eq(close_details >= 0 && bottom_idx > close_details, true)
+
+  // Pure forwarded plain-text email stays expanded.
+  let pure_fwd = "---------- Forwarded message ---------\nFrom: lin@example.com\nSee details below."
+  let fwd_doc = render_plain_text(pure_fwd, .Light)
+  assert_eq(fwd_doc.has_collapsed_quote, false)
+  assert_eq(strs::index_of_from(fwd_doc.html, "<details", 0), -1)
+}
+
+test "render_plain_text handles 500 URLs on one line in linear time" {
+  let sb = StringBuilder::with_capacity(20000)
+  let mut i = 0
+  while i < 500 {
+    if i > 0 {
+      sb.write_string(" ")
+    }
+    sb.write_string("https://docs.example.com/p/")
+    sb.write_string(i.to_string())
+    i = i + 1
+  }
+  let doc = render_plain_text(sb.to_string(), .Light)
+  assert_eq(strs::count(doc.html, "data-offlook-href="), 500)
+}
+
+test "render_plain_text handles 20000 invalid mailto tokens in linear time" {
+  let line = strs::repeat("mailto:abc ", 20000)
+  let doc = render_plain_text(line, .Light)
+  assert_eq(strs::index_of_from(doc.html, "<a ", 0), -1)
+}

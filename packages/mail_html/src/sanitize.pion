@@ -1,0 +1,1748 @@
+///| HTML5 AST whitelist sanitizer, static heuristic tracker pixel stripper,
+///| remote image gate, `cid:` inline image mapper, and dark-mode color normalizer.
+
+import "base64"
+import "html"
+import "strs"
+import "url"
+
+///| Options controlling HTML email sanitization.
+#derive(Eq)
+pub struct SanitizeOptions {
+  pub allow_remote_images : Bool
+  pub collapse_quotes : Bool
+  pub dark_mode : Bool
+}
+
+///| Default privacy-first options: block remote images, collapse quoted history, light mode.
+pub fn SanitizeOptions::default() -> SanitizeOptions {
+  SanitizeOptions::{
+    allow_remote_images: false,
+    collapse_quotes: true,
+    dark_mode: false,
+  }
+}
+
+///| Structured result of sanitizing an HTML email body.
+#derive(Eq)
+pub struct SanitizeResult {
+  pub html : String
+  pub blocked_remote_images : Int
+  pub stripped_tracker_count : Int
+  pub has_collapsed_quote : Bool
+  pub referenced_cids : Array[String]
+}
+
+///| Internal mutable state threaded through the iterative AST walk.
+struct SanitizeState {
+  options : SanitizeOptions
+  mut blocked_remote_images : Int
+  mut stripped_tracker_count : Int
+  mut has_collapsed_quote : Bool
+  mut has_visible_text : Bool
+  referenced_cids : Array[String]
+  seen_cids : Map[String, Bool]
+}
+
+///| Explicit traversal frame for zero-recursion DOM sanitization.
+enum WalkFrame {
+  /// Process `siblings[idx .. end)` with `(in_quote, ancestor_hidden, no_visible_after)`.
+  Range(Array[html::Node], Int, Int, Bool, Bool, Bool)
+  /// Emit closing `</tag>`.
+  CloseTag(String)
+  /// Pop the top quote StringBuilder and emit `<details class="offlook-quote">` if non-empty.
+  EndQuote
+}
+
+///| Sanitize an HTML email string with explicit options.
+///| Enforces a 512-level parse depth limit and uses an explicit stack (zero recursion).
+pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeResult {
+  let parse_opts = html::ParseOptions::{
+    limits: html::Limits::{
+      max_depth: 512,
+      max_nodes: 200000,
+      max_attributes: 50000,
+    },
+  }
+  let doc = match html::Document::parse_with_options(raw_html, parse_opts) {
+    Ok(d) => d
+    Err(_) =>
+    return SanitizeResult::{
+      html: "",
+      blocked_remote_images: 0,
+      stripped_tracker_count: 0,
+      has_collapsed_quote: false,
+      referenced_cids: [],
+    }
+  }
+  let state = SanitizeState::{
+    options,
+    blocked_remote_images: 0,
+    stripped_tracker_count: 0,
+    has_collapsed_quote: false,
+    has_visible_text: false,
+    referenced_cids: [],
+    seen_cids: Map::new(),
+  }
+  let root = find_body_or_root(doc.root())
+  let root_sb = StringBuilder::with_capacity(raw_html.length() + 64)
+  let sb_stack : Array[StringBuilder] = [root_sb]
+  let root_children = root.children()
+  let stack : Array[WalkFrame] = [
+    WalkFrame::Range(root_children, 0, root_children.length(), false, false, false),
+  ]
+
+  while stack.length() > 0 {
+    let frame = match stack.pop() {
+      Some(f) => f
+      None => break
+    }
+    match frame {
+      .CloseTag(tag) => {
+        let cur_sb = sb_stack[sb_stack.length() - 1]
+        cur_sb.write_string("</")
+        cur_sb.write_string(tag)
+        cur_sb.write_byte((62).to_byte()) // '>'
+      }
+      .EndQuote => {
+        match sb_stack.pop() {
+          Some(qsb) => {
+            let inner = qsb.to_string()
+            if strs::trim_space(inner).length() > 0 {
+              state.has_collapsed_quote = true
+              let parent_sb = sb_stack[sb_stack.length() - 1]
+              parent_sb.write_string(wrap_collapsed_quote(inner))
+            }
+          }
+          None => ()
+        }
+      }
+      .Range(siblings, idx, end_idx, in_quote, ancestor_hidden, no_visible_after) => {
+        if idx >= end_idx {
+          continue
+        }
+        let child = siblings[idx]
+        let cur_sb = sb_stack[sb_stack.length() - 1]
+        let mut next_no_visible_after = no_visible_after
+
+        // Quote collapsing only triggers outside an existing quote and only when
+        // collapsing will not leave the email with zero visible body content.
+        if !in_quote && state.options.collapse_quotes {
+          if is_quote_container(child) {
+            let fold_end = if is_trailing_quote_marker(child) {
+              end_idx
+            } else {
+              idx + 1
+            }
+            let visible_outside = if state.has_visible_text {
+              true
+            } else if next_no_visible_after {
+              false
+            } else {
+              let found = has_visible_content_outside(
+                false,
+                siblings,
+                fold_end,
+                end_idx,
+              )
+              if !found {
+                next_no_visible_after = true
+              }
+              found
+            }
+            if visible_outside {
+              if fold_end < end_idx {
+                stack.push(
+                  WalkFrame::Range(
+                    siblings,
+                    fold_end,
+                    end_idx,
+                    false,
+                    ancestor_hidden,
+                    next_no_visible_after,
+                  ),
+                )
+              }
+              sb_stack.push(StringBuilder::with_capacity(128))
+              stack.push(WalkFrame::EndQuote)
+              stack.push(
+                WalkFrame::Range(
+                  siblings,
+                  idx,
+                  fold_end,
+                  true,
+                  ancestor_hidden,
+                  false,
+                ),
+              )
+              continue
+            }
+          }
+
+          let is_boundary = if child.is_element() {
+            is_quote_boundary_element(child)
+          } else if child.is_text() {
+            match child.text() {
+              Some(t) => is_quote_boundary_text(t)
+              None => false
+            }
+          } else {
+            false
+          }
+          if is_boundary {
+            // Check if a quote container (`<blockquote>` / `.gmail_quote`) immediately follows:
+            // if so, fold ONLY [idx ..= next_idx] so any bottom reply after it remains visible.
+            let next_sig = next_non_whitespace_sibling(siblings, idx + 1, end_idx)
+            let fold_end = if next_sig < end_idx &&
+            is_quote_body_node(siblings[next_sig]) {
+              next_sig + 1
+            } else {
+              end_idx
+            }
+            let visible_outside = if state.has_visible_text {
+              true
+            } else if next_no_visible_after {
+              false
+            } else {
+              let found = has_visible_content_outside(
+                false,
+                siblings,
+                fold_end,
+                end_idx,
+              )
+              if !found {
+                next_no_visible_after = true
+              }
+              found
+            }
+            if visible_outside {
+              if fold_end < end_idx {
+                stack.push(
+                  WalkFrame::Range(
+                    siblings,
+                    fold_end,
+                    end_idx,
+                    false,
+                    ancestor_hidden,
+                    next_no_visible_after,
+                  ),
+                )
+              }
+              sb_stack.push(StringBuilder::with_capacity(128))
+              stack.push(WalkFrame::EndQuote)
+              stack.push(
+                WalkFrame::Range(
+                  siblings,
+                  idx,
+                  fold_end,
+                  true,
+                  ancestor_hidden,
+                  false,
+                ),
+              )
+              continue
+            }
+          }
+        }
+
+        // Advance sibling cursor before pushing current node's work onto LIFO stack.
+        if idx + 1 < end_idx {
+          stack.push(
+            WalkFrame::Range(
+              siblings,
+              idx + 1,
+              end_idx,
+              in_quote,
+              ancestor_hidden,
+              next_no_visible_after,
+            ),
+          )
+        }
+        process_single_node(child, state, cur_sb, stack, in_quote, ancestor_hidden)
+      }
+    }
+  }
+
+  SanitizeResult::{
+    html: root_sb.to_string(),
+    blocked_remote_images: state.blocked_remote_images,
+    stripped_tracker_count: state.stripped_tracker_count,
+    has_collapsed_quote: state.has_collapsed_quote,
+    referenced_cids: state.referenced_cids,
+  }
+}
+
+///| Convenience wrapper that sanitizes HTML with quote collapsing enabled in light mode.
+pub fn sanitize_email_html(
+  raw_html : String,
+  allow_remote_images : Bool,
+) -> SanitizeResult {
+  sanitize_html(
+    raw_html,
+    SanitizeOptions::{
+      allow_remote_images,
+      collapse_quotes: true,
+      dark_mode: false,
+    },
+  )
+}
+
+///| Return the index of the next sibling in `[from, end_idx)` that is not pure whitespace text.
+fn next_non_whitespace_sibling(
+  siblings : Array[html::Node],
+  from : Int,
+  end_idx : Int,
+) -> Int {
+  let mut i = from
+  while i < end_idx {
+    let n = siblings[i]
+    if n.is_text() {
+      match n.text() {
+        Some(t) => if strs::trim_space(t).length() > 0 { return i }
+        None => ()
+      }
+    } else if n.is_element() {
+      let tag = strs::to_ascii_lower(n.tag_name())
+      if tag != "br" {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  end_idx
+}
+
+///| Return true if there is visible body content already emitted before a candidate quote
+///| OR non-quote visible sibling content remaining after `after_idx`.
+fn has_visible_content_outside(
+  has_visible_before : Bool,
+  siblings : Array[html::Node],
+  after_idx : Int,
+  end_idx : Int,
+) -> Bool {
+  if has_visible_before {
+    return true
+  }
+  let mut i = after_idx
+  while i < end_idx {
+    let n = siblings[i]
+    if n.is_text() {
+      match n.text() {
+        Some(t) => if strs::trim_space(t).length() > 0 { return true }
+        None => ()
+      }
+    } else if n.is_element() {
+      let tag = strs::to_ascii_lower(n.tag_name())
+      if !is_drop_content_tag(tag) &&
+      !is_quote_container(n) &&
+      !is_quote_boundary_element(n) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Locate `<body>` inside a parsed HTML5 document, falling back to `root`.
+fn find_body_or_root(root : html::Node) -> html::Node {
+  let children = root.children()
+  let mut i = 0
+  while i < children.length() {
+    let ch = children[i]
+    if ch.is_element() {
+      let tag = strs::to_ascii_lower(ch.tag_name())
+      if tag == "body" {
+        return ch
+      }
+      if tag == "html" {
+        let html_children = ch.children()
+        let mut j = 0
+        while j < html_children.length() {
+          let hc = html_children[j]
+          if hc.is_element() && strs::to_ascii_lower(hc.tag_name()) == "body" {
+            return hc
+          }
+          j = j + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  root
+}
+
+///| Process one DOM node and push any child/closing frames onto `stack`.
+fn process_single_node(
+  node : html::Node,
+  state : SanitizeState,
+  sb : StringBuilder,
+  stack : Array[WalkFrame],
+  in_quote : Bool,
+  ancestor_hidden : Bool,
+) -> Unit {
+  match node.node_type() {
+    .Text =>
+    match node.text() {
+      Some(t) => {
+        if !in_quote && strs::trim_space(t).length() > 0 {
+          state.has_visible_text = true
+        }
+        write_escaped_text(sb, t)
+      }
+      None => ()
+    }
+    .Element =>
+    process_element(node, state, sb, stack, in_quote, ancestor_hidden)
+    .Document => {
+      let kids = node.children()
+      if kids.length() > 0 {
+        stack.push(
+          WalkFrame::Range(kids, 0, kids.length(), in_quote, ancestor_hidden, false),
+        )
+      }
+    }
+    .Doctype => ()
+    .Comment => ()
+  }
+}
+
+///| Sanitize an element node according to the strict tag & attribute whitelist.
+fn process_element(
+  node : html::Node,
+  state : SanitizeState,
+  sb : StringBuilder,
+  stack : Array[WalkFrame],
+  in_quote : Bool,
+  ancestor_hidden : Bool,
+) -> Unit {
+  let tag = strs::to_ascii_lower(node.tag_name())
+  if is_drop_content_tag(tag) {
+    return
+  }
+  if tag == "img" {
+    sanitize_img_element(node, state, sb, ancestor_hidden)
+    return
+  }
+  let attrs = node.attributes()
+  let child_hidden = ancestor_hidden || attrs_hide_subtree(attrs)
+
+  // Map legacy `<font color="...">` to a safe `<span>` carrying the color (respecting dark mode).
+  if tag == "font" {
+    let font_color = find_attr_value(attrs, "color")
+    let raw_style = find_attr_value(attrs, "style")
+    let merged = merge_legacy_style(raw_style, font_color, None)
+    let safe_style = sanitize_inline_style(merged, state)
+    if safe_style.length() > 0 {
+      sb.write_string("<span")
+      write_attr(sb, "style", safe_style)
+      sb.write_byte((62).to_byte()) // '>'
+      stack.push(WalkFrame::CloseTag("span"))
+    }
+    let kids = node.children()
+    if kids.length() > 0 {
+      stack.push(
+        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
+      )
+    }
+    return
+  }
+
+  if !is_allowed_tag(tag) {
+    // Unwrap harmless non-whitelisted container tags (e.g. `<center>`),
+    // preserving readable text while propagating `child_hidden`.
+    let kids = node.children()
+    if kids.length() > 0 {
+      stack.push(
+        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
+      )
+    }
+    return
+  }
+
+  sb.write_byte((60).to_byte()) // '<'
+  sb.write_string(tag)
+  if tag == "a" {
+    write_sanitized_anchor_attrs(attrs, state, sb)
+  } else {
+    write_sanitized_element_attrs(tag, attrs, state, sb)
+  }
+  sb.write_byte((62).to_byte()) // '>'
+  if is_void_tag(tag) {
+    return
+  }
+  stack.push(WalkFrame::CloseTag(tag))
+  let kids = node.children()
+  if kids.length() > 0 {
+    stack.push(
+      WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
+    )
+  }
+}
+
+///| Return true if an element's attributes hide its entire subtree
+///| (`hidden` attribute, or inline `display:none`, `visibility:hidden`/`collapse`, `opacity:0`).
+fn attrs_hide_subtree(attrs : Array[html::Attribute]) -> Bool {
+  let mut i = 0
+  while i < attrs.length() {
+    let name = strs::to_ascii_lower(attrs[i].name)
+    if name == "hidden" {
+      return true
+    }
+    if name == "style" && style_hides_element(attrs[i].value) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Find the first attribute matching lowercase `target_name`.
+fn find_attr_value(
+  attrs : Array[html::Attribute],
+  target_name : String,
+) -> Option[String] {
+  let mut i = 0
+  while i < attrs.length() {
+    if strs::to_ascii_lower(attrs[i].name) == target_name {
+      return Some(attrs[i].value)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///| Merge legacy HTML `color` (`<font color>`) and `bgcolor` attributes into an inline style string.
+fn merge_legacy_style(
+  raw_style : Option[String],
+  legacy_color : Option[String],
+  legacy_bgcolor : Option[String],
+) -> String {
+  let sb = StringBuilder::new()
+  match legacy_bgcolor {
+    Some(bg) => {
+      let c = strs::trim_space(bg)
+      if is_safe_css_color(c) {
+        sb.write_string("background-color: ")
+        sb.write_string(c)
+      }
+    }
+    None => ()
+  }
+  match legacy_color {
+    Some(fg) => {
+      let c = strs::trim_space(fg)
+      if is_safe_css_color(c) {
+        if sb.length() > 0 {
+          sb.write_string("; ")
+        }
+        sb.write_string("color: ")
+        sb.write_string(c)
+      }
+    }
+    None => ()
+  }
+  match raw_style {
+    Some(st) => {
+      let trimmed = strs::trim_space(st)
+      if trimmed.length() > 0 {
+        if sb.length() > 0 {
+          sb.write_string("; ")
+        }
+        sb.write_string(trimmed)
+      }
+    }
+    None => ()
+  }
+  sb.to_string()
+}
+
+///| Validate a simple CSS color token for legacy `bgcolor` / `<font color>` mapping
+///| (hex `#rgb`/`#rrggbb`, ASCII color name, or `rgb(...)` without escapes or `url(`).
+fn is_safe_css_color(raw : String) -> Bool {
+  let s = strs::to_ascii_lower(strs::trim_space(raw))
+  let n = s.length()
+  if n == 0 || n > 40 {
+    return false
+  }
+  if is_dangerous_css_value(s) {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let ok = (b >= 48 && b <= 57) || // 0-9
+    (b >= 97 && b <= 122) || // a-z
+    b == 35 || // '#'
+    b == 40 || // '('
+    b == 41 || // ')'
+    b == 44 || // ','
+    b == 46 || // '.'
+    b == 37 || // '%'
+    b == 32 // ' '
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Sanitize an `<img>` element:
+///| - Local `cid:` and `data:image/*` images are never misclassified as trackers.
+///| - Remote `http(s):` images undergo static heuristic tracking-pixel stripping
+///|   (including images inside hidden ancestor subtrees) even when remote images are allowed.
+///| - Non-tracker remote images are gated behind `allow_remote_images`.
+fn sanitize_img_element(
+  node : html::Node,
+  state : SanitizeState,
+  sb : StringBuilder,
+  ancestor_hidden : Bool,
+) -> Unit {
+  let attrs = node.attributes()
+  let mut raw_src : Option[String] = None
+  let mut raw_srcset : Option[String] = None
+  let mut raw_style : Option[String] = None
+  let mut raw_width : Option[String] = None
+  let mut raw_height : Option[String] = None
+  let mut raw_alt : Option[String] = None
+  let mut raw_title : Option[String] = None
+  let mut has_hidden = false
+
+  let mut i = 0
+  while i < attrs.length() {
+    let a = attrs[i]
+    let name = strs::to_ascii_lower(a.name)
+    if name == "src" {
+      raw_src = Some(a.value)
+    } else if name == "srcset" {
+      raw_srcset = Some(a.value)
+    } else if name == "style" {
+      raw_style = Some(a.value)
+    } else if name == "width" {
+      raw_width = Some(a.value)
+    } else if name == "height" {
+      raw_height = Some(a.value)
+    } else if name == "alt" {
+      raw_alt = Some(a.value)
+    } else if name == "title" {
+      raw_title = Some(a.value)
+    } else if name == "hidden" {
+      has_hidden = true
+    }
+    i = i + 1
+  }
+
+  let mut final_src : Option[String] = None
+  let mut blocked_src : Option[String] = None
+  let mut is_local_image = false
+
+  match raw_src {
+    Some(src_val) => {
+      let cleaned = strip_url_control_chars(src_val)
+      match classify_uri_scheme(cleaned) {
+        Some("cid") => {
+          let cid = extract_cid(cleaned)
+          if cid.length() > 0 {
+            record_cid(state, cid)
+            let encoded = url::percent_encode(cid, url::EncodeSet::Component)
+            final_src = Some("/cid/" + encoded)
+            is_local_image = true
+          } else {
+            return
+          }
+        }
+        Some("data") =>
+        if is_safe_raster_data_uri(cleaned) {
+          final_src = Some(cleaned)
+          is_local_image = true
+        } else {
+          return
+        }
+        Some("http") | Some("https") => {
+          // Static heuristic tracking-pixel stripping (active regardless of allow_remote_images).
+          if ancestor_hidden ||
+          is_remote_tracking_pixel(
+            cleaned,
+            raw_width,
+            raw_height,
+            raw_style,
+            has_hidden,
+          ) {
+            state.stripped_tracker_count = state.stripped_tracker_count + 1
+            return
+          }
+          if state.options.allow_remote_images {
+            final_src = Some(cleaned)
+          } else {
+            blocked_src = Some(cleaned)
+            state.blocked_remote_images = state.blocked_remote_images + 1
+          }
+        }
+        _ =>
+        // Drop javascript:, vbscript:, file:, or invalid/unknown src schemes.
+        return
+      }
+    }
+    None => ()
+  }
+
+  // Handle `srcset`: never emit raw remote `srcset`.
+  // When `src` is already a valid local `cid:`/`data:` image, silently drop remote `srcset`
+  // without marking the local image as blocked.
+  if !is_local_image {
+    match raw_srcset {
+      Some(ss) => {
+        let candidates = html::parse_srcset(ss)
+        let mut first_remote : Option[String] = None
+        let mut ci = 0
+        while ci < candidates.length() {
+          let cu = strip_url_control_chars(candidates[ci].url)
+          match classify_uri_scheme(cu) {
+            Some("http") | Some("https") => {
+              first_remote = Some(cu)
+              break
+            }
+            _ => ()
+          }
+          ci = ci + 1
+        }
+        match first_remote {
+          Some(remote_u) =>
+          if final_src == None && blocked_src == None {
+            if ancestor_hidden ||
+            is_remote_tracking_pixel(
+              remote_u,
+              raw_width,
+              raw_height,
+              raw_style,
+              has_hidden,
+            ) {
+              state.stripped_tracker_count = state.stripped_tracker_count + 1
+              return
+            }
+            if state.options.allow_remote_images {
+              final_src = Some(remote_u)
+            } else {
+              blocked_src = Some(remote_u)
+              state.blocked_remote_images = state.blocked_remote_images + 1
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+
+  if final_src == None && blocked_src == None {
+    return
+  }
+
+  let safe_style = match raw_style {
+    Some(st) => sanitize_inline_style(st, state)
+    None => ""
+  }
+
+  sb.write_string("<img")
+  match final_src {
+    Some(s) => write_attr(sb, "src", s)
+    None => ()
+  }
+  match blocked_src {
+    Some(bs) => {
+      // Only emit `data-offlook-blocked-src` for validated `http:`/`https:` URLs.
+      match classify_uri_scheme(bs) {
+        Some("http") | Some("https") => {
+          write_attr(sb, "class", "offlook-blocked-img")
+          write_attr(sb, "data-offlook-blocked-src", bs)
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  match raw_alt {
+    Some(alt) => write_attr(sb, "alt", alt)
+    None => ()
+  }
+  match raw_title {
+    Some(title) => write_attr(sb, "title", title)
+    None => ()
+  }
+  match raw_width {
+    Some(w) =>
+    if is_safe_dimension_attr(w) {
+      write_attr(sb, "width", strs::trim_space(w))
+    }
+    None => ()
+  }
+  match raw_height {
+    Some(h) =>
+    if is_safe_dimension_attr(h) {
+      write_attr(sb, "height", strs::trim_space(h))
+    }
+    None => ()
+  }
+  if safe_style.length() > 0 {
+    write_attr(sb, "style", safe_style)
+  }
+  sb.write_byte((62).to_byte()) // '>'
+}
+
+///| Write sanitized attributes for `<a>`, enforcing scheme allowlist,
+///| `rel="noopener noreferrer"`, and `data-offlook-href`.
+fn write_sanitized_anchor_attrs(
+  attrs : Array[html::Attribute],
+  state : SanitizeState,
+  sb : StringBuilder,
+) -> Unit {
+  let mut safe_href : Option[String] = None
+  let mut is_external = false
+  let mut raw_style : Option[String] = None
+  let mut legacy_bgcolor : Option[String] = None
+  let mut i = 0
+  while i < attrs.length() {
+    let a = attrs[i]
+    let name = strs::to_ascii_lower(a.name)
+    if name == "href" {
+      let cleaned = strip_url_control_chars(a.value)
+      match classify_uri_scheme(cleaned) {
+        Some("https") | Some("http") => {
+          safe_href = Some(cleaned)
+          is_external = true
+        }
+        Some("mailto") | Some("cid") => {
+          safe_href = Some(cleaned)
+          is_external = false
+        }
+        _ => ()
+      }
+    } else if name == "style" {
+      raw_style = Some(a.value)
+    } else if name == "bgcolor" {
+      legacy_bgcolor = Some(a.value)
+    } else if is_generic_allowed_attr(name) {
+      write_attr(sb, name, a.value)
+    }
+    i = i + 1
+  }
+  let merged_style = merge_legacy_style(raw_style, None, legacy_bgcolor)
+  if merged_style.length() > 0 {
+    let st = sanitize_inline_style(merged_style, state)
+    if st.length() > 0 {
+      write_attr(sb, "style", st)
+    }
+  }
+  match safe_href {
+    Some(href) => {
+      write_attr(sb, "href", href)
+      write_attr(sb, "data-offlook-href", href)
+      if is_external {
+        write_attr(sb, "rel", "noopener noreferrer")
+      }
+    }
+    None => ()
+  }
+}
+
+///| Write sanitized attributes for non-`<a>`, non-`<img>` whitelisted elements,
+///| merging legacy `bgcolor` into safe inline CSS.
+fn write_sanitized_element_attrs(
+  tag : String,
+  attrs : Array[html::Attribute],
+  state : SanitizeState,
+  sb : StringBuilder,
+) -> Unit {
+  let mut raw_style : Option[String] = None
+  let mut legacy_bgcolor : Option[String] = None
+  let mut i = 0
+  while i < attrs.length() {
+    let a = attrs[i]
+    let name = strs::to_ascii_lower(a.name)
+    if name == "style" {
+      raw_style = Some(a.value)
+    } else if name == "bgcolor" {
+      legacy_bgcolor = Some(a.value)
+    } else if is_generic_allowed_attr(name) || is_tag_allowed_attr(tag, name) {
+      write_attr(sb, name, a.value)
+    }
+    i = i + 1
+  }
+  let merged_style = merge_legacy_style(raw_style, None, legacy_bgcolor)
+  if merged_style.length() > 0 {
+    let st = sanitize_inline_style(merged_style, state)
+    if st.length() > 0 {
+      write_attr(sb, "style", st)
+    }
+  }
+}
+
+///| Record a `cid:` reference once in encounter order.
+fn record_cid(state : SanitizeState, cid : String) -> Unit {
+  if !state.seen_cids.contains(cid) {
+    state.seen_cids.set(cid, true)
+    state.referenced_cids.push(cid)
+  }
+}
+
+///| Extract and strictly validate an RFC 2392 Content-ID from `cid:...`.
+///| Percent-decodes the CID and rejects path traversal (`.`, `..`, `/`, `\`) and control bytes.
+pub fn extract_cid(cleaned_uri : String) -> String {
+  if cleaned_uri.length() <= 4 {
+    return ""
+  }
+  let mut body = strs::trim_space(cleaned_uri.slice(4, cleaned_uri.length()))
+  if body.starts_with("<") && body.ends_with(">") && body.length() >= 2 {
+    body = body.slice(1, body.length() - 1)
+  }
+  let decoded = strs::trim_space(url::percent_decode_str(body))
+  let n = decoded.length()
+  if n == 0 || n > 255 || decoded == "." || decoded == ".." {
+    return ""
+  }
+  if strs::index_of_from(decoded, "..", 0) >= 0 {
+    return ""
+  }
+  let mut i = 0
+  while i < n {
+    let b = decoded.code_unit_at(i)
+    // Reject C0 controls, whitespace, DEL, '/', '\', '?', '#'
+    if b <= 32 || b == 127 || b == 47 || b == 92 || b == 63 || b == 35 {
+      return ""
+    }
+    i = i + 1
+  }
+  decoded
+}
+
+///| Static heuristic check for remote `http(s):` tracking pixels.
+///| Note: This catches static HTML/CSS/URL tracking patterns; dimensionless remote images
+///| that happen to serve a 1x1 payload dynamically cannot be identified without fetching.
+fn is_remote_tracking_pixel(
+  cleaned_src : String,
+  raw_width : Option[String],
+  raw_height : Option[String],
+  raw_style : Option[String],
+  has_hidden : Bool,
+) -> Bool {
+  if has_hidden {
+    return true
+  }
+  if url_looks_like_beacon(cleaned_src) {
+    return true
+  }
+  match raw_style {
+    Some(st) => if style_hides_element(st) { return true }
+    None => ()
+  }
+  // Extract effective width and height classification from HTML attributes and inline CSS.
+  // Relative/non-pixel units (`%`, `em`, `rem`, `pt`, `ex`) count as declared normal dimensions
+  // so e.g. `<img width="100%" height="1">` horizontal dividers are preserved.
+  let mut w_kind = match raw_width {
+    Some(w) => classify_html_dimension(w)
+    None => DimKind::Undeclared
+  }
+  let mut h_kind = match raw_height {
+    Some(h) => classify_html_dimension(h)
+    None => DimKind::Undeclared
+  }
+  match raw_style {
+    Some(st) => {
+      let (sw, sh) = extract_style_dimensions(st)
+      match sw {
+        .Undeclared => ()
+        v => w_kind = v
+      }
+      match sh {
+        .Undeclared => ()
+        v => h_kind = v
+      }
+    }
+    None => ()
+  }
+  // Conjunction rule: both dimensions <= 1px, OR one <= 1px while the other is undeclared.
+  // Preserves legitimate horizontal dividers like `width="600" height="1"` or `width="100%" height="1"`.
+  match (w_kind, h_kind) {
+    (.TinyPx, .TinyPx) => true
+    (.TinyPx, .Undeclared) => true
+    (.Undeclared, .TinyPx) => true
+    _ => false
+  }
+}
+
+///| Classification of a declared width/height dimension for tracker-pixel heuristics.
+enum DimKind {
+  Undeclared
+  TinyPx
+  Normal
+}
+
+///| Classify an HTML `width`/`height` attribute:
+///| - `%`, `em`, `ex`, `pt`, `rem`, `vw`, `vh` -> `Normal` (declared, non-1px)
+///| - numeric px value <= 1 -> `TinyPx`; > 1 -> `Normal`
+fn classify_html_dimension(raw : String) -> DimKind {
+  let s = strs::to_ascii_lower(strs::trim_space(raw))
+  let n = s.length()
+  if n == 0 {
+    return DimKind::Undeclared
+  }
+  if s.ends_with("%") ||
+  s.ends_with("em") ||
+  s.ends_with("ex") ||
+  s.ends_with("pt") ||
+  s.ends_with("rem") ||
+  s.ends_with("vw") ||
+  s.ends_with("vh") {
+    return DimKind::Normal
+  }
+  match parse_html_dimension_px(s) {
+    Some(v) => if v <= 1 { DimKind::TinyPx } else { DimKind::Normal }
+    None => DimKind::Undeclared
+  }
+}
+
+///| Classify a CSS length value for tracker heuristics.
+fn classify_css_dimension(raw : String) -> DimKind {
+  let s = strip_css_important(strs::to_ascii_lower(strs::trim_space(raw)))
+  let n = s.length()
+  if n == 0 {
+    return DimKind::Undeclared
+  }
+  if s.ends_with("%") ||
+  s.ends_with("em") ||
+  s.ends_with("ex") ||
+  s.ends_with("pt") ||
+  s.ends_with("rem") ||
+  s.ends_with("vw") ||
+  s.ends_with("vh") {
+    return DimKind::Normal
+  }
+  match parse_css_dimension_px(s) {
+    Some(v) => if v <= 1 { DimKind::TinyPx } else { DimKind::Normal }
+    None => DimKind::Undeclared
+  }
+}
+
+///| Parse an HTML `width`/`height` attribute into non-negative pixel integer per HTML rules
+///| (leading ASCII digits, optional `px`; rejects `%`, `em`, `rem`, `pt`, `ex`).
+///| Handles forms like `width="1x"` -> `Some(1)`.
+fn parse_html_dimension_px(raw : String) -> Option[Int] {
+  let s = strs::to_ascii_lower(strs::trim_space(raw))
+  let n = s.length()
+  if n == 0 ||
+  s.ends_with("%") ||
+  s.ends_with("em") ||
+  s.ends_with("ex") ||
+  s.ends_with("pt") ||
+  s.ends_with("rem") {
+    return None
+  }
+  let mut i = 0
+  let mut val_acc = 0
+  let mut has_digit = false
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b >= 48 && b <= 57 {
+      has_digit = true
+      if val_acc < 100000 {
+        val_acc = val_acc * 10 + (b - 48)
+      }
+      i = i + 1
+    } else if b == 46 {
+      // Fractional value like `0.5` or `1.0`: if integer part is 0 -> 0; if 1 and frac > 0 -> 2.
+      let mut j = i + 1
+      let mut frac_nonzero = false
+      while j < n {
+        let fb = s.code_unit_at(j)
+        if fb >= 48 && fb <= 57 {
+          if fb != 48 {
+            frac_nonzero = true
+          }
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      if !has_digit && j == i + 1 {
+        return None
+      }
+      if val_acc == 1 && frac_nonzero {
+        return Some(2)
+      }
+      return Some(val_acc)
+    } else {
+      break
+    }
+  }
+  if has_digit {
+    Some(val_acc)
+  } else {
+    None
+  }
+}
+
+///| Parse a CSS length value into non-negative pixels ONLY if unitless or `px`.
+///| Never treats `em`, `ex`, `pt`, `rem`, or `%` as pixels.
+fn parse_css_dimension_px(raw : String) -> Option[Int] {
+  let s = strip_css_important(strs::to_ascii_lower(strs::trim_space(raw)))
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let num_str = if s.ends_with("px") {
+    strs::trim_space(s.slice(0, n - 2))
+  } else {
+    // Only allow pure unitless numbers (digits and optional decimal point).
+    let mut k = 0
+    while k < n {
+      let b = s.code_unit_at(k)
+      if (b < 48 || b > 57) && b != 46 {
+        return None
+      }
+      k = k + 1
+    }
+    s
+  }
+  if num_str.length() == 0 {
+    return None
+  }
+  parse_html_dimension_px(num_str)
+}
+
+///| Extract `(width_kind, height_kind)` from inline CSS `width`/`max-width`/`height`/`max-height`.
+fn extract_style_dimensions(raw_style : String) -> (DimKind, DimKind) {
+  let decls = split_css_declarations(raw_style)
+  let mut w = DimKind::Undeclared
+  let mut h = DimKind::Undeclared
+  let mut i = 0
+  while i < decls.length() {
+    let (prop, css_val) = decls[i]
+    let p = strs::to_ascii_lower(strs::trim_space(prop))
+    if p == "width" || p == "max-width" {
+      match classify_css_dimension(css_val) {
+        .Undeclared => ()
+        v => w = v
+      }
+    } else if p == "height" || p == "max-height" {
+      match classify_css_dimension(css_val) {
+        .Undeclared => ()
+        v => h = v
+      }
+    }
+    i = i + 1
+  }
+  (w, h)
+}
+
+///| Return true if an inline `style` attribute hides an element
+///| (`display:none`, `visibility:hidden`/`collapse`, `opacity:0`).
+fn style_hides_element(raw_style : String) -> Bool {
+  let decls = split_css_declarations(raw_style)
+  let mut i = 0
+  while i < decls.length() {
+    let (prop, css_val) = decls[i]
+    let p = strs::to_ascii_lower(strs::trim_space(prop))
+    let v = strip_css_important(strs::to_ascii_lower(strs::trim_space(css_val)))
+    if p == "display" && v == "none" {
+      return true
+    }
+    if p == "visibility" && (v == "hidden" || v == "collapse") {
+      return true
+    }
+    if p == "opacity" && is_zero_number(v) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Return true if `v` represents numeric zero (`0`, `0.0`, `.0`, `0.00`).
+fn is_zero_number(v : String) -> Bool {
+  let s = strs::trim_space(v)
+  if s.length() == 0 {
+    return false
+  }
+  let mut has_digit = false
+  let mut seen_dot = false
+  let mut i = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i)
+    if b == 48 {
+      has_digit = true
+    } else if b == 46 && !seen_dot {
+      seen_dot = true
+    } else {
+      return false
+    }
+    i = i + 1
+  }
+  has_digit
+}
+
+///| Strip trailing `!important` from a CSS declaration value.
+fn strip_css_important(v : String) -> String {
+  let s = strs::trim_space(v)
+  if s.ends_with("!important") {
+    strs::trim_space(s.slice(0, s.length() - 10))
+  } else {
+    s
+  }
+}
+
+///| High-confidence heuristic for known email open-tracking beacon URLs.
+///| Avoids generic filenames like `/open.png`, `/pixel.png`, or `/spacer.gif` to prevent false positives.
+fn url_looks_like_beacon(cleaned_src : String) -> Bool {
+  let lower = strs::to_ascii_lower(cleaned_src)
+  strs::index_of_from(lower, "/pixel.gif", 0) >= 0 ||
+  strs::index_of_from(lower, "/1x1.gif", 0) >= 0 ||
+  strs::index_of_from(lower, "/1x1.png", 0) >= 0 ||
+  strs::index_of_from(lower, "/open.gif", 0) >= 0 ||
+  strs::index_of_from(lower, "/o.gif", 0) >= 0 ||
+  strs::index_of_from(lower, "/beacon.gif", 0) >= 0 ||
+  strs::index_of_from(lower, "/beacon.png", 0) >= 0 ||
+  strs::index_of_from(lower, "/beacon?", 0) >= 0 ||
+  strs::index_of_from(lower, "/track/open", 0) >= 0 ||
+  strs::index_of_from(lower, "/wf/open", 0) >= 0 ||
+  strs::index_of_from(lower, "mailtrack.io/trace", 0) >= 0 ||
+  strs::index_of_from(lower, "sendgrid.net/wf/open", 0) >= 0 ||
+  strs::index_of_from(lower, "list-manage.com/track/open", 0) >= 0 ||
+  strs::index_of_from(lower, "google-analytics.com/collect", 0) >= 0
+}
+
+///| Return true if `raw` is an explicit opaque CSS color (not `transparent`, `none`, `inherit`,
+///| `initial`, `unset`, or CSS background position/repeat keywords).
+fn is_opaque_css_color(raw : String) -> Bool {
+  let v = strip_css_important(strs::to_ascii_lower(strs::trim_space(raw)))
+  if v.length() == 0 ||
+  v == "transparent" ||
+  v == "none" ||
+  v == "inherit" ||
+  v == "initial" ||
+  v == "unset" ||
+  v == "revert" ||
+  v == "currentcolor" ||
+  v == "auto" ||
+  v == "center" ||
+  v == "left" ||
+  v == "right" ||
+  v == "top" ||
+  v == "bottom" ||
+  v == "repeat" ||
+  v == "no-repeat" ||
+  v == "cover" ||
+  v == "contain" ||
+  v == "fixed" ||
+  v == "scroll" {
+    return false
+  }
+  is_safe_css_color(v)
+}
+
+///| Sanitize an inline `style` attribute by whitelisting safe visual properties,
+///| stripping all `url(...)`/escape/script constructs, and applying dark-mode readability rules:
+///| in `dark_mode`, `color` and opaque `background-color` are kept ONLY when paired on the
+///| same element (e.g. a CTA button); standalone `color` or standalone `background-color`
+///| (such as card `<td bgcolor="#ffffff">` or bare `color:#000`) are stripped.
+fn sanitize_inline_style(raw_style : String, state : SanitizeState) -> String {
+  let decls = split_css_declarations(raw_style)
+  let kept : Array[(String, String)] = []
+  let mut has_fg_color = false
+  let mut has_opaque_bg = false
+
+  let mut i = 0
+  while i < decls.length() {
+    let (raw_prop, raw_val) = decls[i]
+    let prop = strs::to_ascii_lower(strs::trim_space(raw_prop))
+    let css_val = strs::trim_space(raw_val)
+    let val_lower = strs::to_ascii_lower(css_val)
+    if prop.length() == 0 || css_val.length() == 0 {
+      i = i + 1
+      continue
+    }
+    if has_css_url_reference(val_lower) {
+      if (prop == "background-image" || prop == "background") &&
+      !state.options.allow_remote_images &&
+      (strs::index_of_from(val_lower, "http://", 0) >= 0 ||
+        strs::index_of_from(val_lower, "https://", 0) >= 0) {
+        state.blocked_remote_images = state.blocked_remote_images + 1
+      }
+      i = i + 1
+      continue
+    }
+    if is_dangerous_css_value(val_lower) {
+      i = i + 1
+      continue
+    }
+    // Map safe opaque solid-color `background: #...` to `background-color` (never `none`/`center`/`transparent`).
+    if prop == "background" {
+      if is_opaque_css_color(css_val) {
+        has_opaque_bg = true
+        kept.push(("background-color", css_val))
+      }
+      i = i + 1
+      continue
+    }
+    if is_allowed_css_property(prop) {
+      if prop == "background-color" {
+        if is_opaque_css_color(css_val) {
+          has_opaque_bg = true
+        }
+      } else if prop == "color" {
+        if is_opaque_css_color(css_val) {
+          has_fg_color = true
+        }
+      }
+      kept.push((prop, css_val))
+    }
+    i = i + 1
+  }
+
+  let has_paired_colors = has_fg_color && has_opaque_bg
+  let sb = StringBuilder::new()
+  let mut j = 0
+  while j < kept.length() {
+    let (prop, css_val) = kept[j]
+    // Dark mode readability rule: foreground `color` and opaque `background-color` must appear
+    // as a pair on the same element; otherwise strip both so cards and text inherit dark surface/ink.
+    if state.options.dark_mode &&
+    (prop == "color" || prop == "background-color") &&
+    !has_paired_colors {
+      j = j + 1
+      continue
+    }
+    if sb.length() > 0 {
+      sb.write_string("; ")
+    }
+    sb.write_string(prop)
+    sb.write_string(": ")
+    sb.write_string(css_val)
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+///| Split a CSS declaration list `a: b; c: d` into `(prop, val)` pairs.
+fn split_css_declarations(style : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let n = style.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    let at_end = i == n || style.code_unit_at(i) == 59 // ';'
+    if at_end {
+      if i > start {
+        let part = style.slice(start, i)
+        match strs::split_once(part, ":") {
+          Some((p, v)) => out.push((p, v))
+          None => ()
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///| Return true if a lowercased CSS value references `url(...)` (with optional whitespace).
+fn has_css_url_reference(val_lower : String) -> Bool {
+  if strs::index_of_from(val_lower, "url(", 0) >= 0 {
+    return true
+  }
+  let idx = strs::index_of_from(val_lower, "url", 0)
+  if idx >= 0 && strs::index_of_from(val_lower, "(", idx + 3) >= 0 {
+    return true
+  }
+  false
+}
+
+///| Return true if a lowercased CSS value contains script/injection or escape constructs.
+fn is_dangerous_css_value(val_lower : String) -> Bool {
+  has_css_url_reference(val_lower) ||
+  strs::index_of_from(val_lower, "\\", 0) >= 0 ||
+  strs::index_of_from(val_lower, "expression(", 0) >= 0 ||
+  strs::index_of_from(val_lower, "javascript:", 0) >= 0 ||
+  strs::index_of_from(val_lower, "vbscript:", 0) >= 0 ||
+  strs::index_of_from(val_lower, "@import", 0) >= 0 ||
+  strs::index_of_from(val_lower, "behavior:", 0) >= 0 ||
+  strs::index_of_from(val_lower, "-moz-binding", 0) >= 0 ||
+  strs::index_of_from(val_lower, "/*", 0) >= 0
+}
+
+///| Whitelist of safe visual CSS properties for email rendering.
+fn is_allowed_css_property(prop : String) -> Bool {
+  prop == "color" ||
+  prop == "background-color" ||
+  prop == "font-size" ||
+  prop == "font-weight" ||
+  prop == "font-style" ||
+  prop == "font-family" ||
+  prop == "text-align" ||
+  prop == "text-decoration" ||
+  prop == "line-height" ||
+  prop == "letter-spacing" ||
+  prop == "margin" ||
+  prop == "margin-top" ||
+  prop == "margin-right" ||
+  prop == "margin-bottom" ||
+  prop == "margin-left" ||
+  prop == "padding" ||
+  prop == "padding-top" ||
+  prop == "padding-right" ||
+  prop == "padding-bottom" ||
+  prop == "padding-left" ||
+  prop == "border" ||
+  prop == "border-top" ||
+  prop == "border-right" ||
+  prop == "border-bottom" ||
+  prop == "border-left" ||
+  prop == "border-color" ||
+  prop == "border-width" ||
+  prop == "border-style" ||
+  prop == "border-radius" ||
+  prop == "border-collapse" ||
+  prop == "width" ||
+  prop == "max-width" ||
+  prop == "min-width" ||
+  prop == "height" ||
+  prop == "max-height" ||
+  prop == "vertical-align" ||
+  prop == "white-space" ||
+  prop == "word-break" ||
+  prop == "overflow-wrap" ||
+  prop == "list-style-type"
+}
+
+///| Strip leading/trailing C0 controls & spaces and embedded ASCII tabs/newlines
+///| (per WHATWG URL preprocessing) to defeat scheme obfuscation like `java\tscript:`.
+fn strip_url_control_chars(raw : String) -> String {
+  let trimmed = trim_c0_and_space(raw)
+  let sb = StringBuilder::with_capacity(trimmed.length())
+  let mut i = 0
+  while i < trimmed.length() {
+    let b = trimmed.code_unit_at(i)
+    if b != 9 && b != 10 && b != 13 {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///| Trim leading and trailing bytes <= 0x20.
+fn trim_c0_and_space(s : String) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n && s.code_unit_at(start) <= 32 {
+    start = start + 1
+  }
+  let mut end = n
+  while end > start && s.code_unit_at(end - 1) <= 32 {
+    end = end - 1
+  }
+  s.slice(start, end)
+}
+
+///| Extract the lowercased URI scheme if present before `/`, `?`, or `#`.
+pub fn classify_uri_scheme(cleaned_uri : String) -> Option[String] {
+  let n = cleaned_uri.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  while i < n {
+    let b = cleaned_uri.code_unit_at(i)
+    if b == 58 {
+      // ':'
+      if i == 0 {
+        return None
+      }
+      return Some(strs::to_ascii_lower(cleaned_uri.slice(0, i)))
+    }
+    if b == 47 || b == 63 || b == 35 {
+      // '/', '?', '#'
+      return None
+    }
+    // RFC 3986 scheme characters: ALPHA / DIGIT / "+" / "-" / "."
+    let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    let is_digit = b >= 48 && b <= 57
+    let is_punct = b == 43 || b == 45 || b == 46
+    if i == 0 && !is_alpha {
+      return None
+    }
+    if !is_alpha && !is_digit && !is_punct {
+      return None
+    }
+    i = i + 1
+  }
+  None
+}
+
+///| Validate a `data:image/*;base64,...` raster image URI (never SVG or HTML).
+fn is_safe_raster_data_uri(cleaned_uri : String) -> Bool {
+  match strs::split_once(cleaned_uri, ",") {
+    Some((header, payload)) => {
+      let h = strs::to_ascii_lower(strs::trim_space(header))
+      let allowed_header = h == "data:image/png;base64" ||
+      h == "data:image/jpeg;base64" ||
+      h == "data:image/jpg;base64" ||
+      h == "data:image/gif;base64" ||
+      h == "data:image/webp;base64"
+      if !allowed_header || payload.length() == 0 {
+        return false
+      }
+      match base64::decode_loose(payload) {
+        Ok(bytes) => bytes.length() > 0
+        Err(_) => false
+      }
+    }
+    None => false
+  }
+}
+
+///| Return true if `s` is a safe HTML `width`/`height` attribute value (digits, optional `%` or `px`).
+fn is_safe_dimension_attr(raw : String) -> Bool {
+  let s = strs::to_ascii_lower(strs::trim_space(raw))
+  if s.length() == 0 || s.length() > 12 {
+    return false
+  }
+  let core = if s.ends_with("px") {
+    s.slice(0, s.length() - 2)
+  } else if s.ends_with("%") {
+    s.slice(0, s.length() - 1)
+  } else {
+    s
+  }
+  if core.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < core.length() {
+    let b = core.code_unit_at(i)
+    if b < 48 || b > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Tags whose entire subtree must be dropped (zero residue).
+fn is_drop_content_tag(tag : String) -> Bool {
+  tag == "script" ||
+  tag == "noscript" ||
+  tag == "iframe" ||
+  tag == "frame" ||
+  tag == "frameset" ||
+  tag == "object" ||
+  tag == "embed" ||
+  tag == "applet" ||
+  tag == "form" ||
+  tag == "input" ||
+  tag == "button" ||
+  tag == "select" ||
+  tag == "option" ||
+  tag == "optgroup" ||
+  tag == "textarea" ||
+  tag == "meta" ||
+  tag == "base" ||
+  tag == "link" ||
+  tag == "style" ||
+  tag == "title" ||
+  tag == "head" ||
+  tag == "template" ||
+  tag == "svg" ||
+  tag == "math" ||
+  tag == "audio" ||
+  tag == "video" ||
+  tag == "source" ||
+  tag == "track" ||
+  tag == "canvas" ||
+  tag == "portal" ||
+  tag == "dialog" ||
+  tag == "marquee" ||
+  tag == "xmp" ||
+  tag == "plaintext"
+}
+
+///| Strict whitelist of safe HTML tags allowed in sanitized email bodies.
+fn is_allowed_tag(tag : String) -> Bool {
+  tag == "div" ||
+  tag == "p" ||
+  tag == "br" ||
+  tag == "hr" ||
+  tag == "pre" ||
+  tag == "blockquote" ||
+  tag == "details" ||
+  tag == "summary" ||
+  tag == "address" ||
+  tag == "article" ||
+  tag == "aside" ||
+  tag == "section" ||
+  tag == "header" ||
+  tag == "footer" ||
+  tag == "main" ||
+  tag == "nav" ||
+  tag == "figure" ||
+  tag == "figcaption" ||
+  tag == "h1" ||
+  tag == "h2" ||
+  tag == "h3" ||
+  tag == "h4" ||
+  tag == "h5" ||
+  tag == "h6" ||
+  tag == "span" ||
+  tag == "a" ||
+  tag == "b" ||
+  tag == "strong" ||
+  tag == "i" ||
+  tag == "em" ||
+  tag == "u" ||
+  tag == "s" ||
+  tag == "del" ||
+  tag == "ins" ||
+  tag == "strike" ||
+  tag == "small" ||
+  tag == "sub" ||
+  tag == "sup" ||
+  tag == "code" ||
+  tag == "kbd" ||
+  tag == "samp" ||
+  tag == "var" ||
+  tag == "mark" ||
+  tag == "abbr" ||
+  tag == "cite" ||
+  tag == "q" ||
+  tag == "time" ||
+  tag == "wbr" ||
+  tag == "bdi" ||
+  tag == "bdo" ||
+  tag == "ul" ||
+  tag == "ol" ||
+  tag == "li" ||
+  tag == "dl" ||
+  tag == "dt" ||
+  tag == "dd" ||
+  tag == "table" ||
+  tag == "thead" ||
+  tag == "tbody" ||
+  tag == "tfoot" ||
+  tag == "tr" ||
+  tag == "th" ||
+  tag == "td" ||
+  tag == "caption" ||
+  tag == "colgroup" ||
+  tag == "col"
+}
+
+///| HTML void elements that do not emit a closing tag.
+fn is_void_tag(tag : String) -> Bool {
+  tag == "br" || tag == "hr" || tag == "img" || tag == "wbr" || tag == "col"
+}
+
+///| Safe generic attributes allowed on whitelisted elements (never `on*`, `id`, or `class`).
+fn is_generic_allowed_attr(name : String) -> Bool {
+  name == "title" || name == "dir" || name == "lang" || name == "role"
+}
+
+///| Safe per-tag attributes allowed on specific whitelisted elements.
+fn is_tag_allowed_attr(tag : String, name : String) -> Bool {
+  if tag == "td" || tag == "th" {
+    return name == "colspan" ||
+    name == "rowspan" ||
+    name == "align" ||
+    name == "valign" ||
+    name == "width" ||
+    name == "scope"
+  }
+  if tag == "table" {
+    return name == "align" ||
+    name == "width" ||
+    name == "cellpadding" ||
+    name == "cellspacing" ||
+    name == "border"
+  }
+  if tag == "col" || tag == "colgroup" {
+    return name == "span" || name == "width"
+  }
+  if tag == "ol" {
+    return name == "start" || name == "type" || name == "reversed"
+  }
+  if tag == "li" {
+    return name == "value"
+  }
+  false
+}
+
+///| Write an HTML-escaped attribute ` name="value"` into `sb`.
+fn write_attr(sb : StringBuilder, name : String, value : String) -> Unit {
+  sb.write_byte((32).to_byte()) // ' '
+  sb.write_string(name)
+  sb.write_string("=\"")
+  write_escaped_attr(sb, value)
+  sb.write_byte((34).to_byte()) // '"'
+}
+
+///| Escape text content for safe HTML serialization.
+pub fn write_escaped_text(sb : StringBuilder, s : String) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  let mut chunk_start = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b == 38 || b == 60 || b == 62 {
+      if i > chunk_start {
+        sb.write_substring(s, chunk_start, i)
+      }
+      if b == 38 {
+        sb.write_string("&amp;")
+      } else if b == 60 {
+        sb.write_string("&lt;")
+      } else {
+        sb.write_string("&gt;")
+      }
+      i = i + 1
+      chunk_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if chunk_start < n {
+    sb.write_substring(s, chunk_start, n)
+  }
+}
+
+///| Escape an HTML attribute value (double-quoted).
+pub fn write_escaped_attr(sb : StringBuilder, s : String) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  let mut chunk_start = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b == 38 || b == 60 || b == 62 || b == 34 || b == 39 {
+      if i > chunk_start {
+        sb.write_substring(s, chunk_start, i)
+      }
+      if b == 38 {
+        sb.write_string("&amp;")
+      } else if b == 60 {
+        sb.write_string("&lt;")
+      } else if b == 62 {
+        sb.write_string("&gt;")
+      } else if b == 34 {
+        sb.write_string("&quot;")
+      } else {
+        sb.write_string("&#39;")
+      }
+      i = i + 1
+      chunk_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if chunk_start < n {
+    sb.write_substring(s, chunk_start, n)
+  }
+}
