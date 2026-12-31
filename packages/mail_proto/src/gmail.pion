@@ -1,0 +1,808 @@
+///| Gmail REST API v1 client: initial & history-delta sync with 404 fallback,
+///| MIME multipart decoding, label mapping, modify/trash actions, and RFC 5322 send.
+
+import "base64"
+import "email"
+import "http_client"
+import "json"
+import "mail_core"
+import "mime"
+import "strs"
+import "url"
+
+pub let GMAIL_DEFAULT_BASE_URL : String = "https://gmail.googleapis.com"
+
+///| Configuration for a Gmail REST API v1 provider instance.
+pub struct GmailConfig {
+  pub account_id : String
+  pub account_email : String
+  pub account_name : String
+  pub access_token : String
+  pub base_url : String
+  pub timeout_ms : Int
+  pub max_history_pages : Int
+  pub tls : TlsOptions
+}
+
+///|
+pub fn GmailConfig::new(
+  account_id : String,
+  account_email : String,
+  access_token : String,
+  tls : TlsOptions,
+  account_name~ : String = "",
+  base_url~ : String = GMAIL_DEFAULT_BASE_URL,
+  timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+  max_history_pages~ : Int = GMAIL_MAX_PAGES,
+) -> GmailConfig {
+  GmailConfig::{
+    account_id,
+    account_email,
+    account_name,
+    access_token,
+    base_url: strs::trim_suffix(base_url, "/"),
+    timeout_ms,
+    max_history_pages,
+    tls,
+  }
+}
+
+fn validate_gmail_remote_id(remote_id : String) -> Result[String, ProtoError] {
+  let id = remote_id.trim()
+  if id == "" || id == "." || id == ".." {
+    return Err(ProtoError::InvalidInput("invalid gmail message id: " + remote_id))
+  }
+  let mut i = 0
+  while i < id.length() {
+    let c = id.code_unit_at(i)
+    if c == 47 || c == 92 || c == 13 || c == 10 || c == 0 {
+      return Err(ProtoError::InvalidInput("forbidden character in gmail message id: " + remote_id))
+    }
+    i = i + 1
+  }
+  Ok(id)
+}
+
+///| Gmail REST API v1 client implementing the `MailProvider` contract.
+pub struct GmailProvider {
+  pub config : GmailConfig
+}
+
+///|
+pub fn GmailProvider::new(config : GmailConfig) -> GmailProvider {
+  GmailProvider::{ config }
+}
+
+fn GmailProvider::gmail_request(
+  self : GmailProvider,
+  method : String,
+  path : String,
+  body : String,
+) -> Result[http_client::ClientResponse, ProtoError] {
+  let full_url = self.config.base_url + path
+  let _ = validate_http_endpoint(full_url)?
+  let headers : Array[http_client::Header] = [
+    http_client::Header::new("Authorization", "Bearer " + self.config.access_token),
+    http_client::Header::new("Accept", "application/json"),
+  ]
+  if body.length() > 0 || method == "POST" || method == "PATCH" {
+    headers.push(http_client::Header::new("Content-Type", "application/json"))
+  }
+  let req = http_client::ClientRequest::new(method, full_url, headers, body.to_bytes())
+  http_execute(req, self.config.timeout_ms, self.config.tls)
+}
+
+fn gmail_decode_b64url(encoded : String) -> Bytes {
+  let trimmed = encoded.trim()
+  if trimmed == "" {
+    return Bytes::new(0)
+  }
+  match base64::url_decode_no_pad(trimmed) {
+    Ok(b) => b
+    Err(_) =>
+    match base64::url_decode(trimmed) {
+      Ok(b) => b
+      Err(_) => base64::decode_loose(trimmed).unwrap_or(Bytes::new(0))
+    }
+  }
+}
+
+fn gmail_header_value(part : json::JsonValue, target_name : String) -> Option[String] {
+  let headers_val = match json::obj_get(part, "headers") {
+    Some(v) => v
+    None => return None
+  }
+  let arr = match json::as_arr(headers_val) {
+    Some(a) => a
+    None => return None
+  }
+  for h in arr {
+    let name = match json::obj_get(h, "name") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    if strs::eq_ignore_ascii_case(name, target_name) {
+      match json::obj_get(h, "value") {
+        Some(v) => return json::as_str(v)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+fn gmail_extract_charset(part : json::JsonValue) -> String {
+  match gmail_header_value(part, "Content-Type") {
+    Some(ct) =>
+    match mime::parse_media_type(ct) {
+      Ok(mt) => mt.param("charset").unwrap_or("utf-8")
+      Err(_) => "utf-8"
+    }
+    None => "utf-8"
+  }
+}
+
+fn gmail_is_inline_part(part : json::JsonValue) -> Bool {
+  match gmail_header_value(part, "Content-Disposition") {
+    Some(cd) => strs::to_ascii_lower(cd.trim()).starts_with("inline")
+    None => gmail_header_value(part, "Content-ID") is Some(_)
+  }
+}
+
+struct GmailBodyAcc {
+  mut text : String
+  mut has_text : Bool
+  mut html : Option[String]
+  attachments : Array[mail_core::Attachment]
+}
+
+fn gmail_walk_payload(
+  msg_id : String,
+  part : json::JsonValue,
+  acc : GmailBodyAcc,
+) -> Unit {
+  let mime_type = match json::obj_get(part, "mimeType") {
+    Some(v) => strs::to_ascii_lower(json::as_str(v).unwrap_or(""))
+    None => ""
+  }
+  let filename = match json::obj_get(part, "filename") {
+    Some(v) => json::as_str(v).unwrap_or("")
+    None => ""
+  }
+  let body_obj = json::obj_get(part, "body")
+  let att_id = match body_obj {
+    Some(bo) =>
+    match json::obj_get(bo, "attachmentId") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    None => ""
+  }
+  let body_size = match body_obj {
+    Some(bo) =>
+    match json::obj_get(bo, "size") {
+      Some(v) => json::as_int(v).unwrap_or(0L)
+      None => 0L
+    }
+    None => 0L
+  }
+  let body_data = match body_obj {
+    Some(bo) =>
+    match json::obj_get(bo, "data") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    None => ""
+  }
+  if filename != "" || att_id != "" {
+    let decoded_name = mime::decode_rfc2047(filename).unwrap_or(filename)
+    let id = if att_id != "" {
+      att_id
+    } else {
+      msg_id + ":part:" + acc.attachments.length().to_string()
+    }
+    let resolved_size = if body_size > 0L {
+      body_size
+    } else if body_data != "" {
+      gmail_decode_b64url(body_data).length().to_int64()
+    } else {
+      0L
+    }
+    acc.attachments.push(mail_core::Attachment::{
+      id,
+      filename: decoded_name,
+      content_type: if mime_type != "" { mime_type } else { "application/octet-stream" },
+      size_bytes: resolved_size,
+      inline: gmail_is_inline_part(part),
+    })
+  } else if body_data != "" {
+    let raw_bytes = gmail_decode_b64url(body_data)
+    let cs = gmail_extract_charset(part)
+    let ct_hdr = gmail_header_value(part, "Content-Type")
+    if mime_type == "text/plain" && !acc.has_text {
+      acc.text = decode_body_bytes(raw_bytes, cs, ct_hdr)
+      acc.has_text = true
+    } else if mime_type == "text/html" && acc.html is None {
+      acc.html = Some(decode_body_bytes(raw_bytes, cs, ct_hdr))
+    } else if mime_type == "" && !acc.has_text {
+      acc.text = decode_body_bytes(raw_bytes, cs, ct_hdr)
+      acc.has_text = true
+    }
+  }
+  match json::obj_get(part, "parts") {
+    Some(pv) =>
+    match json::as_arr(pv) {
+      Some(children) => {
+        for child in children {
+          gmail_walk_payload(msg_id, child, acc)
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+fn gmail_map_labels(labels : Array[String]) -> (mail_core::FolderKind, Bool, Bool) {
+  let mut has_inbox = false
+  let mut has_sent = false
+  let mut has_draft = false
+  let mut has_trash = false
+  let mut unread = false
+  let mut starred = false
+  for l in labels {
+    if l == "INBOX" {
+      has_inbox = true
+    } else if l == "SENT" {
+      has_sent = true
+    } else if l == "DRAFT" {
+      has_draft = true
+    } else if l == "TRASH" {
+      has_trash = true
+    } else if l == "UNREAD" {
+      unread = true
+    } else if l == "STARRED" {
+      starred = true
+    }
+  }
+  let folder = if has_trash {
+    mail_core::FolderKind::Trash
+  } else if has_draft {
+    mail_core::FolderKind::Drafts
+  } else if has_sent && !has_inbox {
+    mail_core::FolderKind::Sent
+  } else if has_inbox {
+    mail_core::FolderKind::Inbox
+  } else {
+    mail_core::FolderKind::Archive
+  }
+  (folder, unread, starred)
+}
+
+fn parse_gmail_message_json(
+  account_id : String,
+  doc : json::JsonValue,
+) -> Result[(mail_core::Message, Option[String]), ProtoError] {
+  let id = match json::obj_get(doc, "id") {
+    Some(v) =>
+    match json::as_str(v) {
+      Some(s) => s
+      None => return Err(ProtoError::Parse("gmail message missing string id"))
+    }
+    None => return Err(ProtoError::Parse("gmail message missing id"))
+  }
+  let history_id = match json::obj_get(doc, "historyId") {
+    Some(v) => json::as_str(v)
+    None => None
+  }
+  let labels : Array[String] = []
+  match json::obj_get(doc, "labelIds") {
+    Some(lv) =>
+    match json::as_arr(lv) {
+      Some(arr) => {
+        for item in arr {
+          match json::as_str(item) {
+            Some(s) => labels.push(s)
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let (folder, unread, starred) = gmail_map_labels(labels)
+  let payload = json::obj_get(doc, "payload").unwrap_or(json::JsonValue::JObj([]))
+  let from_raw = gmail_header_value(payload, "From").unwrap_or("")
+  let from_list = parse_rfc5322_address_list(from_raw)
+  let from_addr = if from_list.length() > 0 {
+    from_list[0]
+  } else {
+    mail_core::Address::new("", "")
+  }
+  let to_addrs = parse_rfc5322_address_list(gmail_header_value(payload, "To").unwrap_or(""))
+  let cc_addrs = parse_rfc5322_address_list(gmail_header_value(payload, "Cc").unwrap_or(""))
+  let raw_subject = gmail_header_value(payload, "Subject").unwrap_or("")
+  let subject = mime::decode_rfc2047(raw_subject).unwrap_or(raw_subject)
+  let message_id = gmail_header_value(payload, "Message-ID").unwrap_or("<" + id + "@gmail.local>")
+  let in_reply_to = gmail_header_value(payload, "In-Reply-To")
+  let references = match gmail_header_value(payload, "References") {
+    Some(r) => split_message_references(r)
+    None => []
+  }
+  let mut sent_at_ms = match json::obj_get(doc, "internalDate") {
+    Some(v) =>
+    match json::as_str(v) {
+      Some(s) => strs::parse_int64(s, 10).unwrap_or(0L)
+      None => json::as_int(v).unwrap_or(0L)
+    }
+    None => 0L
+  }
+  if sent_at_ms == 0L {
+    match gmail_header_value(payload, "Date") {
+      Some(ds) =>
+      match email::parse_date(ds) {
+        Ok(d) => sent_at_ms = d.timestamp * 1000L
+        Err(_) => ()
+      }
+      None => ()
+    }
+  }
+  let acc = GmailBodyAcc::{ text: "", has_text: false, html: None, attachments: [] }
+  gmail_walk_payload(id, payload, acc)
+  if !acc.has_text {
+    match json::obj_get(doc, "snippet") {
+      Some(sv) => acc.text = json::as_str(sv).unwrap_or("")
+      None => ()
+    }
+  }
+  let msg = mail_core::Message::{
+    id,
+    account_id,
+    folder,
+    message_id,
+    in_reply_to,
+    references,
+    from: from_addr,
+    to: to_addrs,
+    cc: cc_addrs,
+    subject,
+    body_text: acc.text,
+    body_html: acc.html,
+    sent_at_ms,
+    unread,
+    starred,
+    attachments: acc.attachments,
+    invite: None,
+  }
+  Ok((msg, history_id))
+}
+
+fn gmail_max_history_id(cur : Option[String], cand : Option[String]) -> Option[String] {
+  match (cur, cand) {
+    (None, c) => c
+    (Some(a), None) => Some(a)
+    (Some(a), Some(b)) => {
+      let na = strs::parse_int64(a, 10).unwrap_or(-1L)
+      let nb = strs::parse_int64(b, 10).unwrap_or(-1L)
+      if na >= 0L && nb >= 0L {
+        if nb > na { Some(b) } else { Some(a) }
+      } else {
+        Some(b)
+      }
+    }
+  }
+}
+
+fn GmailProvider::gmail_fetch_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Option[(mail_core::Message, Option[String])], ProtoError] {
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "?format=full"
+  let resp = self.gmail_request("GET", path, "")?
+  if resp.status == 404 {
+    return Ok(None)
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid gmail message JSON: " + e))
+  }
+  Ok(Some(parse_gmail_message_json(self.config.account_id, doc)?))
+}
+
+let GMAIL_MAX_PAGES : Int = 64
+
+fn encode_gmail_full_cursor(best_hid : Option[String], next_page_token : String) -> String {
+  "full:" + best_hid.unwrap_or("") + "|page:" + next_page_token
+}
+
+fn parse_gmail_full_cursor(raw : String) -> Option[(Option[String], String)] {
+  if !raw.starts_with("full:") {
+    return None
+  }
+  let rest = raw.slice(5, raw.length())
+  let (hid_part, page_part) = match strs::split_once(rest, "|page:") {
+    Some(p) => p
+    None => return None
+  }
+  let tok = page_part.trim()
+  if tok == "" {
+    return None
+  }
+  let hid = if hid_part.trim() != "" { Some(hid_part.trim()) } else { None }
+  Some((hid, tok))
+}
+
+fn GmailProvider::gmail_full_sync(
+  self : GmailProvider,
+  max_results : Int,
+  full_reset : Bool,
+  resume_hid : Option[String],
+  resume_page_token : Option[String],
+) -> Result[SyncBatch, ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 50 }
+  let messages : Array[mail_core::Message] = []
+  let mut best_hid : Option[String] = resume_hid
+  let mut page_token : Option[String] = resume_page_token
+  let mut pending_next_token : Option[String] = None
+  let mut has_more = false
+  let mut page = 0
+  while page < GMAIL_MAX_PAGES && messages.length() < limit {
+    page = page + 1
+    let rem = limit - messages.length()
+    let qp = url::QueryParams::new()
+    qp.append("maxResults", rem.to_string())
+    match page_token {
+      Some(tok) => qp.append("pageToken", tok)
+      None => ()
+    }
+    let path = "/gmail/v1/users/me/messages?" + qp.to_string()
+    let resp = self.gmail_request("GET", path, "")?
+    if resp.status < 200 || resp.status >= 300 {
+      return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+    }
+    let doc = match json::parse(resp.body.to_string()) {
+      Ok(v) => v
+      Err(e) => return Err(ProtoError::Parse("invalid gmail messages list JSON: " + e))
+    }
+    match json::obj_get(doc, "historyId") {
+      Some(v) => best_hid = gmail_max_history_id(best_hid, json::as_str(v))
+      None => ()
+    }
+    let mut skipped_due_to_limit = false
+    match json::obj_get(doc, "messages") {
+      Some(mv) =>
+      match json::as_arr(mv) {
+        Some(items) => {
+          for item in items {
+            if messages.length() >= limit {
+              skipped_due_to_limit = true
+              break
+            }
+            let mid = match json::obj_get(item, "id") {
+              Some(v) => json::as_str(v).unwrap_or("")
+              None => ""
+            }
+            if mid != "" {
+              match self.gmail_fetch_message(mid)? {
+                Some((msg, hid)) => {
+                  messages.push(msg)
+                  best_hid = gmail_max_history_id(best_hid, hid)
+                }
+                None => ()
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    let next_tok = match json::obj_get(doc, "nextPageToken") {
+      Some(v) =>
+      match json::as_str(v) {
+        Some(s) => if s.trim() != "" { Some(s.trim()) } else { None }
+        None => None
+      }
+      None => None
+    }
+    if skipped_due_to_limit {
+      has_more = true
+      pending_next_token = next_tok
+      break
+    }
+    match next_tok {
+      Some(nt) => {
+        if messages.length() >= limit || page >= GMAIL_MAX_PAGES {
+          has_more = true
+          pending_next_token = Some(nt)
+          break
+        }
+        page_token = Some(nt)
+      }
+      None => {
+        has_more = false
+        pending_next_token = None
+        break
+      }
+    }
+  }
+  let next_cursor = match pending_next_token {
+    Some(nt) => Some(mail_core::SyncCursor::GmailHistory(encode_gmail_full_cursor(best_hid, nt)))
+    None =>
+    match best_hid {
+      Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
+      None => None
+    }
+  }
+  Ok(SyncBatch::{ messages, deleted_ids: [], next_cursor, has_more, full_reset })
+}
+
+fn collect_history_msg_ids(
+  entry : json::JsonValue,
+  key : String,
+  target : Array[String],
+  seen : Map[String, Bool],
+) -> Unit {
+  match json::obj_get(entry, key) {
+    Some(arr_v) =>
+    match json::as_arr(arr_v) {
+      Some(items) => {
+        for item in items {
+          match json::obj_get(item, "message") {
+            Some(mv) =>
+            match json::obj_get(mv, "id") {
+              Some(idv) =>
+              match json::as_str(idv) {
+                Some(id) =>
+                if id != "" && !seen.contains(id) {
+                  seen.set(id, true)
+                  target.push(id)
+                }
+                None => ()
+              }
+              None => ()
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+///| Syncs Gmail messages from `cursor` (`None` -> full initial sync; `"full:<hid>|page:<tok>"` ->
+///| resumable multi-batch full sync; plain `GmailHistory` -> incremental history sync draining all
+///| `nextPageToken` pages before advancing `historyId`, automatically falling back to full resync
+///| with `full_reset = true` on HTTP `404` or when history pagination exceeds `max_history_pages`).
+pub fn GmailProvider::sync_delta(
+  self : GmailProvider,
+  cursor : Option[mail_core::SyncCursor],
+  max_results : Int,
+) -> Result[SyncBatch, ProtoError] {
+  let start_hid = match cursor {
+    Some(mail_core::SyncCursor::GmailHistory(h)) => {
+      let trimmed = h.trim()
+      if trimmed == "" {
+        return self.gmail_full_sync(max_results, false, None, None)
+      }
+      match parse_gmail_full_cursor(trimmed) {
+        Some((resume_hid, resume_tok)) =>
+        return self.gmail_full_sync(max_results, false, resume_hid, Some(resume_tok))
+        None => trimmed
+      }
+    }
+    _ => return self.gmail_full_sync(max_results, false, None, None)
+  }
+  let max_hist_pages = if self.config.max_history_pages > 0 {
+    self.config.max_history_pages
+  } else {
+    GMAIL_MAX_PAGES
+  }
+  let mut best_hid : Option[String] = Some(start_hid)
+  let changed_ids : Array[String] = []
+  let changed_seen : Map[String, Bool] = Map::new()
+  let deleted_ids : Array[String] = []
+  let deleted_seen : Map[String, Bool] = Map::new()
+  let mut page_token : Option[String] = None
+  let mut completed_all_pages = false
+  let mut page = 0
+  while page < max_hist_pages {
+    page = page + 1
+    let qp = url::QueryParams::new()
+    qp.append("startHistoryId", start_hid)
+    qp.append("maxResults", "500")
+    match page_token {
+      Some(tok) => qp.append("pageToken", tok)
+      None => ()
+    }
+    let path = "/gmail/v1/users/me/history?" + qp.to_string()
+    let resp = self.gmail_request("GET", path, "")?
+    if resp.status == 404 {
+      // Expired historyId -> safely fall back to full resync and signal `full_reset = true`.
+      return self.gmail_full_sync(max_results, true, None, None)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+    }
+    let doc = match json::parse(resp.body.to_string()) {
+      Ok(v) => v
+      Err(e) => return Err(ProtoError::Parse("invalid gmail history JSON: " + e))
+    }
+    match json::obj_get(doc, "historyId") {
+      Some(v) => best_hid = gmail_max_history_id(best_hid, json::as_str(v))
+      None => ()
+    }
+    match json::obj_get(doc, "history") {
+      Some(hv) =>
+      match json::as_arr(hv) {
+        Some(entries) => {
+          for entry in entries {
+            collect_history_msg_ids(entry, "messagesAdded", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "labelsAdded", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "labelsRemoved", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "messagesDeleted", deleted_ids, deleted_seen)
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    let next_tok = match json::obj_get(doc, "nextPageToken") {
+      Some(v) =>
+      match json::as_str(v) {
+        Some(s) => if s.trim() != "" { Some(s.trim()) } else { None }
+        None => None
+      }
+      None => None
+    }
+    match next_tok {
+      Some(nt) => page_token = Some(nt)
+      None => {
+        completed_all_pages = true
+        break
+      }
+    }
+  }
+  if !completed_all_pages {
+    // History pagination exceeded safety cap -> self-heal via full resync (`full_reset = true`).
+    return self.gmail_full_sync(max_results, true, None, None)
+  }
+  let messages : Array[mail_core::Message] = []
+  for mid in changed_ids {
+    if deleted_seen.contains(mid) {
+      continue
+    }
+    match self.gmail_fetch_message(mid)? {
+      Some((msg, hid)) => {
+        messages.push(msg)
+        best_hid = gmail_max_history_id(best_hid, hid)
+      }
+      None => ()
+    }
+  }
+  let next_cursor = match best_hid {
+    Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
+    None => None
+  }
+  Ok(SyncBatch::{ messages, deleted_ids, next_cursor, has_more: false, full_reset: false })
+}
+
+fn GmailProvider::gmail_modify_labels(
+  self : GmailProvider,
+  remote_id : String,
+  add_labels : Array[String],
+  remove_labels : Array[String],
+) -> Result[Unit, ProtoError] {
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let fields : Array[json::JsonField] = []
+  if !add_labels.is_empty() {
+    let arr : Array[json::JsonValue] = []
+    for l in add_labels {
+      arr.push(json::JsonValue::JStr(l))
+    }
+    fields.push(json::field("addLabelIds", json::JsonValue::JArr(arr)))
+  }
+  if !remove_labels.is_empty() {
+    let arr : Array[json::JsonValue] = []
+    for l in remove_labels {
+      arr.push(json::JsonValue::JStr(l))
+    }
+    fields.push(json::field("removeLabelIds", json::JsonValue::JArr(arr)))
+  }
+  let body = json::stringify(json::JsonValue::JObj(fields))
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "/modify"
+  let resp = self.gmail_request("POST", path, body)?
+  if resp.status == 404 {
+    return Err(ProtoError::NotFound("gmail message not found: " + remote_id))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  Ok(())
+}
+
+///| Archives a Gmail message by removing the `INBOX` label.
+pub fn GmailProvider::archive_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.gmail_modify_labels(remote_id, [], ["INBOX"])
+}
+
+///| Moves a Gmail message to Trash via `/messages/{id}/trash`.
+pub fn GmailProvider::trash_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "/trash"
+  let resp = self.gmail_request("POST", path, "{}")?
+  if resp.status == 404 {
+    return Err(ProtoError::NotFound("gmail message not found: " + remote_id))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  Ok(())
+}
+
+///| Sets or clears the `UNREAD` label on a Gmail message.
+pub fn GmailProvider::set_read(
+  self : GmailProvider,
+  remote_id : String,
+  unread : Bool,
+) -> Result[Unit, ProtoError] {
+  if unread {
+    self.gmail_modify_labels(remote_id, ["UNREAD"], [])
+  } else {
+    self.gmail_modify_labels(remote_id, [], ["UNREAD"])
+  }
+}
+
+///| Sets or clears the `STARRED` label on a Gmail message.
+pub fn GmailProvider::set_starred(
+  self : GmailProvider,
+  remote_id : String,
+  starred : Bool,
+) -> Result[Unit, ProtoError] {
+  if starred {
+    self.gmail_modify_labels(remote_id, ["STARRED"], [])
+  } else {
+    self.gmail_modify_labels(remote_id, [], ["STARRED"])
+  }
+}
+
+///| Builds an RFC 5322 MIME message via `pion-packages/email` and POSTs it base64url-encoded
+///| to `/gmail/v1/users/me/messages/send`.
+pub fn GmailProvider::send_message(
+  self : GmailProvider,
+  draft : mail_core::DraftPayload,
+) -> Result[SendResult, ProtoError] {
+  let message_id = generate_message_id(draft.draft_id, self.config.account_email)
+  let from = mail_core::Address::new(self.config.account_name, self.config.account_email)
+  let raw_mime = build_draft_mime(from, draft, message_id, self.config.tls.now_unix_secs())?
+  let raw_b64 = base64::url_encode_no_pad(raw_mime)
+  let payload = json::stringify(
+    json::JsonValue::JObj([json::field("raw", json::JsonValue::JStr(raw_b64))]),
+  )
+  let resp = self.gmail_request("POST", "/gmail/v1/users/me/messages/send", payload)?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid gmail send response JSON: " + e))
+  }
+  let remote_id = match json::obj_get(doc, "id") {
+    Some(v) => json::as_str(v).unwrap_or(draft.draft_id)
+    None => draft.draft_id
+  }
+  Ok(SendResult::{ remote_id, message_id })
+}

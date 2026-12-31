@@ -1,0 +1,918 @@
+///| Unit & wire-level TCP/TLS 1.3 E2E tests for IMAP4rev1 + SMTP client:
+///| - Auto-discovery (Implicit vs StartTls) & UIDVALIDITY 32+32 bit packing
+///| - IMAP BODY.PEEK[] (verifying unread flags NOT mutated), UIDVALIDITY reset & write guard,
+///|   UID MOVE vs UID COPY + UID EXPUNGE fallback (NEVER bare EXPUNGE), RFC 2971 ID, corrupt msg skip
+///| - SMTP unified build_draft_mime (Date + <=998-byte lines), wire dot-stuffing, envelope injection rejection
+///| - Real TLS 1.3 STARTTLS loopback handshake (trusted CA success + untrusted WebPKI failure)
+
+import "base64"
+import "email"
+import "mail_core"
+import "mime"
+import "strs"
+
+fn unwrap_endpoints(res : Result[ServerEndpoints, ProtoError]) -> ServerEndpoints {
+  match res {
+    Ok(ep) => ep
+    Err(e) => panic("discover_imap_smtp failed: " + e.to_string())
+  }
+}
+
+fn addr_for(domain : String) -> String {
+  "user" + "@" + domain
+}
+
+test "discover_imap_smtp covers well-known providers, TlsMode, UIDVALIDITY packing, and SASL/dot-stuffing" {
+  let icloud = unwrap_endpoints(discover_imap_smtp(addr_for("icloud.com")))
+  expect_test(
+    icloud.imap_host == "imap.mail.me.com" && icloud.imap_port == 993 && icloud.imap_tls == TlsMode::Implicit,
+    "icloud imap",
+  )
+  expect_test(
+    icloud.smtp_host == "smtp.mail.me.com" && icloud.smtp_port == 587 && icloud.smtp_tls == TlsMode::StartTls,
+    "icloud smtp STARTTLS 587",
+  )
+
+  let fastmail = unwrap_endpoints(discover_imap_smtp(addr_for("fastmail.com")))
+  expect_test(fastmail.imap_host == "imap.fastmail.com" && fastmail.smtp_tls == TlsMode::Implicit, "fastmail")
+
+  let qq = unwrap_endpoints(discover_imap_smtp(addr_for("qq.com")))
+  expect_test(qq.imap_host == "imap.qq.com" && qq.smtp_host == "smtp.qq.com", "qq")
+
+  let netease = unwrap_endpoints(discover_imap_smtp(addr_for("163.com")))
+  expect_test(netease.imap_host == "imap.163.com" && netease.smtp_host == "smtp.163.com", "163")
+
+  let gmail = unwrap_endpoints(discover_imap_smtp(addr_for("gmail.com")))
+  expect_test(gmail.imap_host == "imap.gmail.com" && gmail.smtp_host == "smtp.gmail.com", "gmail")
+
+  let outlook = unwrap_endpoints(discover_imap_smtp(addr_for("outlook.com")))
+  expect_test(
+    outlook.imap_host == "outlook.office365.com" &&
+    outlook.smtp_host == "smtp.office365.com" &&
+    outlook.smtp_port == 587 &&
+    outlook.smtp_tls == TlsMode::StartTls,
+    "outlook STARTTLS 587",
+  )
+
+  let custom = unwrap_endpoints(discover_imap_smtp(addr_for("example.org")))
+  expect_test(
+    custom.imap_host == "imap.example.org" && custom.imap_port == 993 &&
+    custom.smtp_host == "smtp.example.org" && custom.smtp_port == 465,
+    "unknown domain fallback",
+  )
+
+  // UIDVALIDITY 32+32 lossless packing roundtrip (including high-bit unsigned 32-bit values!)
+  let uv_high = 0xCAFEBABEL
+  let uid_high = 0x8000002AL
+  let packed = pack_imap_cursor(uv_high, uid_high)
+  let (got_uv, got_uid) = unpack_imap_cursor(packed)
+  expect_test(got_uv == uv_high && got_uid == uid_high, "32+32 UIDVALIDITY packing lossless")
+  expect_test(
+    parse_imap_message_id(format_imap_message_id(777L, 10L)) == Ok((777L, 10L)),
+    "format/parse imap message id",
+  )
+  expect_test(parse_imap_message_id("10") is Err(ProtoError::InvalidInput(_)), "bare uid rejected")
+
+  // Dot-stuffing & SASL encoders
+  let stuffed = smtp_dot_stuff("hello\n.\n.dot\n..two\r\nend".to_bytes()).to_string()
+  expect_test(
+    stuffed == "hello\r\n..\r\n..dot\r\n...two\r\nend\r\n.\r\n",
+    "smtp_dot_stuff: " + stuffed,
+  )
+  expect_test(discover_imap_smtp("not-an-email") is Err(_), "invalid email rejected")
+  let plain = encode_sasl_plain("lin@example.com", "pw123")
+  let decoded_plain = base64::decode(plain).unwrap_or(Bytes::new(0))
+  expect_test(decoded_plain.length() == 1 + 15 + 1 + 5, "SASL PLAIN NUL-delimited length")
+  let xo2 = encode_sasl_xoauth2("lin@example.com", "tok-9")
+  let decoded_xo2 = base64::decode(xo2).unwrap_or(Bytes::new(0)).to_string()
+  expect_test(
+    decoded_xo2.contains("user=lin@example.com") && decoded_xo2.contains("auth=Bearer tok-9"),
+    "SASL XOAUTH2 format",
+  )
+}
+
+fn build_imap_utf8_fixture() -> String {
+  let subj = mime::encode_rfc2047_b("项目周报 / Weekly Update")
+  let att_b64 = base64::encode("meeting notes content".to_bytes())
+  "From: Maya Chen <maya@example.org>\r\n" +
+  "To: Lin <lin@example.com>\r\n" +
+  "Subject: " + subj + "\r\n" +
+  "Date: Wed, 01 Jan 2025 10:00:00 +0000\r\n" +
+  "Message-ID: <imap-10@example.org>\r\n" +
+  "MIME-Version: 1.0\r\n" +
+  "Content-Type: multipart/mixed; boundary=\"bnd-offlook-10\"\r\n" +
+  "\r\n" +
+  "--bnd-offlook-10\r\n" +
+  "Content-Type: text/plain; charset=\"utf-8\"\r\n" +
+  "\r\n" +
+  "本周进展顺利，All milestones on track.\r\n" +
+  "--bnd-offlook-10\r\n" +
+  "Content-Type: text/plain; name=\"notes.txt\"\r\n" +
+  "Content-Disposition: attachment; filename=\"notes.txt\"\r\n" +
+  "Content-Transfer-Encoding: base64\r\n" +
+  "\r\n" +
+  att_b64 + "\r\n" +
+  "--bnd-offlook-10--\r\n"
+}
+
+fn build_imap_gbk_fixture() -> String {
+  // Real GBK bytes for "你好，离线邮件客户端！" encoded as base64.
+  "From: Alex <alex@example.net>\r\n" +
+  "To: Lin <lin@example.com>\r\n" +
+  "Subject: GBK Notice\r\n" +
+  "Date: Wed, 01 Jan 2025 11:00:00 +0000\r\n" +
+  "Message-ID: <imap-11@example.net>\r\n" +
+  "MIME-Version: 1.0\r\n" +
+  "Content-Type: text/plain; charset=\"gbk\"\r\n" +
+  "Content-Transfer-Encoding: base64\r\n" +
+  "\r\n" +
+  "xOO6w6OswOvP39PKvP6/zbuntsujoQ==\r\n"
+}
+
+// `cap_mode`: 0 = MOVE + UIDPLUS + ID; 1 = UIDPLUS + ID (no MOVE); 2 = ID only (no MOVE, no UIDPLUS)
+fn handle_imap_conn(
+  w : World,
+  fd : Int,
+  cmds_ch : Channel[String],
+  uidvalidity_atom : AtomicInt,
+  cap_mode : AtomicInt,
+  uid10_seen_side_effect : AtomicInt,
+) -> Unit {
+  let reader = StubLineReader::new(fd)
+  let cm = cap_mode.load()
+  let caps = if cm == 0 {
+    "IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 ID MOVE UIDPLUS"
+  } else if cm == 1 {
+    "IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 ID UIDPLUS"
+  } else {
+    "IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 ID"
+  }
+  let _ = stub_write_all(w, fd, "* OK [CAPABILITY " + caps + "] Offlook Test IMAP ready\r\n")
+  let raw10 = build_imap_utf8_fixture()
+  let raw11 = build_imap_gbk_fixture()
+  let uv = uidvalidity_atom.load()
+  while true {
+    let line = match reader.read_line(w) {
+      Some(l) => l
+      None => break
+    }
+    let trimmed = line.trim()
+    if trimmed == "" {
+      continue
+    }
+    let (tag, rest) = match strs::split_once(trimmed, " ") {
+      Some((t, r)) => (t, r.trim())
+      None => break
+    }
+    let upper = strs::to_ascii_upper(rest)
+    let _ = cmds_ch.send(rest)
+    if upper.starts_with("LOGIN ") {
+      let _ = stub_write_all(w, fd, tag + " OK LOGIN completed\r\n")
+    } else if upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+      let _ = stub_write_all(w, fd, tag + " OK AUTHENTICATE completed\r\n")
+    } else if upper == "CAPABILITY" {
+      let _ = stub_write_all(w, fd, "* CAPABILITY " + caps + "\r\n" + tag + " OK CAPABILITY completed\r\n")
+    } else if upper.starts_with("ID ") {
+      let _ = stub_write_all(w, fd, "* ID (\"name\" \"OfflookTest\")\r\n" + tag + " OK ID completed\r\n")
+    } else if upper.starts_with("SELECT ") {
+      let _ = stub_write_all(
+        w,
+        fd,
+        "* 2 EXISTS\r\n* OK [UIDVALIDITY " + uv.to_string() + "] UIDs valid\r\n" +
+        tag + " OK [READ-WRITE] SELECT completed\r\n",
+      )
+    } else if upper == "UID SEARCH UNDELETED" {
+      let _ = stub_write_all(w, fd, "* SEARCH 10 11\r\n" + tag + " OK UID SEARCH completed\r\n")
+    } else if upper.starts_with("UID SEARCH UNDELETED UID ") {
+      let _ = stub_write_all(w, fd, "* SEARCH\r\n" + tag + " OK UID SEARCH completed\r\n")
+    } else if upper.starts_with("UID FETCH ") {
+      // Simulate RFC 3501 side effect: fetching `RFC822` or non-PEEK `BODY[]` sets `\Seen` on server!
+      if upper.contains("RFC822") || (upper.contains("BODY[]") && !upper.contains("BODY.PEEK[]")) {
+        uid10_seen_side_effect.store(1)
+      }
+      let f10_flags = if uid10_seen_side_effect.load() != 0 {
+        "(\\Flagged \\Seen)"
+      } else {
+        "(\\Flagged)"
+      }
+      let f10 = "* 1 FETCH (UID 10 FLAGS " + f10_flags + " BODY[] {" + raw10.length().to_string() + "}\r\n" +
+      raw10 + ")\r\n"
+      let f11 = "* 2 FETCH (UID 11 FLAGS (\\Seen) BODY[] {" + raw11.length().to_string() + "}\r\n" +
+      raw11 + ")\r\n"
+      let _ = stub_write_all(w, fd, f10 + f11 + tag + " OK UID FETCH completed\r\n")
+    } else if upper.starts_with("UID STORE ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID STORE completed\r\n")
+    } else if upper.starts_with("UID MOVE ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID MOVE completed\r\n")
+    } else if upper.starts_with("UID COPY ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID COPY completed\r\n")
+    } else if upper.starts_with("UID EXPUNGE ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID EXPUNGE completed\r\n")
+    } else if upper == "EXPUNGE" {
+      // Bare EXPUNGE must NEVER be issued by the client!
+      let _ = stub_write_all(w, fd, tag + " OK EXPUNGE completed\r\n")
+    } else if upper == "LOGOUT" {
+      let _ = stub_write_all(w, fd, "* BYE Offlook IMAP logging out\r\n" + tag + " OK LOGOUT completed\r\n")
+      break
+    } else {
+      let _ = stub_write_all(w, fd, tag + " BAD unknown command\r\n")
+    }
+  }
+}
+
+fn serve_imap_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  cmds_ch : Channel[String],
+  uidvalidity_atom : AtomicInt,
+  cap_mode : AtomicInt,
+  uid10_seen_side_effect : AtomicInt,
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    handle_imap_conn(w, fd, cmds_ch, uidvalidity_atom, cap_mode, uid10_seen_side_effect)
+    let _ = tcp_close(w, fd)
+  }
+  cmds_ch.close()
+}
+
+test "imap4rev1 wire-level BODY.PEEK[], UIDVALIDITY reset/guard, safe MOVE/UIDPLUS fallback, ID, CJK/GBK e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "imap tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(128)
+  let uidvalidity_atom = AtomicInt::new(777)
+  let cap_mode = AtomicInt::new(0)
+  let uid10_seen_side_effect = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_imap_stub(w, listener, stop, cmds_ch, uidvalidity_atom, cap_mode, uid10_seen_side_effect)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let ep = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::Plain,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::Plain,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-imap",
+      "lin@example.com",
+      ep,
+      ImapSmtpAuth::Password("lin@example.com", "app-pass-1"),
+      tls,
+      account_name="Lin",
+    )
+    let provider = MailProvider::ImapSmtp(ImapSmtpProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 0. Non-loopback TlsMode::Plain MUST be rejected with InvalidInput.
+      let bad_ep = ServerEndpoints::{
+        imap_host: "imap.example.org",
+        imap_port: 143,
+        imap_tls: TlsMode::Plain,
+        smtp_host: "smtp.example.org",
+        smtp_port: 25,
+        smtp_tls: TlsMode::Plain,
+      }
+      let bad_prov = ImapSmtpProvider::new(
+        ImapSmtpConfig::new("acc-bad", "lin@example.com", bad_ep, cfg.auth, tls),
+      )
+      check_ok(
+        bad_prov.sync_delta(None, 10) is Err(ProtoError::InvalidInput(_)),
+        "non-loopback Plain IMAP must be rejected",
+      )?
+
+      // 1. Initial sync fetches UID 10 (UTF-8 CJK + attachment) & UID 11 (GBK) via BODY.PEEK[]
+      let b1 = match provider.sync_delta(None, 50) {
+        Ok(b) => b
+        Err(e) => return Err("imap initial sync failed: " + e.to_string())
+      }
+      check_ok(!b1.full_reset, "first sync full_reset=false")?
+      check_eq_int(uid10_seen_side_effect.load(), 0, "BODY.PEEK[] MUST NOT set \\Seen on server!")?
+      check_eq_int(b1.messages.length(), 2, "imap msg count")?
+      let m10 = b1.messages[0]
+      let m11 = b1.messages[1]
+      check_eq_str(m10.id, "imap:777:10", "m10 UIDVALIDITY-scoped id")?
+      check_eq_str(m10.subject, "项目周报 / Weekly Update", "m10 RFC2047 subject")?
+      check_ok(m10.body_text.contains("本周进展顺利"), "m10 utf8 CJK body")?
+      check_ok(m10.unread && m10.starred, "m10 still unread & flagged")?
+      check_eq_int(m10.attachments.length(), 1, "m10 attachment count")?
+      check_eq_str(m10.attachments[0].filename, "notes.txt", "m10 attachment name")?
+
+      check_eq_str(m11.id, "imap:777:11", "m11 UIDVALIDITY-scoped id")?
+      check_ok(!m11.unread, "m11 \\Seen -> unread=false")?
+      check_ok(
+        m11.body_text.contains("你好，离线邮件客户端！"),
+        "m11 GBK body decoded: " + m11.body_text,
+      )?
+      let expected_cur = Some(mail_core::SyncCursor::ImapUid(pack_imap_cursor(777L, 11L)))
+      check_ok(b1.next_cursor == expected_cur, "imap cursor packed (777, 11)")?
+
+      // 2. Second sync with packed cursor returns empty batch & preserves cursor
+      let b2 = match provider.sync_delta(b1.next_cursor, 50) {
+        Ok(b) => b
+        Err(e) => return Err("imap incremental sync failed: " + e.to_string())
+      }
+      check_ok(!b2.full_reset, "same UIDVALIDITY has full_reset=false")?
+      check_eq_int(b2.messages.length(), 0, "no new messages past UID 11")?
+      check_ok(b2.next_cursor == expected_cur, "cursor preserved")?
+
+      // 3. Flag & mailbox actions with MOVE capability (trash goes to Trash folder via UID MOVE!)
+      match provider.set_read("imap:777:10", false) {
+        Ok(_) => ()
+        Err(e) => return Err("imap set_read failed: " + e.to_string())
+      }
+      match provider.set_starred("imap:777:11", true) {
+        Ok(_) => ()
+        Err(e) => return Err("imap set_starred failed: " + e.to_string())
+      }
+      match provider.archive_message("imap:777:10") {
+        Ok(_) => ()
+        Err(e) => return Err("imap archive failed: " + e.to_string())
+      }
+      match provider.trash_message("imap:777:11") {
+        Ok(_) => ()
+        Err(e) => return Err("imap trash (MOVE) failed: " + e.to_string())
+      }
+
+      // 4. Server without MOVE (with UIDPLUS): trash MUST use UID COPY + \Deleted + UID EXPUNGE!
+      cap_mode.store(1)
+      match provider.trash_message("imap:777:11") {
+        Ok(_) => ()
+        Err(e) => return Err("imap trash (UIDPLUS fallback) failed: " + e.to_string())
+      }
+
+      // 5. Server without MOVE AND without UIDPLUS: MUST NOT send bare EXPUNGE!
+      cap_mode.store(2)
+      match provider.archive_message("imap:777:10") {
+        Ok(_) => ()
+        Err(e) => return Err("imap archive (no UIDPLUS fallback) failed: " + e.to_string())
+      }
+
+      // 6. Mailbox rebuilds with new UIDVALIDITY = 888:
+      //    - stale write with "imap:777:10" MUST be rejected!
+      //    - sync_delta with old cursor (777, 11) MUST trigger full_reset=true and yield "imap:888:..."!
+      uidvalidity_atom.store(888)
+      cap_mode.store(0)
+      check_ok(
+        provider.trash_message("imap:777:10") is Err(ProtoError::Protocol(_)),
+        "stale UIDVALIDITY write MUST be rejected",
+      )?
+      check_ok(
+        provider.set_read("imap:777:10", false) is Err(ProtoError::Protocol(_)),
+        "stale UIDVALIDITY set_read MUST be rejected",
+      )?
+      let b_reset = match provider.sync_delta(b1.next_cursor, 50) {
+        Ok(b) => b
+        Err(e) => return Err("UIDVALIDITY reset sync failed: " + e.to_string())
+      }
+      check_ok(b_reset.full_reset, "UIDVALIDITY change MUST set full_reset=true")?
+      check_eq_int(b_reset.messages.length(), 2, "UIDVALIDITY reset refetched all messages")?
+      check_eq_str(b_reset.messages[0].id, "imap:888:10", "new UIDVALIDITY id 888:10")?
+      check_ok(
+        b_reset.next_cursor == Some(mail_core::SyncCursor::ImapUid(pack_imap_cursor(888L, 11L))),
+        "cursor updated to (888, 11)",
+      )?
+
+      // 7. Also exercise AUTHENTICATE XOAUTH2 over the wire
+      let xo_cfg = ImapSmtpConfig::{
+        ..cfg,
+        auth: ImapSmtpAuth::XOAuth2("lin@example.com", "oauth-token-xyz"),
+      }
+      let xo_provider = ImapSmtpProvider::new(xo_cfg)
+      match xo_provider.sync_delta(b_reset.next_cursor, 10) {
+        Ok(_) => ()
+        Err(e) => return Err("imap xoauth2 sync failed: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_id = false
+  let mut saw_body_peek = false
+  let mut saw_undeleted_search = false
+  let mut saw_xoauth2 = false
+  let mut saw_move_trash = false
+  let mut saw_copy_trash = false
+  let mut saw_uid_expunge = false
+  let mut saw_bare_expunge = false
+  for c in cmds {
+    if c.starts_with("ID (\"name\" \"Offlook\"") {
+      saw_id = true
+    }
+    if c.contains("BODY.PEEK[]") {
+      saw_body_peek = true
+    }
+    if c.starts_with("UID SEARCH UNDELETED") {
+      saw_undeleted_search = true
+    }
+    if c.starts_with("AUTHENTICATE XOAUTH2 ") {
+      saw_xoauth2 = true
+    }
+    if c == "UID MOVE 11 \"Trash\"" {
+      saw_move_trash = true
+    }
+    if c == "UID COPY 11 \"Trash\"" {
+      saw_copy_trash = true
+    }
+    if c == "UID EXPUNGE 11" {
+      saw_uid_expunge = true
+    }
+    if strs::to_ascii_upper(c) == "EXPUNGE" {
+      saw_bare_expunge = true
+    }
+  }
+  expect_test(saw_id, "expected RFC 2971 ID command before SELECT")
+  expect_test(saw_body_peek, "expected BODY.PEEK[] in UID FETCH")
+  expect_test(saw_undeleted_search, "expected UID SEARCH UNDELETED")
+  expect_test(saw_xoauth2, "expected IMAP AUTHENTICATE XOAUTH2")
+  expect_test(saw_move_trash, "expected UID MOVE 11 \"Trash\"")
+  expect_test(saw_copy_trash, "expected UID COPY fallback when MOVE absent")
+  expect_test(saw_uid_expunge, "expected UID EXPUNGE when UIDPLUS present")
+  expect_test(!saw_bare_expunge, "bare EXPUNGE MUST NEVER be sent!")
+}
+
+fn handle_smtp_conn(
+  w : World,
+  fd : Int,
+  enable_starttls : Bool,
+  cmds_ch : Channel[String],
+  data_ch : Channel[String],
+  stuffed_count : AtomicInt,
+) -> Unit {
+  let reader = StubLineReader::new(fd)
+  let _ = reader.write_text(w, "220 smtp.example.org ESMTP Offlook Test\r\n")
+  let mut upgraded = false
+  while true {
+    let line = match reader.read_line(w) {
+      Some(l) => l
+      None => break
+    }
+    let upper = strs::to_ascii_upper(line)
+    let _ = cmds_ch.send((if upgraded { "TLS:" } else { "PLAIN:" }) + line)
+    if upper.starts_with("EHLO ") || upper.starts_with("HELO ") {
+      if enable_starttls && !upgraded {
+        let _ = reader.write_text(w, "250-smtp.example.org\r\n250 STARTTLS\r\n")
+      } else {
+        let _ = reader.write_text(w, "250-smtp.example.org\r\n250 AUTH PLAIN XOAUTH2\r\n")
+      }
+    } else if upper == "STARTTLS" && enable_starttls && !upgraded {
+      let _ = reader.write_text(w, "220 2.0.0 Ready to start TLS\r\n")
+      if !reader.upgrade_server_tls(w) {
+        break
+      }
+      upgraded = true
+    } else if upper.starts_with("AUTH PLAIN ") || upper.starts_with("AUTH XOAUTH2 ") {
+      let _ = reader.write_text(w, "235 2.7.0 Authentication successful\r\n")
+    } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+      let _ = reader.write_text(w, "250 2.1.0 OK\r\n")
+    } else if upper == "DATA" {
+      let _ = reader.write_text(w, "354 End data with <CR><LF>.<CR><LF>\r\n")
+      let sb = StringBuilder::new()
+      while true {
+        let dl = match reader.read_line(w) {
+          Some(l) => l
+          None => break
+        }
+        if dl == "." {
+          break
+        }
+        if dl.starts_with("..") {
+          let _ = stuffed_count.fetch_add(1)
+          sb.write_string(dl.slice(1, dl.length()))
+        } else {
+          sb.write_string(dl)
+        }
+        sb.write_string("\r\n")
+      }
+      let _ = data_ch.send(sb.to_string())
+      let _ = reader.write_text(w, "250 2.0.0 Queued\r\n")
+    } else if upper == "QUIT" {
+      let _ = reader.write_text(w, "221 2.0.0 Bye\r\n")
+      break
+    } else {
+      let _ = reader.write_text(w, "500 Unknown command\r\n")
+    }
+  }
+}
+
+fn serve_smtp_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  enable_starttls : Bool,
+  cmds_ch : Channel[String],
+  data_ch : Channel[String],
+  stuffed_count : AtomicInt,
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    handle_smtp_conn(w, fd, enable_starttls, cmds_ch, data_ch, stuffed_count)
+    let _ = tcp_close(w, fd)
+  }
+  cmds_ch.close()
+  data_ch.close()
+}
+
+test "smtp wire-level unified MIME (Date + <=998B lines), dot-stuffing, and envelope injection guard e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "smtp tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(64)
+  let data_ch : Channel[String] = Channel::new(4)
+  let stuffed_count = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_smtp_stub(w, listener, stop, false, cmds_ch, data_ch, stuffed_count)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let ep = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::Plain,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::Plain,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-smtp",
+      "lin@example.com",
+      ep,
+      ImapSmtpAuth::Password("lin@example.com", "s3cr3t"),
+      tls,
+      account_name="Lin",
+    )
+    let raw_prov = ImapSmtpProvider::new(cfg)
+    let provider = MailProvider::ImapSmtp(raw_prov)
+
+    // Long > 1,500-byte UTF-8 body to prove RFC 5322 <= 998-byte line wrapping!
+    let long_sb = StringBuilder::new()
+    for _ in 0..<60 {
+      long_sb.write_string("超长UTF8正文行验证不超过998字节限制-")
+    }
+    let draft = mail_core::DraftPayload::{
+      draft_id: "draft-smtp-1",
+      account_id: "acc-smtp",
+      to: [mail_core::Address::new("Maya", "maya@example.org")],
+      cc: [mail_core::Address::new("Alex", "alex@example.net")],
+      subject: "统一 MIME 与 Date 校验",
+      body_text: long_sb.to_string(),
+      in_reply_to: Some("<imap-10@example.org>"),
+    }
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 0. Envelope address injection attempts MUST be rejected with InvalidInput.
+      check_ok(
+        raw_prov.send_raw_smtp("lin@example.com> SIZE=1", ["maya@example.org"], "hi".to_bytes())
+        is Err(ProtoError::InvalidInput(_)),
+        "SMTP MAIL FROM injection rejected",
+      )?
+      check_ok(
+        raw_prov.send_raw_smtp("lin@example.com", ["maya@example.org\r\nDATA"], "hi".to_bytes())
+        is Err(ProtoError::InvalidInput(_)),
+        "SMTP RCPT TO CRLF injection rejected",
+      )?
+
+      // 1. Unified send_message via build_draft_mime (Date + <=998B line wrapping)
+      let r1 = match provider.send_message(draft) {
+        Ok(r) => r
+        Err(e) => return Err("smtp send_message failed: " + e.to_string())
+      }
+      check_ok(r1.message_id.contains("@example.com>"), "smtp message_id")?
+
+      // 2. Wire-level dot-stuffing test with literal leading `.` lines & AUTH XOAUTH2!
+      let raw_dot_msg =
+      "From: Lin <lin@example.com>\r\n" +
+      "To: Maya <maya@example.org>\r\n" +
+      "Subject: Dot-stuffing check\r\n" +
+      "Date: Wed, 01 Jan 2025 12:00:00 +0000\r\n" +
+      "Message-ID: <dot-1@example.com>\r\n" +
+      "\r\n" +
+      "First line\n.\n.leading dot line\n..double dot line\nFinal line 你好"
+      let xo_provider = ImapSmtpProvider::new(
+        ImapSmtpConfig::{ ..cfg, auth: ImapSmtpAuth::XOAuth2("lin@example.com", "smtp-oauth-tok") },
+      )
+      match xo_provider.send_raw_smtp("lin@example.com", ["maya@example.org"], raw_dot_msg.to_bytes()) {
+        Ok(_) => ()
+        Err(e) => return Err("smtp dot-stuffing send_raw_smtp failed: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_auth_plain = false
+  let mut saw_auth_xoauth2 = false
+  let mut saw_quit = false
+  for c in cmds {
+    if c == "PLAIN:AUTH PLAIN " + encode_sasl_plain("lin@example.com", "s3cr3t") {
+      saw_auth_plain = true
+    }
+    if c == "PLAIN:AUTH XOAUTH2 " + encode_sasl_xoauth2("lin@example.com", "smtp-oauth-tok") {
+      saw_auth_xoauth2 = true
+    }
+    if c == "PLAIN:QUIT" {
+      saw_quit = true
+    }
+  }
+  expect_test(saw_auth_plain, "expected SMTP AUTH PLAIN")
+  expect_test(saw_auth_xoauth2, "expected SMTP AUTH XOAUTH2")
+  expect_test(saw_quit, "expected SMTP QUIT")
+
+  // Dot-stuffing verification: 3 leading-dot lines in send_raw_smtp -> 3 stuffed wire lines!
+  expect_test(
+    stuffed_count.load() == 3,
+    "expected 3 dot-stuffed wire lines, got " + stuffed_count.load().to_string(),
+  )
+
+  let payloads = drain_channel(data_ch)
+  expect_test(payloads.length() == 2, "expected 2 SMTP DATA payloads")
+
+  // Payload 0 (unified build_draft_mime): every wire line MUST be <= 998 bytes + valid RFC 5322 Date & In-Reply-To!
+  let mime_wire = payloads[0]
+  for ln in mime_wire.split("\r\n") {
+    expect_test(ln.length() <= 998, "RFC 5322 line exceeded 998 bytes: " + ln.length().to_string())
+  }
+  let parsed = match email::parse_message(mime_wire.to_bytes()) {
+    Ok(m) => m
+    Err(e) => panic("SMTP unified MIME failed RFC 5322 parse: " + e.to_string())
+  }
+  expect_test(parsed.subject().unwrap_or("") == "统一 MIME 与 Date 校验", "SMTP decoded subject")
+  expect_test(parsed.header("Date") is Some(_), "SMTP unified MIME must include Date header")
+  expect_test(
+    parsed.header("In-Reply-To").unwrap_or("") == "<imap-10@example.org>",
+    "SMTP In-Reply-To header",
+  )
+  expect_test(
+    parsed.text_body().unwrap_or("").contains("超长UTF8正文行验证不超过998字节限制"),
+    "SMTP long UTF-8 body roundtrip",
+  )
+
+  // Payload 1 (raw dot-stuffing): bare `.` line did NOT truncate `Final line 你好`!
+  let dot_wire = payloads[1]
+  expect_test(dot_wire.contains("\r\n.\r\n"), "bare dot line preserved after un-stuffing")
+  expect_test(dot_wire.contains("\r\n.leading dot line\r\n"), "leading dot line preserved")
+  expect_test(dot_wire.contains("\r\n..double dot line\r\n"), "double dot line preserved")
+  expect_test(dot_wire.contains("Final line 你好"), "trailing text after bare dot not truncated!")
+}
+
+test "smtp real TLS 1.3 STARTTLS loopback handshake (trusted CA succeeds, untrusted WebPKI rejected) e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "starttls tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(64)
+  let data_ch : Channel[String] = Channel::new(4)
+  let stuffed_count = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_smtp_stub(w, listener, stop, true, cmds_ch, data_ch, stuffed_count)
+    })
+
+    let ep = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::StartTls,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::StartTls,
+    }
+    let draft = mail_core::DraftPayload::{
+      draft_id: "draft-tls-1",
+      account_id: "acc-tls",
+      to: [mail_core::Address::new("Maya", "maya@example.org")],
+      cc: [],
+      subject: "STARTTLS Encrypted",
+      body_text: "Sent over real TLS 1.3 STARTTLS!",
+      in_reply_to: None,
+    }
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 1. Trusted test CA + live OS CSPRNG + live wall clock -> full STARTTLS upgrade succeeds!
+      let trusted_tls = TlsOptions::from_world(w).with_custom_roots(test_loopback_root_store())
+      let ok_prov = ImapSmtpProvider::new(
+        ImapSmtpConfig::new(
+          "acc-tls",
+          "lin@example.com",
+          ep,
+          ImapSmtpAuth::Password("lin@example.com", "tls-pass"),
+          trusted_tls,
+          account_name="Lin",
+        ),
+      )
+      match ok_prov.send_message(draft) {
+        Ok(_) => ()
+        Err(e) => return Err("STARTTLS with trusted CA failed: " + e.to_string())
+      }
+
+      // 2. Default WebPKI roots (do NOT trust our self-signed loopback CA) -> MUST fail certificate verification!
+      let untrusted_tls = TlsOptions::from_world(w)
+      let bad_prov = ImapSmtpProvider::new(
+        ImapSmtpConfig::new(
+          "acc-tls",
+          "lin@example.com",
+          ep,
+          ImapSmtpAuth::Password("lin@example.com", "tls-pass"),
+          untrusted_tls,
+          account_name="Lin",
+        ),
+      )
+      match bad_prov.send_message(draft) {
+        Err(ProtoError::Transport(msg)) =>
+        check_ok(
+          msg.contains("certificate") || msg.contains("tls13"),
+          "expected TLS cert verification failure, got: " + msg,
+        )?
+        Ok(_) => return Err("STARTTLS MUST reject untrusted self-signed certificate!")
+        Err(e) => return Err("unexpected error kind for untrusted cert: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_plain_starttls = false
+  let mut saw_tls_ehlo = false
+  let mut saw_tls_auth = false
+  for c in cmds {
+    if c == "PLAIN:STARTTLS" {
+      saw_plain_starttls = true
+    }
+    if c == "TLS:EHLO offlook.local" {
+      saw_tls_ehlo = true
+    }
+    if c.starts_with("TLS:AUTH PLAIN ") {
+      saw_tls_auth = true
+    }
+  }
+  expect_test(saw_plain_starttls, "expected STARTTLS issued in plaintext")
+  expect_test(saw_tls_ehlo, "expected second EHLO over encrypted TLS 1.3 tunnel")
+  expect_test(saw_tls_auth, "expected AUTH PLAIN sent ONLY after TLS 1.3 encryption")
+
+  let payloads = drain_channel(data_ch)
+  expect_test(payloads.length() == 1, "expected exactly 1 encrypted SMTP DATA payload")
+  let parsed = match email::parse_message(payloads[0].to_bytes()) {
+    Ok(m) => m
+    Err(e) => panic("STARTTLS message failed RFC 5322 parse: " + e.to_string())
+  }
+  expect_test(parsed.subject().unwrap_or("") == "STARTTLS Encrypted", "STARTTLS subject")
+  expect_test(
+    parsed.text_body().unwrap_or("").contains("Sent over real TLS 1.3 STARTTLS!"),
+    "STARTTLS body",
+  )
+}
+
+fn serve_imap_oversized_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+) -> Unit {
+  let raw20 = "From: Maya <maya@example.org>\r\nTo: Lin <lin@example.com>\r\nSubject: Small First\r\nDate: Wed, 01 Jan 2025 10:00:00 +0000\r\nMessage-ID: <ov-20@example.org>\r\n\r\nHello before oversized.\r\n"
+  let big_sb = StringBuilder::new()
+  big_sb.write_string("From: Huge <huge@example.org>\r\nTo: Lin <lin@example.com>\r\nSubject: Huge Attachment\r\nDate: Wed, 01 Jan 2025 10:05:00 +0000\r\nMessage-ID: <ov-21@example.org>\r\n\r\n")
+  for _ in 0..<256 {
+    big_sb.write_string("0123456789abcdef")
+  }
+  let raw21_huge = big_sb.to_string()
+  let raw22 = "From: Alex <alex@example.net>\r\nTo: Lin <lin@example.com>\r\nSubject: Small After\r\nDate: Wed, 01 Jan 2025 10:10:00 +0000\r\nMessage-ID: <ov-22@example.net>\r\n\r\nHello after oversized!\r\n"
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let reader = StubLineReader::new(fd)
+    let _ = stub_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1] Offlook Oversized Test IMAP\r\n")
+    while true {
+      let line = match reader.read_line(w) {
+        Some(l) => l
+        None => break
+      }
+      let trimmed = line.trim()
+      if trimmed == "" {
+        continue
+      }
+      let (tag, rest) = match strs::split_once(trimmed, " ") {
+        Some((t, r)) => (t, r.trim())
+        None => break
+      }
+      let upper = strs::to_ascii_upper(rest)
+      if upper.starts_with("LOGIN ") {
+        let _ = stub_write_all(w, fd, tag + " OK [CAPABILITY IMAP4rev1] LOGIN ok\r\n")
+      } else if upper.starts_with("SELECT ") {
+        let _ = stub_write_all(w, fd, "* 3 EXISTS\r\n* OK [UIDVALIDITY 999] ok\r\n" + tag + " OK SELECT ok\r\n")
+      } else if upper == "UID SEARCH UNDELETED" {
+        let _ = stub_write_all(w, fd, "* SEARCH 20 21 22\r\n" + tag + " OK SEARCH ok\r\n")
+      } else if upper.starts_with("UID FETCH ") {
+        let f20 = "* 1 FETCH (UID 20 FLAGS () BODY[] {" + raw20.length().to_string() + "}\r\n" + raw20 + ")\r\n"
+        let f21 = "* 2 FETCH (UID 21 FLAGS () BODY[] {" + raw21_huge.length().to_string() + "}\r\n" + raw21_huge + ")\r\n"
+        let f22 = "* 3 FETCH (UID 22 FLAGS (\\Seen) BODY[] {" + raw22.length().to_string() + "}\r\n" + raw22 + ")\r\n"
+        let _ = stub_write_all(w, fd, f20 + f21 + f22 + tag + " OK FETCH ok\r\n")
+      } else if upper == "LOGOUT" {
+        let _ = stub_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT ok\r\n")
+        break
+      } else {
+        let _ = stub_write_all(w, fd, tag + " BAD unknown\r\n")
+      }
+    }
+    let _ = tcp_close(w, fd)
+  }
+}
+
+test "imap4rev1 skips oversized literal via discard_exact without stalling cursor" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_imap_oversized_stub(w, listener, stop)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let endpoints = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::Plain,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::Plain,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-ov",
+      "lin@example.com",
+      endpoints,
+      ImapSmtpAuth::Password("lin@example.com", "pw"),
+      tls,
+      max_literal_bytes=512,
+    )
+    let provider = ImapSmtpProvider::new(cfg)
+
+    test_res = (fn() -> Result[Unit, String] {
+      let b = match provider.sync_delta(None, 50) {
+        Ok(batch) => batch
+        Err(e) => return Err("oversized sync_delta must skip, not error: " + e.to_string())
+      }
+      check_eq_int(b.messages.length(), 2, "kept UID 20 and UID 22, skipped oversized UID 21")?
+      check_eq_str(b.messages[0].id, "imap:999:20", "first message UID 20")?
+      check_eq_str(b.messages[0].subject, "Small First", "first message subject")?
+      check_eq_str(b.messages[1].id, "imap:999:22", "second message UID 22 intact after discard")?
+      check_eq_str(b.messages[1].subject, "Small After", "second message subject")?
+      check_ok(
+        b.next_cursor == Some(mail_core::SyncCursor::ImapUid(pack_imap_cursor(999L, 22L))),
+        "cursor advanced cleanly past oversized UID 21 to UID 22",
+      )?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+}

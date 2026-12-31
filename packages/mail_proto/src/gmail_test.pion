@@ -1,0 +1,518 @@
+///| Real local HTTP server E2E tests for Gmail REST API v1 client:
+///| multi-page history pagination, 404 full_reset fallback, remote_id validation,
+///| label actions, and RFC 5322 MIME send (with Date & In-Reply-To headers).
+
+import "base64"
+import "email"
+import "http"
+import "json"
+import "mail_core"
+
+fn gmail_stub_msg1_json(unread : Bool) -> String {
+  let plain_b64 = base64::url_encode_no_pad("Hello Lin,\n这是中文正文与英文混合内容。".to_bytes())
+  let html_b64 = base64::url_encode_no_pad("<p>Hello <b>Lin</b>，中文 HTML</p>".to_bytes())
+  let labels = if unread {
+    [
+      json::JsonValue::JStr("INBOX"),
+      json::JsonValue::JStr("UNREAD"),
+      json::JsonValue::JStr("STARRED"),
+    ]
+  } else {
+    [json::JsonValue::JStr("INBOX"), json::JsonValue::JStr("STARRED")]
+  }
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr("msg-1")),
+      json::field("historyId", json::JsonValue::JStr("1001")),
+      json::field("internalDate", json::JsonValue::JStr("1735689600000")),
+      json::field("labelIds", json::JsonValue::JArr(labels)),
+      json::field(
+        "payload",
+        json::JsonValue::JObj([
+          json::field("mimeType", json::JsonValue::JStr("multipart/mixed")),
+          json::field(
+            "headers",
+            json::JsonValue::JArr([
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("From")),
+                json::field("value", json::JsonValue::JStr("Maya Chen <maya@example.org>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("To")),
+                json::field("value", json::JsonValue::JStr("Lin <lin@example.com>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("Cc")),
+                json::field("value", json::JsonValue::JStr("Alex <alex@example.net>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("Subject")),
+                json::field("value", json::JsonValue::JStr("Offlook 设计评审 / Design Review")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("Message-ID")),
+                json::field("value", json::JsonValue::JStr("<m1@example.org>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("References")),
+                json::field("value", json::JsonValue::JStr("<root@example.org>")),
+              ]),
+            ]),
+          ),
+          json::field(
+            "parts",
+            json::JsonValue::JArr([
+              json::JsonValue::JObj([
+                json::field("mimeType", json::JsonValue::JStr("multipart/alternative")),
+                json::field(
+                  "parts",
+                  json::JsonValue::JArr([
+                    json::JsonValue::JObj([
+                      json::field("mimeType", json::JsonValue::JStr("text/plain")),
+                      json::field(
+                        "headers",
+                        json::JsonValue::JArr([
+                          json::JsonValue::JObj([
+                            json::field("name", json::JsonValue::JStr("Content-Type")),
+                            json::field("value", json::JsonValue::JStr("text/plain; charset=utf-8")),
+                          ]),
+                        ]),
+                      ),
+                      json::field(
+                        "body",
+                        json::JsonValue::JObj([json::field("data", json::JsonValue::JStr(plain_b64))]),
+                      ),
+                    ]),
+                    json::JsonValue::JObj([
+                      json::field("mimeType", json::JsonValue::JStr("text/html")),
+                      json::field(
+                        "body",
+                        json::JsonValue::JObj([json::field("data", json::JsonValue::JStr(html_b64))]),
+                      ),
+                    ]),
+                  ]),
+                ),
+              ]),
+              json::JsonValue::JObj([
+                json::field("mimeType", json::JsonValue::JStr("application/pdf")),
+                json::field("filename", json::JsonValue::JStr("roadmap-q1.pdf")),
+                json::field(
+                  "body",
+                  json::JsonValue::JObj([
+                    json::field("attachmentId", json::JsonValue::JStr("att-pdf-1")),
+                    json::field("size", json::JsonValue::JInt(24576L)),
+                  ]),
+                ),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+fn gmail_stub_simple_msg(id : String, hid : String, subject : String, body : String, label : String) -> String {
+  let b64 = base64::url_encode_no_pad(body.to_bytes())
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("historyId", json::JsonValue::JStr(hid)),
+      json::field("internalDate", json::JsonValue::JStr("1735693200000")),
+      json::field("labelIds", json::JsonValue::JArr([json::JsonValue::JStr(label)])),
+      json::field(
+        "payload",
+        json::JsonValue::JObj([
+          json::field("mimeType", json::JsonValue::JStr("text/plain")),
+          json::field(
+            "headers",
+            json::JsonValue::JArr([
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("From")),
+                json::field("value", json::JsonValue::JStr("Lin <lin@example.com>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("To")),
+                json::field("value", json::JsonValue::JStr("Maya <maya@example.org>")),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("Subject")),
+                json::field("value", json::JsonValue::JStr(subject)),
+              ]),
+              json::JsonValue::JObj([
+                json::field("name", json::JsonValue::JStr("Message-ID")),
+                json::field("value", json::JsonValue::JStr("<" + id + "@example.com>")),
+              ]),
+            ]),
+          ),
+          json::field(
+            "body",
+            json::JsonValue::JObj([json::field("data", json::JsonValue::JStr(b64))]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+fn serve_gmail_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  actions_ch : Channel[String],
+  sent_raw_ch : Channel[String],
+) -> Unit {
+  let mut msg1_unread = true
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let conn = http::new_conn(fd)
+    match http::conn_read_request_timeout(w, conn, 5000) {
+      Ok(Some(req)) => {
+        let auth = http::header(req, "authorization").unwrap_or("")
+        let resp = if auth != "Bearer gmail-tok-1" {
+          stub_http_json(401, "{\"error\":\"unauthorized\"}")
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages" {
+          let q = http::parse_query(req.query)
+          let pt = q.get("pageToken").unwrap_or("")
+          if pt == "list-p2" {
+            let _ = actions_ch.send("LIST:p2")
+            stub_http_json(200, "{\"messages\":[{\"id\":\"msg-2\"}],\"historyId\":\"1001\"}")
+          } else {
+            let _ = actions_ch.send("LIST:p1")
+            stub_http_json(
+              200,
+              "{\"messages\":[{\"id\":\"msg-1\"}],\"nextPageToken\":\"list-p2\",\"historyId\":\"1001\"}",
+            )
+          }
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-1" {
+          stub_http_json(200, gmail_stub_msg1_json(msg1_unread))
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-2" {
+          stub_http_json(200, gmail_stub_simple_msg("msg-2", "1000", "Sent note", "Already sent", "SENT"))
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-3" {
+          stub_http_json(200, gmail_stub_simple_msg("msg-3", "1005", "新邮件 Page 1", "Incremental page 1", "INBOX"))
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-4" {
+          stub_http_json(200, gmail_stub_simple_msg("msg-4", "1008", "新邮件 Page 2", "Incremental page 2", "INBOX"))
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/history" {
+          let q = http::parse_query(req.query)
+          let start_hid = q.get("startHistoryId").unwrap_or("")
+          let pt = q.get("pageToken").unwrap_or("")
+          let mr = q.get("maxResults").unwrap_or("")
+          if start_hid == "1001" && pt == "" {
+            msg1_unread = false
+            let _ = actions_ch.send("HISTORY:1001:p1:max=" + mr)
+            // Multi-page history: page 1 returns nextPageToken + latest historyId 1008; page 2 holds msg-4 + deletion!
+            stub_http_json(
+              200,
+              "{\"historyId\":\"1008\",\"nextPageToken\":\"hist-p2\",\"history\":[{\"id\":\"1003\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-3\"}}],\"labelsRemoved\":[{\"message\":{\"id\":\"msg-1\"},\"labelIds\":[\"UNREAD\"]}]}]}",
+            )
+          } else if start_hid == "1001" && pt == "hist-p2" {
+            let _ = actions_ch.send("HISTORY:1001:p2:max=" + mr)
+            stub_http_json(
+              200,
+              "{\"historyId\":\"1008\",\"history\":[{\"id\":\"1007\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-4\"}}],\"messagesDeleted\":[{\"message\":{\"id\":\"msg-2\"}}]}]}",
+            )
+          } else if start_hid == "overflow-1" {
+            let _ = actions_ch.send("HISTORY_OVERFLOW:" + pt)
+            // Always returns another pageToken to trigger max_history_pages self-healing fallback.
+            stub_http_json(
+              200,
+              "{\"historyId\":\"9999\",\"nextPageToken\":\"still-more\",\"history\":[]}",
+            )
+          } else {
+            let _ = actions_ch.send("HISTORY_404:" + start_hid)
+            stub_http_json(404, "{\"error\":{\"code\":404,\"message\":\"historyId expired\"}}")
+          }
+        } else if req.method == "POST" && req.path == "/gmail/v1/users/me/messages/msg-1/modify" {
+          let _ = actions_ch.send("MODIFY:" + req.body)
+          stub_http_json(200, "{\"id\":\"msg-1\"}")
+        } else if req.method == "POST" && req.path == "/gmail/v1/users/me/messages/msg-1/trash" {
+          let _ = actions_ch.send("TRASH:msg-1")
+          stub_http_json(200, "{\"id\":\"msg-1\"}")
+        } else if req.method == "POST" && req.path == "/gmail/v1/users/me/messages/send" {
+          let _ = actions_ch.send("SEND")
+          match json::parse(req.body) {
+            Ok(doc) =>
+            match json::obj_get(doc, "raw") {
+              Some(v) =>
+              match json::as_str(v) {
+                Some(raw_b64) => {
+                  let _ = sent_raw_ch.send(raw_b64)
+                }
+                None => ()
+              }
+              None => ()
+            }
+            Err(_) => ()
+          }
+          stub_http_json(200, "{\"id\":\"sent-gmail-77\"}")
+        } else {
+          stub_http_json(404, "{\"error\":\"unknown route\"}")
+        }
+        let _ = http::write_http_response_ka(w, fd, resp, false)
+      }
+      _ => ()
+    }
+    let _ = tcp_close(w, fd)
+  }
+  actions_ch.close()
+  sent_raw_ch.close()
+}
+
+test "gmail rest multi-page list & history sync, 404 full_reset, remote_id validation, actions, and mime send e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let actions_ch : Channel[String] = Channel::new(32)
+  let sent_raw_ch : Channel[String] = Channel::new(4)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_gmail_stub(w, listener, stop, actions_ch, sent_raw_ch)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let base_url = "http://127.0.0.1:" + port.to_string()
+    let cfg = GmailConfig::new(
+      "acc-gmail",
+      "lin@example.com",
+      "gmail-tok-1",
+      tls,
+      account_name="Lin",
+      base_url=base_url,
+    )
+    let provider = MailProvider::Gmail(GmailProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 0. Path-traversal remote_id injection must be rejected before hitting the wire.
+      check_ok(
+        provider.trash_message("../other") is Err(ProtoError::InvalidInput(_)),
+        "reject ../other remote_id",
+      )?
+      check_ok(
+        provider.archive_message("a/b") is Err(ProtoError::InvalidInput(_)),
+        "reject a/b remote_id",
+      )?
+      check_ok(
+        provider.set_read("", false) is Err(ProtoError::InvalidInput(_)),
+        "reject empty remote_id",
+      )?
+
+      // 1. Initial full sync follows nextPageToken across 2 list pages (msg-1 + msg-2)
+      let b1 = match provider.sync_delta(None, 25) {
+        Ok(b) => b
+        Err(e) => return Err("initial sync failed: " + e.to_string())
+      }
+      check_eq_int(b1.messages.length(), 2, "initial msg count across 2 list pages")?
+      check_ok(!b1.full_reset, "normal initial sync has full_reset=false")?
+      check_ok(!b1.has_more, "all list pages drained")?
+      let m1 = b1.messages[0]
+      check_eq_str(m1.id, "msg-1", "m1 id")?
+      check_eq_str(m1.from.email, "maya@example.org", "m1 from")?
+      check_eq_str(m1.subject, "Offlook 设计评审 / Design Review", "m1 subject")?
+      check_ok(m1.body_text.contains("中文正文与英文混合内容"), "m1 plain CJK body")?
+      check_ok(m1.body_html.unwrap_or("").contains("中文 HTML"), "m1 html body")?
+      check_ok(m1.unread && m1.starred, "m1 unread & starred")?
+      check_eq_int(m1.attachments.length(), 1, "m1 attachment count")?
+      check_eq_str(m1.attachments[0].filename, "roadmap-q1.pdf", "m1 attachment name")?
+      check_eq_i64(m1.attachments[0].size_bytes, 24576L, "m1 attachment size")?
+      check_ok(b1.messages[1].folder == mail_core::FolderKind::Sent, "m2 folder Sent")?
+      check_ok(
+        b1.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "initial cursor 1001",
+      )?
+
+      // 2. Multi-page history sync merges BOTH page 1 (msg-3, msg-1 read) AND page 2 (msg-4, msg-2 deleted)
+      //    before advancing cursor to historyId 1008!
+      let b2 = match provider.sync_delta(b1.next_cursor, 25) {
+        Ok(b) => b
+        Err(e) => return Err("delta sync failed: " + e.to_string())
+      }
+      check_ok(!b2.full_reset, "incremental history has full_reset=false")?
+      check_eq_int(b2.deleted_ids.length(), 1, "deleted count from page 2")?
+      check_eq_str(b2.deleted_ids[0], "msg-2", "deleted id msg-2 from page 2")?
+      check_eq_int(b2.messages.length(), 3, "delta fetched msg-3, msg-4, and updated msg-1")?
+      let mut saw_m3 = false
+      let mut saw_m4 = false
+      let mut saw_m1_read = false
+      for m in b2.messages {
+        if m.id == "msg-3" && m.subject == "新邮件 Page 1" {
+          saw_m3 = true
+        }
+        if m.id == "msg-4" && m.subject == "新邮件 Page 2" {
+          saw_m4 = true
+        }
+        if m.id == "msg-1" && !m.unread {
+          saw_m1_read = true
+        }
+      }
+      check_ok(saw_m3, "delta added msg-3 from page 1")?
+      check_ok(saw_m4, "delta added msg-4 from page 2")?
+      check_ok(saw_m1_read, "delta updated msg-1 unread=false")?
+      check_ok(
+        b2.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1008")),
+        "delta cursor advanced to 1008 only after both pages drained",
+      )?
+
+      // 3. Expired historyId (404) automatically falls back to full sync and sets `full_reset = true`!
+      let b3 = match provider.sync_delta(Some(mail_core::SyncCursor::GmailHistory("expired-99")), 25) {
+        Ok(b) => b
+        Err(e) => return Err("404 fallback failed: " + e.to_string())
+      }
+      check_ok(b3.full_reset, "404 fallback MUST set full_reset=true")?
+      check_eq_int(b3.messages.length(), 2, "404 fallback refetched full list")?
+      check_ok(
+        b3.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "404 fallback cursor restored",
+      )?
+
+      // 3b. History pagination exceeding max_history_pages automatically self-heals via full_reset=true!
+      let small_cap_cfg = GmailConfig::new(
+        "acc-gmail",
+        "lin@example.com",
+        "gmail-tok-1",
+        tls,
+        account_name="Lin",
+        base_url=base_url,
+        max_history_pages=2,
+      )
+      let small_cap_provider = GmailProvider::new(small_cap_cfg)
+      let b_over = match small_cap_provider.sync_delta(Some(mail_core::SyncCursor::GmailHistory("overflow-1")), 25) {
+        Ok(b) => b
+        Err(e) => return Err("history overflow self-heal failed: " + e.to_string())
+      }
+      check_ok(b_over.full_reset, "history overflow MUST set full_reset=true")?
+      check_eq_int(b_over.messages.length(), 2, "history overflow refetched full list")?
+      check_ok(
+        b_over.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "history overflow restored plain historyId cursor",
+      )?
+
+      // 3c. Resumable multi-batch full sync (limit=1 per call): batch 1 returns encoded page cursor
+      //     with has_more=true; batch 2 resumes pageToken and settles on plain GmailHistory("1001")!
+      let r1 = match provider.sync_delta(None, 1) {
+        Ok(b) => b
+        Err(e) => return Err("resumable full sync batch 1 failed: " + e.to_string())
+      }
+      check_eq_int(r1.messages.length(), 1, "resumable batch 1 count")?
+      check_eq_str(r1.messages[0].id, "msg-1", "resumable batch 1 msg-1")?
+      check_ok(r1.has_more, "resumable batch 1 MUST report has_more=true")?
+      check_ok(
+        r1.next_cursor == Some(mail_core::SyncCursor::GmailHistory("full:1001|page:list-p2")),
+        "resumable batch 1 encodes full cursor with pageToken",
+      )?
+      let r2 = match provider.sync_delta(r1.next_cursor, 1) {
+        Ok(b) => b
+        Err(e) => return Err("resumable full sync batch 2 failed: " + e.to_string())
+      }
+      check_eq_int(r2.messages.length(), 1, "resumable batch 2 count")?
+      check_eq_str(r2.messages[0].id, "msg-2", "resumable batch 2 msg-2")?
+      check_ok(!r2.has_more, "resumable batch 2 drained all pages")?
+      check_ok(
+        r2.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
+        "resumable batch 2 settles on plain GmailHistory cursor",
+      )?
+
+      // 4. Label modify & trash actions
+      match provider.archive_message("msg-1") {
+        Ok(_) => ()
+        Err(e) => return Err("archive failed: " + e.to_string())
+      }
+      match provider.set_read("msg-1", false) {
+        Ok(_) => ()
+        Err(e) => return Err("set_read failed: " + e.to_string())
+      }
+      match provider.set_starred("msg-1", true) {
+        Ok(_) => ()
+        Err(e) => return Err("set_starred failed: " + e.to_string())
+      }
+      match provider.trash_message("msg-1") {
+        Ok(_) => ()
+        Err(e) => return Err("trash failed: " + e.to_string())
+      }
+
+      // 5. Send RFC 5322 MIME message (must include Date + In-Reply-To)
+      let draft = mail_core::DraftPayload::{
+        draft_id: "draft-g1",
+        account_id: "acc-gmail",
+        to: [mail_core::Address::new("Maya", "maya@example.org")],
+        cc: [mail_core::Address::new("Alex", "alex@example.net")],
+        subject: "Re: 项目进展 / Progress",
+        body_text: "Confirmed — 邮件协议层已经端到端打通。",
+        in_reply_to: Some("<m1@example.org>"),
+      }
+      let send_res = match provider.send_message(draft) {
+        Ok(r) => r
+        Err(e) => return Err("send_message failed: " + e.to_string())
+      }
+      check_eq_str(send_res.remote_id, "sent-gmail-77", "send remote_id")?
+      check_ok(send_res.message_id.contains("@example.com>"), "send message_id format")?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let actions = drain_channel(actions_ch)
+  let mut saw_hist_p1 = false
+  let mut saw_hist_p2 = false
+  let mut saw_404 = false
+  let mut saw_archive = false
+  let mut saw_trash = false
+  for a in actions {
+    if a == "HISTORY:1001:p1:max=500" {
+      saw_hist_p1 = true
+    }
+    if a == "HISTORY:1001:p2:max=500" {
+      saw_hist_p2 = true
+    }
+    if a == "HISTORY_404:expired-99" {
+      saw_404 = true
+    }
+    if a.starts_with("MODIFY:") && a.contains("removeLabelIds") && a.contains("INBOX") {
+      saw_archive = true
+    }
+    if a == "TRASH:msg-1" {
+      saw_trash = true
+    }
+  }
+  expect_test(saw_hist_p1 && saw_hist_p2, "expected both history pages fetched")
+  expect_test(saw_404, "expected 404 history hit before fallback")
+  expect_test(saw_archive, "expected archive removeLabelIds INBOX")
+  expect_test(saw_trash, "expected trash call")
+
+  // Verify the server received valid base64url RFC 5322 MIME with Date & In-Reply-To headers!
+  let sent_raws = drain_channel(sent_raw_ch)
+  expect_test(sent_raws.length() == 1, "expected 1 sent raw MIME payload")
+  let decoded_mime = match base64::url_decode_no_pad(sent_raws[0]) {
+    Ok(b) => b
+    Err(_) => panic("invalid base64url in gmail send payload")
+  }
+  let parsed = match email::parse_message(decoded_mime) {
+    Ok(m) => m
+    Err(e) => panic("sent Gmail MIME failed RFC 5322 parse: " + e.to_string())
+  }
+  expect_test(
+    parsed.subject().unwrap_or("") == "Re: 项目进展 / Progress",
+    "sent MIME subject mismatch",
+  )
+  expect_test(
+    parsed.header("In-Reply-To").unwrap_or("") == "<m1@example.org>",
+    "sent MIME In-Reply-To mismatch",
+  )
+  expect_test(parsed.header("Date") is Some(_), "sent Gmail MIME must include Date header")
+  expect_test(
+    parsed.text_body().unwrap_or("").contains("邮件协议层已经端到端打通"),
+    "sent MIME body mismatch",
+  )
+}

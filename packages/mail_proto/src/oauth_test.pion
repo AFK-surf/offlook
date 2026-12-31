@@ -1,0 +1,400 @@
+///| Unit & local HTTP E2E tests for RFC 7636 OAuth2 PKCE, callback state validation,
+///| token refresh (`invalid_grant` -> Auth), refresh-only KeyringStore, and TLS/plaintext policy.
+
+import "base64"
+import "crypto"
+import "http"
+import "http_client"
+import "json"
+import "url"
+
+test "TlsOptions::from_world uses fresh OS CSPRNG, live wall clock, WebPKI roots, and blocks non-loopback plaintext" (w : World) {
+  let tls = TlsOptions::from_world(w)
+  expect_test(!tls.loopback_only, "production TlsOptions must not be loopback_only")
+  let e1 = match tls.sample_entropy(32) {
+    Ok(b) => b
+    Err(e) => panic("sample_entropy 1 failed: " + e.to_string())
+  }
+  let e2 = match tls.sample_entropy(32) {
+    Ok(b) => b
+    Err(e) => panic("sample_entropy 2 failed: " + e.to_string())
+  }
+  expect_test(e1.length() == 32 && e2.length() == 32, "32-byte OS entropy")
+  expect_test(e1 != e2, "consecutive OS CSPRNG draws must differ")
+  let now_sec = tls.now_unix_secs()
+  expect_test(now_sec > 1_700_000_000L, "live wall clock Unix seconds: " + now_sec.to_string())
+
+  // WebPKI root store must load cleanly.
+  expect_test(build_webpki_root_store() is Ok(_), "webpki_roots loaded cleanly")
+
+  // Non-loopback plaintext HTTP and TCP must be rejected with ProtoError::InvalidInput.
+  expect_test(
+    validate_http_endpoint("http://api.example.com/v1") is Err(ProtoError::InvalidInput(_)),
+    "non-loopback http:// rejected",
+  )
+  expect_test(
+    validate_http_endpoint("https://api.example.com/v1") is Ok(_),
+    "https:// allowed",
+  )
+  expect_test(
+    validate_http_endpoint("http://127.0.0.1:8080/token") is Ok(_),
+    "loopback http:// allowed",
+  )
+  expect_test(
+    StreamConn::connect_plain("mail.example.com", 143, 1000) is Err(ProtoError::InvalidInput(_)),
+    "non-loopback plain TCP rejected",
+  )
+
+  // Loopback-only TlsOptions must be rejected for non-loopback hosts.
+  let lo_tls = TlsOptions::for_loopback_test()
+  expect_test(
+    StreamConn::connect_tls("mail.example.com", 993, ["imap"], 1000, lo_tls) is Err(ProtoError::InvalidInput(_)),
+    "loopback-only TlsOptions rejected for non-loopback host",
+  )
+}
+
+test "pkce_from_entropy matches RFC 7636 Appendix B S256 vector and presets build auth URLs" {
+  let octets : Array[Int] = [
+    116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186,
+    22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+  ]
+  let entropy = Bytes::new(32)
+  for i in 0..<32 {
+    entropy.write_u8(i, octets[i])
+  }
+  let state_ent = Bytes::new(16)
+  for i in 0..<16 {
+    state_ent.write_u8(i, i + 1)
+  }
+  let pkce = match pkce_from_entropy(entropy, state_ent) {
+    Ok(p) => p
+    Err(e) => panic("pkce_from_entropy failed: " + e.to_string())
+  }
+  expect_test(
+    pkce.code_verifier == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    "RFC 7636 verifier mismatch: " + pkce.code_verifier,
+  )
+  expect_test(
+    pkce.code_challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "RFC 7636 S256 challenge mismatch: " + pkce.code_challenge,
+  )
+  expect_test(pkce.code_challenge_method == "S256", "method must be S256")
+  expect_test(pkce.state.length() >= 16, "state non-empty")
+
+  let tls = TlsOptions::for_loopback_test()
+  let g_cfg = OAuthConfig::google("cid-g", "http://127.0.0.1:41234/cb", tls)
+  let g_url = g_cfg.authorization_url(pkce)
+  expect_test(
+    g_url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+    "google auth endpoint",
+  )
+  expect_test(g_url.contains("code_challenge_method=S256"), "google S256 param")
+  expect_test(g_url.contains("access_type=offline"), "google offline access")
+  expect_test(g_url.contains("gmail.modify"), "google gmail.modify scope")
+
+  let m_cfg = OAuthConfig::microsoft("cid-m", "http://127.0.0.1:41234/cb", tls)
+  let m_url = m_cfg.authorization_url(pkce)
+  expect_test(
+    m_url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"),
+    "microsoft auth endpoint",
+  )
+  expect_test(m_url.contains("Mail.ReadWrite"), "microsoft Mail.ReadWrite scope")
+  expect_test(m_url.contains("offline_access"), "microsoft offline_access scope")
+}
+
+test "parse_authorization_response validates state in constant time and surfaces OAuth errors" {
+  let ok_code = parse_authorization_response(
+    "http://127.0.0.1:41234/cb?code=auth-code-99&state=st-secret-123",
+    "st-secret-123",
+  )
+  expect_test(ok_code == Ok("auth-code-99"), "valid callback returns code")
+
+  let bad_state = parse_authorization_response(
+    "http://127.0.0.1:41234/cb?code=auth-code-99&state=wrong-state",
+    "st-secret-123",
+  )
+  expect_test(bad_state is Err(ProtoError::Auth(_)), "mismatched state must return Auth error")
+
+  // Forged error callback with wrong state MUST be rejected for state mismatch before reading `error`.
+  let forged_err = parse_authorization_response(
+    "http://127.0.0.1:41234/cb?error=access_denied&state=wrong-state",
+    "st-secret-123",
+  )
+  match forged_err {
+    Err(ProtoError::Auth(msg)) =>
+    expect_test(
+      msg.contains("state mismatch") && !msg.contains("access_denied"),
+      "forged error must fail state check first: " + msg,
+    )
+    _ => panic("expected Auth state mismatch on forged error callback")
+  }
+
+  let denied = parse_authorization_response(
+    "http://127.0.0.1:41234/cb?error=access_denied&error_description=User+declined+consent&state=st-secret-123",
+    "st-secret-123",
+  )
+  match denied {
+    Err(ProtoError::Auth(msg)) =>
+    expect_test(
+      msg.contains("access_denied") && msg.contains("User declined consent"),
+      "error description preserved: " + msg,
+    )
+    _ => panic("expected Auth error on error=access_denied")
+  }
+}
+
+test "pkce_generate produces unique S256 challenges from OS entropy" (w : World) {
+  let a = match pkce_generate(w) {
+    Ok(p) => p
+    Err(e) => panic("pkce_generate a failed: " + e.to_string())
+  }
+  let b = match pkce_generate(w) {
+    Ok(p) => p
+    Err(e) => panic("pkce_generate b failed: " + e.to_string())
+  }
+  expect_test(a.code_verifier.length() == 43, "verifier 43 base64url chars")
+  expect_test(a.code_challenge.length() == 43, "challenge 43 base64url chars")
+  expect_test(a.code_verifier != b.code_verifier, "verifiers must be unique")
+  expect_test(a.state != b.state, "states must be unique")
+  let digest = crypto::sha256(a.code_verifier.to_bytes())
+  expect_test(
+    base64::url_encode_no_pad(digest) == a.code_challenge,
+    "challenge equals BASE64URL(SHA256(verifier))",
+  )
+}
+
+fn serve_oauth_token_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  expected_challenge : String,
+  log : Channel[String],
+) -> Unit {
+  let huge_sb = StringBuilder::new()
+  for _ in 0..<400 {
+    huge_sb.write_string("eyJhbGciOi")
+  }
+  let huge_access_token = huge_sb.to_string()
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let conn = http::new_conn(fd)
+    match http::conn_read_request_timeout(w, conn, 5000) {
+      Ok(Some(req)) => {
+        let ct = http::header(req, "content-type").unwrap_or("")
+        let params = http::parse_query(req.body)
+        let grant = params.get("grant_type").unwrap_or("")
+        let _ = log.send(req.method + " " + req.path + " grant=" + grant + " ct=" + ct)
+        if req.path == "/redirect-trap" {
+          let raw_307 = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          let _ = stub_write_all(w, fd, raw_307)
+          let _ = tcp_close(w, fd)
+          continue
+        }
+        if req.path == "/token-503" {
+          let resp_503 = stub_http_json(
+            503,
+            "{\"error\":\"temporarily_unavailable\",\"error_description\":\"backend restarting\"}",
+          )
+          let _ = http::write_http_response_ka(w, fd, resp_503, false)
+          let _ = tcp_close(w, fd)
+          continue
+        }
+        let resp = if req.method == "POST" && req.path == "/token" && grant == "authorization_code" {
+          let code = params.get("code").unwrap_or("")
+          let verifier = params.get("code_verifier").unwrap_or("")
+          let computed = base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+          if code == "auth-code-42" && computed == expected_challenge {
+            // Return a 4,000-byte Entra-style access_token to verify KeyringStore only persists refresh_token!
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("access_token", json::JsonValue::JStr(huge_access_token)),
+                  json::field("refresh_token", json::JsonValue::JStr("ref-keep-999")),
+                  json::field("token_type", json::JsonValue::JStr("Bearer")),
+                  json::field("expires_in", json::JsonValue::JInt(3600L)),
+                  json::field("scope", json::JsonValue::JStr("Mail.ReadWrite Mail.Send")),
+                ]),
+              ),
+            )
+          } else {
+            stub_http_json(400, "{\"error\":\"invalid_grant\",\"error_description\":\"bad code\"}")
+          }
+        } else if req.method == "POST" && req.path == "/token" && grant == "refresh_token" {
+          let rt = params.get("refresh_token").unwrap_or("")
+          if rt == "ref-keep-999" {
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("access_token", json::JsonValue::JStr("tok-refreshed-002")),
+                  json::field("token_type", json::JsonValue::JStr("Bearer")),
+                  json::field("expires_in", json::JsonValue::JInt(7200L)),
+                ]),
+              ),
+            )
+          } else {
+            stub_http_json(
+              400,
+              "{\"error\":\"invalid_grant\",\"error_description\":\"refresh token revoked\"}",
+            )
+          }
+        } else {
+          stub_http_json(404, "{\"error\":\"not_found\"}")
+        }
+        let _ = http::write_http_response_ka(w, fd, resp, false)
+      }
+      _ => ()
+    }
+    let _ = tcp_close(w, fd)
+  }
+  log.close()
+}
+
+test "oauth2 pkce exchange_code, refresh-only keyring (<2560B), cold restart refresh, invalid_grant, and no-redirect e2e" (w : World) {
+  let pkce = match pkce_generate(w) {
+    Ok(p) => p
+    Err(e) => panic("pkce_generate failed: " + e.to_string())
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let log : Channel[String] = Channel::new(16)
+  let expected_challenge = pkce.code_challenge
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_oauth_token_stub(w, listener, stop, expected_challenge, log)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let token_url = "http://127.0.0.1:" + port.to_string() + "/token"
+    let cfg = OAuthConfig::microsoft("offlook-client", "http://127.0.0.1:41234/cb", tls)
+    .with_token_endpoint(token_url)
+    let mem = MemoryCredentialStore::new()
+    let store = CredentialStore::Memory(mem)
+    let t0 = 1_700_000_000_000L
+
+    test_res = (fn() -> Result[Unit, String] {
+      let initial = match exchange_code(cfg, "auth-code-42", pkce.code_verifier, t0) {
+        Ok(t) => t
+        Err(e) => return Err("exchange_code failed: " + e.to_string())
+      }
+      check_ok(initial.access_token.length() == 4000, "huge 4000-byte access_token received")?
+      check_eq_str(initial.refresh_token.unwrap_or(""), "ref-keep-999", "initial refresh_token")?
+      check_eq_i64(initial.expires_at_ms, t0 + 3_600_000L, "initial expires_at_ms")?
+      check_ok(!initial.is_expired(t0 + 1_000L, skew_ms=60_000L), "token valid before expiry")?
+
+      // expires_in <= 0 must be considered expired immediately (never immortal).
+      let zero_exp = OAuthToken::{ ..initial, expires_at_ms: 0L }
+      check_ok(zero_exp.is_expired(t0), "expires_at_ms == 0 must be treated as expired")?
+
+      // Save to store -> verify persisted secret under namespaced key is ONLY refresh_token (<< 2,560B)!
+      match store.save_token(cfg.provider_id, "acc-lin", initial) {
+        Ok(_) => ()
+        Err(e) => return Err("save_token failed: " + e.to_string())
+      }
+      let persisted_key = keyring_refresh_key("microsoft", "acc-lin")
+      check_eq_str(persisted_key, "offlook:microsoft:acc-lin:refresh", "namespaced keyring key")?
+      let persisted_secret = match store.load_secret(persisted_key) {
+        Ok(Some(s)) => s
+        _ => return Err("expected persisted refresh_token under namespaced key")
+      }
+      check_eq_str(persisted_secret, "ref-keep-999", "keyring must persist ONLY refresh_token")?
+      check_ok(persisted_secret.length() < 2560, "persisted keyring blob must stay << 2560B")?
+
+      // Still valid in RAM cache at t0 + 100s -> must NOT hit the network.
+      let cached = match ensure_valid_token(store, cfg, "acc-lin", t0 + 100_000L) {
+        Ok(t) => t
+        Err(e) => return Err("ensure_valid_token cached failed: " + e.to_string())
+      }
+      check_ok(cached.access_token.length() == 4000, "cached access_token returned from RAM")?
+
+      // Simulate cold app restart (RAM access_token cache cleared, only keyring refresh_token remains).
+      mem.clear_access_cache()
+      let t_restart = t0 + 200_000L
+      let refreshed = match ensure_valid_token(store, cfg, "acc-lin", t_restart) {
+        Ok(t) => t
+        Err(e) => return Err("cold-restart ensure_valid_token failed: " + e.to_string())
+      }
+      check_eq_str(refreshed.access_token, "tok-refreshed-002", "refreshed access_token")?
+      check_eq_str(
+        refreshed.refresh_token.unwrap_or(""),
+        "ref-keep-999",
+        "preserved refresh_token",
+      )?
+      check_eq_i64(refreshed.expires_at_ms, t_restart + 7_200_000L, "refreshed expires_at_ms")?
+
+      // Revoked refresh token (`invalid_grant` on HTTP 400) must map to ProtoError::Auth.
+      match refresh_token(cfg, "revoked-rt", t_restart) {
+        Err(ProtoError::Auth(msg)) =>
+        check_ok(msg.contains("invalid_grant"), "expected invalid_grant in Auth error: " + msg)?
+        other => return Err("expected ProtoError::Auth for invalid_grant, got " + (match other { Ok(_) => "Ok"; Err(e) => e.to_string() }))
+      }
+
+      // Transient HTTP 503 (even with OAuth JSON error body) MUST stay ProtoError::Http(503, _), NOT Auth!
+      let cfg_503 = cfg.with_token_endpoint("http://127.0.0.1:" + port.to_string() + "/token-503")
+      match refresh_token(cfg_503, "ref-keep-999", t_restart) {
+        Err(ProtoError::Http(503, _)) => ()
+        other => return Err("expected ProtoError::Http(503) for transient outage, got " + (match other { Ok(_) => "Ok"; Err(e) => e.to_string() }))
+      }
+
+      // 307 redirect must NOT be followed (`max_redirects: 0`).
+      let redir_req = http_client::ClientRequest::new(
+        "POST",
+        "http://127.0.0.1:" + port.to_string() + "/redirect-trap",
+        [],
+        "grant_type=refresh_token".to_bytes(),
+      )
+      match http_execute(redir_req, 5000, tls) {
+        Ok(r) => check_eq_int(r.status, 307, "307 redirect must not be followed")?
+        Err(e) => return Err("redirect check failed: " + e.to_string())
+      }
+
+      match store.delete_token(cfg.provider_id, "acc-lin") {
+        Ok(true) => ()
+        _ => return Err("expected delete_token to return true")
+      }
+      match store.load_token(cfg.provider_id, "acc-lin") {
+        Ok(None) => ()
+        _ => return Err("expected None after delete_token")
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let events = drain_channel(log)
+  // 1) auth code, 2) cold-restart refresh, 3) invalid_grant 400, 4) transient 503, 5) 307 redirect trap (NOT followed!)
+  expect_test(events.length() == 5, "expected exactly 5 HTTP calls, got " + events.length().to_string())
+  expect_test(events[0].contains("grant=authorization_code"), "first call auth code")
+  expect_test(events[0].contains("application/x-www-form-urlencoded"), "form-urlencoded ct")
+  expect_test(events[1].contains("grant=refresh_token"), "second call refresh token")
+  expect_test(events[3].contains("/token-503"), "fourth call hit transient 503")
+  expect_test(events[4].contains("/redirect-trap"), "fifth call stopped at 307 without following")
+  let _ = url::EncodeSet::Component
+}
+
+test "decode_body_bytes sniffs GBK without explicit charset header" {
+  // Real GBK bytes for "你好，离线邮件客户端！"
+  let gbk_bytes = match base64::decode("xOO6w6OswOvP39PKvP6/zbuntsujoQ==") {
+    Ok(b) => b
+    Err(_) => panic("bad gbk fixture")
+  }
+  let explicit = decode_body_bytes(gbk_bytes, "gbk", None)
+  expect_test(explicit == "你好，离线邮件客户端！", "explicit gbk: " + explicit)
+  let sniffed = decode_body_bytes(gbk_bytes, "", None)
+  expect_test(sniffed == "你好，离线邮件客户端！", "sniffed gbk: " + sniffed)
+}

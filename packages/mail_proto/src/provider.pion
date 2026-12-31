@@ -1,0 +1,141 @@
+///| Unified MailProvider protocol abstraction and common error/result types.
+
+import "mail_core"
+
+///| Protocol, transport, auth, and parsing errors across all mail providers.
+#derive(Eq)
+pub enum ProtoError {
+  Http(Int, String)
+  Transport(String)
+  Auth(String)
+  Protocol(String)
+  NotFound(String)
+  Parse(String)
+  Keyring(String)
+  InvalidConfig(String)
+  InvalidInput(String)
+}
+
+///|
+#into
+pub fn ProtoError::to_string(self : ProtoError) -> String {
+  match self {
+    Http(code, msg) => "http " + code.to_string() + ": " + msg
+    Transport(msg) => "transport: " + msg
+    Auth(msg) => "auth: " + msg
+    Protocol(msg) => "protocol: " + msg
+    NotFound(msg) => "not found: " + msg
+    Parse(msg) => "parse: " + msg
+    Keyring(msg) => "keyring: " + msg
+    InvalidConfig(msg) => "invalid config: " + msg
+    InvalidInput(msg) => "invalid input: " + msg
+  }
+}
+
+///| Result of one incremental or initial mailbox synchronization step.
+#derive(Eq)
+pub struct SyncBatch {
+  pub messages : Array[mail_core::Message]
+  pub deleted_ids : Array[String]
+  pub next_cursor : Option[mail_core::SyncCursor]
+  pub has_more : Bool
+  pub full_reset : Bool
+}
+
+///|
+pub fn SyncBatch::empty(
+  next_cursor : Option[mail_core::SyncCursor],
+  has_more : Bool,
+  full_reset~ : Bool = false,
+) -> SyncBatch {
+  SyncBatch::{ messages: [], deleted_ids: [], next_cursor, has_more, full_reset }
+}
+
+///| Result of submitting an outgoing draft to a remote mail provider.
+#derive(Eq)
+pub struct SendResult {
+  pub remote_id : String
+  pub message_id : String
+}
+
+///| Unified mail provider supporting Gmail REST, Microsoft Graph, and IMAP/SMTP.
+pub enum MailProvider {
+  Gmail(GmailProvider)
+  Graph(GraphProvider)
+  ImapSmtp(ImapSmtpProvider)
+}
+
+///| Performs initial or incremental synchronization starting from `cursor`.
+pub fn MailProvider::sync_delta(
+  self : MailProvider,
+  cursor : Option[mail_core::SyncCursor],
+  max_results : Int,
+) -> Result[SyncBatch, ProtoError] {
+  match self {
+    Gmail(p) => p.sync_delta(cursor, max_results)
+    Graph(p) => p.sync_delta(cursor, max_results)
+    ImapSmtp(p) => p.sync_delta(cursor, max_results)
+  }
+}
+
+///| Moves or relabels the remote message into Archive.
+pub fn MailProvider::archive_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.archive_message(remote_id)
+    Graph(p) => p.archive_message(remote_id)
+    ImapSmtp(p) => p.archive_message(remote_id)
+  }
+}
+
+///| Moves or flags the remote message as Trash.
+pub fn MailProvider::trash_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.trash_message(remote_id)
+    Graph(p) => p.trash_message(remote_id)
+    ImapSmtp(p) => p.trash_message(remote_id)
+  }
+}
+
+///| Updates the unread flag (`unread = true` marks unread, `false` marks read).
+pub fn MailProvider::set_read(
+  self : MailProvider,
+  remote_id : String,
+  unread : Bool,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.set_read(remote_id, unread)
+    Graph(p) => p.set_read(remote_id, unread)
+    ImapSmtp(p) => p.set_read(remote_id, unread)
+  }
+}
+
+///| Updates the starred/flagged state of a remote message.
+pub fn MailProvider::set_starred(
+  self : MailProvider,
+  remote_id : String,
+  starred : Bool,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.set_starred(remote_id, starred)
+    Graph(p) => p.set_starred(remote_id, starred)
+    ImapSmtp(p) => p.set_starred(remote_id, starred)
+  }
+}
+
+///| Sends an outgoing draft and returns remote and RFC 5322 Message-IDs.
+pub fn MailProvider::send_message(
+  self : MailProvider,
+  draft : mail_core::DraftPayload,
+) -> Result[SendResult, ProtoError] {
+  match self {
+    Gmail(p) => p.send_message(draft)
+    Graph(p) => p.send_message(draft)
+    ImapSmtp(p) => p.send_message(draft)
+  }
+}
