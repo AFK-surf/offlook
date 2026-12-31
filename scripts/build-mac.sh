@@ -1,0 +1,61 @@
+#!/bin/bash
+set -eu
+umask 022
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+mkdir -p out/Release out/build
+PIONC="${PIONC:-pionc}"
+"$PIONC" build --release cmd/mail_app -o out/Release/Mail
+echo "build-mac.sh: out/Release/Mail"
+
+ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/cmd/mail_app/pion.toml" | head -n 1)
+ver="${ver:-0.1.0}"
+app="$root/out/build/Mail.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$root/out/Release/Mail" "$app/Contents/MacOS/Mail"
+chmod 755 "$app/Contents/MacOS/Mail"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>Mail</string>
+  <key>CFBundleIdentifier</key><string>surf.afk.Mail</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Mail</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${ver}</string>
+  <key>CFBundleVersion</key><string>${ver}</string>
+  <key>LSMinimumSystemVersion</key><string>${MACOSX_DEPLOYMENT_TARGET}</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign - "$app"
+rm -f "$root/out/build/Mail-mac.zip"
+python3 - "$app" "$root/out/build/Mail-mac.zip" <<'PY'
+import os
+from pathlib import Path
+import sys
+import zipfile
+
+app = Path(sys.argv[1])
+with zipfile.ZipFile(sys.argv[2], "w") as archive:
+    for path in sorted(app.rglob("*")):
+        if path.is_symlink() or path.is_file():
+            entry = zipfile.ZipInfo(path.relative_to(app.parent).as_posix())
+            entry.create_system = 3
+            if path.is_symlink():
+                entry.external_attr = 0o120777 << 16
+                archive.writestr(entry, os.fsencode(os.readlink(path)))
+            else:
+                entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
+                archive.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED)
+PY
+echo "build-mac.sh: out/build/Mail.app, out/build/Mail-mac.zip ($(wc -c < "$root/out/build/Mail-mac.zip") bytes)"

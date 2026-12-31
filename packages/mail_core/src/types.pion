@@ -1,0 +1,135 @@
+///| Pure domain types for the local-first email client.
+
+#derive(Eq)
+pub enum ProviderKind {
+  Gmail
+  Outlook
+  Imap
+}
+
+#derive(Eq)
+pub enum FolderKind {
+  Inbox
+  Sent
+  Drafts
+  Archive
+  Trash
+}
+
+#derive(Eq)
+pub struct Address {
+  pub name : String
+  pub email : String
+}
+
+pub fn Address::new(name : String, email : String) -> Address {
+  Address::{ name, email }
+}
+
+pub fn Address::display(self : Address) -> String {
+  if self.name.trim() == "" {
+    self.email
+  } else {
+    self.name
+  }
+}
+
+#derive(Eq)
+pub struct Attachment {
+  pub id : String
+  pub filename : String
+  pub content_type : String
+  pub size_bytes : Int64
+  pub inline : Bool
+}
+
+#derive(Eq)
+pub enum RsvpStatus {
+  NeedsAction
+  Accepted
+  Tentative
+  Declined
+}
+
+#derive(Eq)
+pub struct CalendarInvite {
+  pub uid : String
+  pub summary : String
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub location : String
+  pub organizer : Address
+  pub status : RsvpStatus
+}
+
+#derive(Eq)
+pub enum SyncCursor {
+  GmailHistory(String)
+  GraphDelta(String)
+  ImapUid(Int64)
+}
+
+#derive(Eq)
+pub enum SyncStatus {
+  Idle
+  Syncing
+  Error(String)
+}
+
+#derive(Eq)
+pub struct Account {
+  pub id : String
+  pub display_name : String
+  pub email : String
+  pub provider : ProviderKind
+  pub cursor : Option[SyncCursor]
+  pub status : SyncStatus
+}
+
+#derive(Eq)
+pub struct Message {
+  pub id : String
+  pub account_id : String
+  pub folder : FolderKind
+  pub message_id : String
+  pub in_reply_to : Option[String]
+  pub references : Array[String]
+  pub from : Address
+  pub to : Array[Address]
+  pub cc : Array[Address]
+  pub subject : String
+  pub body_text : String
+  pub body_html : Option[String]
+  pub sent_at_ms : Int64
+  pub unread : Bool
+  pub starred : Bool
+  pub attachments : Array[Attachment]
+  pub invite : Option[CalendarInvite]
+}
+
+#derive(Eq)
+pub struct ThreadSummary {
+  pub thread_id : String
+  pub account_id : String
+  pub folder : FolderKind
+  pub subject : String
+  pub snippet : String
+  pub participants : Array[Address]
+  pub message_ids : Array[String]
+  pub message_count : Int
+  pub unread_count : Int
+  pub has_attachment : Bool
+  pub has_invite : Bool
+  pub starred : Bool
+  pub latest_at_ms : Int64
+}
+
+pub fn folder_label(folder : FolderKind) -> String {
+  match folder {
+    .Inbox => "Inbox"
+    .Sent => "Sent"
+    .Drafts => "Drafts"
+    .Archive => "Archive"
+    .Trash => "Trash"
+  }
+}

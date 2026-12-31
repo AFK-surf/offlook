@@ -1,0 +1,15 @@
+test "MailboxSnapshot::empty initializes all standard folders" {
+  let snap = MailboxSnapshot::empty()
+  assert_eq(snap.active_folder, .Inbox)
+  assert_eq(snap.accounts.length(), 0)
+  assert_eq(snap.threads.length(), 0)
+  assert_eq(snap.unread_by_folder.length(), 5)
+  assert_eq(folder_label(.Archive), "Archive")
+}
+
+test "AppCommand and AppEvent variants preserve values" {
+  let cmd : AppCommand = .SelectFolder(.Sent)
+  let ev : AppEvent = .SyncStatusChanged("acc-1", .Syncing)
+  assert_eq(cmd, .SelectFolder(.Sent))
+  assert_eq(ev, .SyncStatusChanged("acc-1", .Syncing))
+}

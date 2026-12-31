@@ -1,0 +1,84 @@
+test "parse_query parses all operators, quoted phrases, and free terms" {
+  let q = parse_query(
+    "FROM:lin@example.com to:alex has:attachment IS:unread account:work \"quarterly review\" 发票",
+  )
+  assert_eq(q.from, ["lin@example.com"])
+  assert_eq(q.to, ["alex"])
+  assert_eq(q.accounts, ["work"])
+  assert_eq(q.has_attachment, Some(true))
+  assert_eq(q.is_unread, Some(true))
+  assert_eq(q.terms, ["quarterly review", "发票"])
+  assert_eq(q.is_empty(), false)
+}
+
+test "parse_query empty input yields empty query" {
+  let q = parse_query("   \t\n ")
+  assert_eq(q.is_empty(), true)
+}
+
+test "matches_message filters by sender, recipient, flags, account, and CJK terms" {
+  let att = Attachment::{
+    id: "a1",
+    filename: "invoice.pdf",
+    content_type: "application/pdf",
+    size_bytes: 512L,
+    inline: false,
+  }
+  let msg = Message::{
+    id: "m1",
+    account_id: "acc-work",
+    folder: .Inbox,
+    message_id: "<m1@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: Address::new("Lin Chen", "lin@example.com"),
+    to: [Address::new("Alex", "alex@example.com")],
+    cc: [Address::new("Maya", "maya@example.org")],
+    subject: "Q4 报销单据",
+    body_text: "请查收本季度发票明细",
+    body_html: None,
+    sent_at_ms: 5000L,
+    unread: true,
+    starred: false,
+    attachments: [att],
+    invite: None,
+  }
+  assert_eq(
+    matches_message(
+      parse_query("from:lin to:maya has:attachment is:unread account:work 发票"),
+      msg,
+    ),
+    true,
+  )
+  assert_eq(matches_message(parse_query("is:read"), msg), false)
+  assert_eq(matches_message(parse_query("account:personal"), msg), false)
+  assert_eq(matches_message(parse_query("from:other@example.com"), msg), false)
+}
+
+test "matches_thread filters ThreadSummary" {
+  let msg = Message::{
+    id: "m1",
+    account_id: "acc-personal",
+    folder: .Inbox,
+    message_id: "<m1@example.org>",
+    in_reply_to: None,
+    references: [],
+    from: Address::new("Sam", "sam@example.org"),
+    to: [Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Weekend hike",
+    body_text: "Meet at 8am sharp",
+    body_html: None,
+    sent_at_ms: 9000L,
+    unread: false,
+    starred: false,
+    attachments: [],
+    invite: None,
+  }
+  let threads = build_threads([msg])
+  assert_eq(threads.length(), 1)
+  assert_eq(matches_thread(parse_query("from:sam hike"), threads[0]), true)
+  assert_eq(matches_thread(parse_query("is:unread"), threads[0]), false)
+  assert_eq(matches_thread(parse_query("has:attachment"), threads[0]), false)
+  assert_eq(matches_thread(parse_query("account:personal"), threads[0]), true)
+}

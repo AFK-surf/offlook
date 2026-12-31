@@ -1,0 +1,171 @@
+fn assert_eq[T : Eq](a : T, b : T) -> Unit {
+  assert(a == b, "assertion failed")
+}
+
+fn sample_msg(
+  id : String,
+  account_id : String,
+  message_id : String,
+  in_reply_to~ : Option[String] = None,
+  references~ : Array[String] = [],
+  from~ : Address = Address::new("Lin", "lin@example.com"),
+  subject~ : String = "Weekly sync",
+  body_text~ : String = "Hello team",
+  sent_at_ms~ : Int64 = 1000L,
+  unread~ : Bool = false,
+  starred~ : Bool = false,
+  attachments~ : Array[Attachment] = [],
+  invite~ : Option[CalendarInvite] = None,
+) -> Message {
+  Message::{
+    id,
+    account_id,
+    folder: .Inbox,
+    message_id,
+    in_reply_to,
+    references,
+    from,
+    to: [Address::new("Alex", "alex@example.com")],
+    cc: [],
+    subject,
+    body_text,
+    body_html: None,
+    sent_at_ms,
+    unread,
+    starred,
+    attachments,
+    invite,
+  }
+}
+
+test "normalize_message_id strips angle brackets and lowercases" {
+  assert_eq(normalize_message_id("  <ABC-123@Example.COM>  "), "abc-123@example.com")
+  assert_eq(normalize_message_id("plain@example.org"), "plain@example.org")
+  assert_eq(normalize_message_id("   "), "")
+}
+
+test "strip_subject_prefixes handles English and CJK reply/forward prefixes" {
+  assert_eq(strip_subject_prefixes("Re: Fwd: Q3 Roadmap"), "Q3 Roadmap")
+  assert_eq(strip_subject_prefixes("回复： 转发: 项目排期确认"), "项目排期确认")
+  assert_eq(strip_subject_prefixes("RE: re: FW: Release 1.0"), "Release 1.0")
+}
+
+test "truncate_snippet is CJK-safe and collapses whitespace" {
+  assert_eq(truncate_snippet("  hello\n\tworld  ", 20), "hello world")
+  assert_eq(truncate_snippet("你好世界欢迎使用极简邮件客户端", 6), "你好世界欢…")
+  assert_eq(truncate_snippet("abc", 3), "abc")
+  assert_eq(truncate_snippet("abcd", 1), "…")
+  assert_eq(truncate_snippet("abcd", 0), "")
+}
+
+test "build_threads merges out-of-order RFC 5322 chains and sorts newest first" {
+  let att = Attachment::{
+    id: "att-1",
+    filename: "spec.pdf",
+    content_type: "application/pdf",
+    size_bytes: 2048L,
+    inline: false,
+  }
+  let inv = CalendarInvite::{
+    uid: "cal-1",
+    summary: "Design review",
+    start_ms: 10000L,
+    end_ms: 13600L,
+    location: "Room A",
+    organizer: Address::new("Maya", "maya@example.com"),
+    status: .NeedsAction,
+  }
+  let m3 = sample_msg(
+    "m3",
+    "acc-work",
+    "<m3@example.com>",
+    in_reply_to=Some("<m2@example.com>"),
+    references=["<m1@example.com>", "<m2@example.com>"],
+    from=Address::new("Maya", "maya@example.com"),
+    subject="Re: Re: Launch plan",
+    body_text="最新的进度更新在这里，请查收附件",
+    sent_at_ms=3000L,
+    unread=true,
+    invite=Some(inv),
+  )
+  let m1 = sample_msg(
+    "m1",
+    "acc-work",
+    "<M1@EXAMPLE.COM>",
+    from=Address::new("Lin", "lin@example.com"),
+    subject="Launch plan",
+    body_text="Initial draft",
+    sent_at_ms=1000L,
+    starred=true,
+  )
+  let m2 = sample_msg(
+    "m2",
+    "acc-work",
+    "<m2@example.com>",
+    in_reply_to=Some("<m1@example.com>"),
+    from=Address::new("Alex", "alex@example.com"),
+    subject="Re: Launch plan",
+    body_text="Attached spec",
+    sent_at_ms=2000L,
+    unread=true,
+    attachments=[att],
+  )
+  let solo = sample_msg(
+    "m4",
+    "acc-work",
+    "<m4@example.com>",
+    subject="Older notice",
+    body_text="Standalone note",
+    sent_at_ms=2500L,
+  )
+  let threads = build_threads([m3, solo, m1, m2], max_snippet_chars=10)
+  assert_eq(threads.length(), 2)
+  assert_eq(threads[0].thread_id, "acc-work:m1@example.com")
+  assert_eq(threads[0].subject, "Launch plan")
+  assert_eq(threads[0].message_count, 3)
+  assert_eq(threads[0].message_ids, ["m1", "m2", "m3"])
+  assert_eq(threads[0].unread_count, 2)
+  assert_eq(threads[0].has_attachment, true)
+  assert_eq(threads[0].has_invite, true)
+  assert_eq(threads[0].starred, true)
+  assert_eq(threads[0].latest_at_ms, 3000L)
+  assert_eq(threads[0].participants.length(), 3)
+  assert_eq(threads[0].snippet, "最新的进度更新在这…")
+  assert_eq(threads[1].thread_id, "acc-work:m4@example.com")
+  assert_eq(threads[1].message_count, 1)
+}
+
+test "build_threads isolates identical Message-IDs across different accounts" {
+  let a = sample_msg("a1", "acc-gmail", "<shared@example.com>", sent_at_ms=1000L)
+  let b = sample_msg(
+    "b1",
+    "acc-outlook",
+    "<reply@example.com>",
+    in_reply_to=Some("<shared@example.com>"),
+    sent_at_ms=2000L,
+  )
+  let threads = build_threads([a, b])
+  assert_eq(threads.length(), 2)
+  assert_eq(threads[0].account_id, "acc-outlook")
+  assert_eq(threads[1].account_id, "acc-gmail")
+}
+
+test "build_threads links siblings sharing a missing root reference" {
+  let s1 = sample_msg(
+    "s1",
+    "acc-1",
+    "<child1@example.com>",
+    references=["<missing-root@example.com>"],
+    sent_at_ms=1000L,
+  )
+  let s2 = sample_msg(
+    "s2",
+    "acc-1",
+    "<child2@example.com>",
+    references=["<missing-root@example.com>"],
+    sent_at_ms=2000L,
+  )
+  let threads = build_threads([s2, s1])
+  assert_eq(threads.length(), 1)
+  assert_eq(threads[0].message_ids, ["s1", "s2"])
+}

@@ -1,0 +1,327 @@
+///| RFC 5322 Message-ID / In-Reply-To / References thread grouping and CJK-safe snippet truncation.
+
+fn ascii_lower(s : String) -> String {
+  let alpha = "abcdefghijklmnopqrstuvwxyz"
+  let n = s.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b >= 65 && b <= 90 {
+      let idx = b - 65
+      sb.write_string(alpha.slice(idx, idx + 1))
+      i = i + 1
+    } else {
+      let step = utf8_char_len(b)
+      let next_i = if i + step <= n { i + step } else { n }
+      sb.write_string(s.slice(i, next_i))
+      i = next_i
+    }
+  }
+  sb.to_string()
+}
+
+fn utf8_char_len(lead : Int) -> Int {
+  if lead < 0x80 {
+    1
+  } else if (lead & 0xE0) == 0xC0 {
+    2
+  } else if (lead & 0xF0) == 0xE0 {
+    3
+  } else if (lead & 0xF8) == 0xF0 {
+    4
+  } else {
+    1
+  }
+}
+
+///| Normalizes an RFC 5322 Message-ID by trimming whitespace, stripping outer `<` / `>`,
+///| and lowercasing ASCII characters.
+pub fn normalize_message_id(raw : String) -> String {
+  let trimmed = raw.trim()
+  let n = trimmed.length()
+  let mut start = 0
+  let mut end = n
+  while start < end && trimmed.code_unit_at(start) == 60 {
+    start = start + 1
+  }
+  while end > start && trimmed.code_unit_at(end - 1) == 62 {
+    end = end - 1
+  }
+  ascii_lower(trimmed.slice(start, end)).trim()
+}
+
+///| Strips leading reply/forward prefixes (`Re:`, `Fwd:`, `Fw:`, `回复:`, `转发:`).
+pub fn strip_subject_prefixes(subject : String) -> String {
+  let mut cur = subject.trim()
+  let prefixes = ["re:", "fwd:", "fw:", "回复:", "回复：", "转发:", "转发："]
+  let mut changed = true
+  while changed {
+    changed = false
+    let lower = ascii_lower(cur)
+    for p in prefixes {
+      if lower.starts_with(p) {
+        cur = cur.slice(p.length(), cur.length()).trim()
+        changed = true
+        break
+      }
+    }
+  }
+  cur
+}
+
+///| Collapses whitespace and truncates `text` to at most `max_chars` Unicode scalar values
+///| (safe for CJK and emoji), appending `…` when truncated.
+pub fn truncate_snippet(text : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let n = text.length()
+  let sb = StringBuilder::new()
+  let mut prev_space = true
+  let mut i = 0
+  while i < n {
+    let b = text.code_unit_at(i)
+    let is_ws = b == 32 || b == 10 || b == 13 || b == 9
+    if is_ws {
+      if !prev_space {
+        sb.write_string(" ")
+        prev_space = true
+      }
+      i = i + 1
+    } else {
+      let step = utf8_char_len(b)
+      let next_i = if i + step <= n { i + step } else { n }
+      sb.write_string(text.slice(i, next_i))
+      prev_space = false
+      i = next_i
+    }
+  }
+  let cleaned = sb.to_string().trim()
+  let cn = cleaned.length()
+  // Walk UTF-8 scalar values to count and find cut byte offset.
+  let mut count = 0
+  let mut cut_byte = 0
+  let limit = max_chars - 1
+  let mut pos = 0
+  while pos < cn {
+    let step = utf8_char_len(cleaned.code_unit_at(pos))
+    let next_pos = if pos + step <= cn { pos + step } else { cn }
+    count = count + 1
+    if count == limit {
+      cut_byte = next_pos
+    }
+    if count > max_chars {
+      break
+    }
+    pos = next_pos
+  }
+  if count <= max_chars {
+    return cleaned
+  }
+  if max_chars == 1 {
+    return "…"
+  }
+  cleaned.slice(0, cut_byte).trim() + "…"
+}
+
+fn uf_find(parent : Array[Int], x : Int) -> Int {
+  let mut r = x
+  while parent[r] != r {
+    r = parent[r]
+  }
+  let mut cur = x
+  while parent[cur] != r {
+    let next = parent[cur]
+    parent[cur] = r
+    cur = next
+  }
+  r
+}
+
+fn uf_union(parent : Array[Int], a : Int, b : Int) -> Unit {
+  let ra = uf_find(parent, a)
+  let rb = uf_find(parent, b)
+  if ra != rb {
+    if ra < rb {
+      parent[rb] = ra
+    } else {
+      parent[ra] = rb
+    }
+  }
+}
+
+fn sort_messages_asc(msgs : Array[Message]) -> Unit {
+  let n = msgs.length()
+  let mut i = 1
+  while i < n {
+    let key = msgs[i]
+    let mut j = i - 1
+    while j >= 0 &&
+    (msgs[j].sent_at_ms > key.sent_at_ms ||
+      (msgs[j].sent_at_ms == key.sent_at_ms && msgs[j].id > key.id)) {
+      msgs[j + 1] = msgs[j]
+      j = j - 1
+    }
+    msgs[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn sort_threads_desc(threads : Array[ThreadSummary]) -> Unit {
+  let n = threads.length()
+  let mut i = 1
+  while i < n {
+    let key = threads[i]
+    let mut j = i - 1
+    while j >= 0 &&
+    (threads[j].latest_at_ms < key.latest_at_ms ||
+      (threads[j].latest_at_ms == key.latest_at_ms &&
+        threads[j].thread_id > key.thread_id)) {
+      threads[j + 1] = threads[j]
+      j = j - 1
+    }
+    threads[j + 1] = key
+    i = i + 1
+  }
+}
+
+///| Groups messages into threads per account using RFC 5322 `Message-ID`, `In-Reply-To`,
+///| and `References`, then sorts threads newest-first.
+pub fn build_threads(
+  messages : Array[Message],
+  max_snippet_chars~ : Int = 120,
+) -> Array[ThreadSummary] {
+  let n = messages.length()
+  if n == 0 {
+    return []
+  }
+  let parent : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    parent.push(i)
+    i = i + 1
+  }
+  // Map "(account_id)\n(normalized_msg_id)" -> first message index
+  let id_owner : Map[String, Int] = Map::new()
+  i = 0
+  while i < n {
+    let msg = messages[i]
+    let norm_id = normalize_message_id(msg.message_id)
+    if norm_id != "" {
+      let key = msg.account_id + "\n" + norm_id
+      match id_owner.get(key) {
+        Some(prev) => uf_union(parent, prev, i)
+        None => id_owner.set(key, i)
+      }
+    }
+    i = i + 1
+  }
+  // Link via In-Reply-To and References within the same account
+  i = 0
+  while i < n {
+    let msg = messages[i]
+    match msg.in_reply_to {
+      Some(raw_parent) => {
+        let norm_parent = normalize_message_id(raw_parent)
+        if norm_parent != "" {
+          let key = msg.account_id + "\n" + norm_parent
+          match id_owner.get(key) {
+            Some(owner) => uf_union(parent, owner, i)
+            None => id_owner.set(key, i)
+          }
+        }
+      }
+      None => ()
+    }
+    for raw_ref in msg.references {
+      let norm_ref = normalize_message_id(raw_ref)
+      if norm_ref != "" {
+        let key = msg.account_id + "\n" + norm_ref
+        match id_owner.get(key) {
+          Some(owner) => uf_union(parent, owner, i)
+          None => id_owner.set(key, i)
+        }
+      }
+    }
+    i = i + 1
+  }
+  // Collect components
+  let groups : Map[Int, Array[Message]] = Map::new()
+  let roots : Array[Int] = []
+  i = 0
+  while i < n {
+    let r = uf_find(parent, i)
+    match groups.get(r) {
+      Some(arr) => arr.push(messages[i])
+      None => {
+        groups.set(r, [messages[i]])
+        roots.push(r)
+      }
+    }
+    i = i + 1
+  }
+  let summaries : Array[ThreadSummary] = []
+  for r in roots {
+    match groups.get(r) {
+      Some(group) => {
+        sort_messages_asc(group)
+        let first = group[0]
+        let latest = group[group.length() - 1]
+        let participants : Array[Address] = []
+        let seen_emails : Map[String, Bool] = Map::new()
+        let msg_ids : Array[String] = []
+        let mut unread_count = 0
+        let mut has_attachment = false
+        let mut has_invite = false
+        let mut starred = false
+        for m in group {
+          msg_ids.push(m.id)
+          if m.unread {
+            unread_count = unread_count + 1
+          }
+          if !m.attachments.is_empty() {
+            has_attachment = true
+          }
+          if m.invite is Some(_) {
+            has_invite = true
+          }
+          if m.starred {
+            starred = true
+          }
+          let email_key = ascii_lower(m.from.email.trim())
+          if email_key != "" && !seen_emails.contains(email_key) {
+            seen_emails.set(email_key, true)
+            participants.push(m.from)
+          }
+        }
+        let norm_root_id = normalize_message_id(first.message_id)
+        let thread_id = if norm_root_id != "" {
+          first.account_id + ":" + norm_root_id
+        } else {
+          first.account_id + ":" + first.id
+        }
+        let clean_subj = strip_subject_prefixes(first.subject)
+        let subject = if clean_subj != "" { clean_subj } else { latest.subject }
+        summaries.push(ThreadSummary::{
+          thread_id,
+          account_id: latest.account_id,
+          folder: latest.folder,
+          subject,
+          snippet: truncate_snippet(latest.body_text, max_snippet_chars),
+          participants,
+          message_ids: msg_ids,
+          message_count: group.length(),
+          unread_count,
+          has_attachment,
+          has_invite,
+          starred,
+          latest_at_ms: latest.sent_at_ms,
+        })
+      }
+      None => ()
+    }
+  }
+  sort_threads_desc(summaries)
+  summaries
+}

@@ -1,0 +1,62 @@
+///| Single source of truth protocol between UI and background worker.
+
+#derive(Eq)
+pub struct MailboxSnapshot {
+  pub accounts : Array[Account]
+  pub active_account_id : Option[String]
+  pub active_folder : FolderKind
+  pub search_text : String
+  pub threads : Array[ThreadSummary]
+  pub selected_thread_id : Option[String]
+  pub active_messages : Array[Message]
+  pub pending_undo_id : Option[Int64]
+  pub pending_undo_label : Option[String]
+  pub unread_by_folder : Array[(FolderKind, Int)]
+}
+
+pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
+  MailboxSnapshot::{
+    accounts: [],
+    active_account_id: None,
+    active_folder: .Inbox,
+    search_text: "",
+    threads: [],
+    selected_thread_id: None,
+    active_messages: [],
+    pending_undo_id: None,
+    pending_undo_label: None,
+    unread_by_folder: [
+      (.Inbox, 0),
+      (.Sent, 0),
+      (.Drafts, 0),
+      (.Archive, 0),
+      (.Trash, 0),
+    ],
+  }
+}
+
+#derive(Eq)
+pub enum AppCommand {
+  SelectAccount(Option[String])
+  SelectFolder(FolderKind)
+  SelectThread(String)
+  SetSearch(String)
+  SyncNow(Option[String])
+  ArchiveThreads(Array[String])
+  TrashThreads(Array[String])
+  SetRead(Array[String], Bool)
+  SetStarred(String, Bool)
+  QueueSend(DraftPayload)
+  TriggerUndo(Option[Int64])
+  RespondInvite(String, String, RsvpStatus)
+}
+
+#derive(Eq)
+pub enum AppEvent {
+  SnapshotUpdated(MailboxSnapshot)
+  SyncStatusChanged(String, SyncStatus)
+  SendCommitted(String)
+  SendCancelled(String)
+  Toast(String)
+  ErrorRaised(String)
+}

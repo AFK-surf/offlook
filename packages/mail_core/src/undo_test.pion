@@ -1,0 +1,68 @@
+fn sample_draft(id : String) -> DraftPayload {
+  DraftPayload::{
+    draft_id: id,
+    account_id: "acc-work",
+    to: [Address::new("Alex", "alex@example.com")],
+    cc: [],
+    subject: "Follow-up",
+    body_text: "Sending notes now.",
+    in_reply_to: None,
+  }
+}
+
+test "undo_last restores archive, trash, and mark_read actions in LIFO order" {
+  let s0 = UndoStack::new()
+  let (s1, _) = s0.push(.Archive(["t1"], .Inbox), 100L)
+  let (s2, _) = s1.push(.Trash(["t2"], .Inbox), 200L)
+  let (s3, _) = s2.push(.MarkRead(["t3"], true), 300L)
+  assert_eq(s3.len(), 3)
+
+  let (s4, e1) = s3.undo_last(350L)
+  assert_eq(e1, Some(.RestoreUnread(["t3"], true)))
+  let (s5, e2) = s4.undo_last(360L)
+  assert_eq(e2, Some(.RestoreFolder(["t2"], .Inbox)))
+  let (s6, e3) = s5.undo_last(370L)
+  assert_eq(e3, Some(.RestoreFolder(["t1"], .Inbox)))
+  assert_eq(s6.is_empty(), true)
+}
+
+test "5-second undo-send cancels before deadline and commits on tick at deadline" {
+  let d1 = sample_draft("draft-1")
+  let d2 = sample_draft("draft-2")
+  let s0 = UndoStack::new()
+  let (s1, id1) = s0.schedule_send(d1, 10000L)
+  assert_eq(s1.pending_send_remaining_ms(id1, 12000L), Some(3000L))
+
+  // Cancel at 4999ms succeeds
+  let (s_cancelled, eff) = s1.undo_last(14999L)
+  assert_eq(eff, Some(.CancelSend(d1)))
+  assert_eq(s_cancelled.is_empty(), true)
+
+  // At exact deadline 15000ms, undo_last cannot cancel; tick commits it
+  let (s_still, too_late) = s1.undo_last(15000L)
+  assert_eq(too_late, None)
+  let (s2, id2) = s_still.schedule_send(d2, 12000L)
+  assert_eq(s2.pending_send_remaining_ms(id2, 15000L), Some(2000L))
+
+  let (s3, committed1) = s2.tick(15000L)
+  assert_eq(committed1, [.CommitSend(d1)])
+  assert_eq(s3.len(), 1)
+
+  let (s4, committed2) = s3.tick(17000L)
+  assert_eq(committed2, [.CommitSend(d2)])
+  assert_eq(s4.is_empty(), true)
+}
+
+test "undo_by_id removes targeted entry and capacity drops oldest" {
+  let s0 = UndoStack::new(max_entries=2)
+  let (s1, id1) = s0.push(.Archive(["t1"], .Inbox), 10L)
+  let (s2, id2) = s1.push(.Archive(["t2"], .Inbox), 20L)
+  let (s3, id3) = s2.push(.Archive(["t3"], .Inbox), 30L)
+  assert_eq(s3.len(), 2)
+  let (_, miss) = s3.undo_by_id(id1, 40L)
+  assert_eq(miss, None)
+  let (s4, hit) = s3.undo_by_id(id2, 40L)
+  assert_eq(hit, Some(.RestoreFolder(["t2"], .Inbox)))
+  assert_eq(s4.len(), 1)
+  assert_eq(s4.entries[0].id, id3)
+}

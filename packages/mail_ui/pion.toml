@@ -1,0 +1,20 @@
+[package]
+name = "mail_ui"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+mail_core = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
+signals = { workspace = true }
+motion = { workspace = true }
+desktop_ui = { workspace = true }
+desktop_tokens = { workspace = true }
+invar_icons = { workspace = true }
+
+[render_thread]
+enabled = true
+
+[native]
+allow_deps = ["halt", "hostapi"]

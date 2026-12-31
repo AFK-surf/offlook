@@ -1,0 +1,11 @@
+import "ui"
+
+test "app_root renders Mail skeleton in ui::Tester" {
+  let t = ui::Tester::tree(app_root, w=1280.0, h=800.0, words_over_held=false)
+  t.frame()
+  let said = t.drive("until Mail\nuntil Inbox · 0 messages", max=4000)
+  t.dispose()
+  if !said.contains("DRIVE PASS") {
+    panic(said.join("\n"))
+  }
+}

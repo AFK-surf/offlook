@@ -1,0 +1,39 @@
+///| Minimal Mail UI root skeleton using Invar + invar-ui (desktop_ui).
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "mail_core"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| Renders the minimal Mail workspace shell into `root`.
+pub fn app_root(root : view::View) -> Unit {
+  let _ = motion::spring(stiffness=260.0, ratio=1.0)
+  let _ = invar_icons::mail_dot()
+  let snapshot = signals::signal(mail_core::MailboxSnapshot::empty())
+  let notices = desktop_ui::SonnerHost::new()
+  desktop_tokens::provide_suite(root, fn() {
+    desktop_tokens::SuitePreset::default().with_dark(ui::system_dark())
+  })
+  let page = root
+  .fill()
+  .ground(fn() { desktop_tokens::theme(root).canvas })
+  .as_col()
+  .pad(24.0)
+  .gap(8.0)
+  let _ = page.box(fn(v) {
+    let _ = v.words("Mail").ink(fn() { desktop_tokens::theme(v).ink })
+  })
+  let _ = page.box(fn(v) {
+    let _ = v
+    .words(fn() {
+      let s = snapshot.get()
+      mail_core::folder_label(s.active_folder) + " · 0 messages"
+    })
+    .ink(fn() { desktop_tokens::theme(v).ink2 })
+  })
+  desktop_ui::Sonner(root, host=notices)
+}

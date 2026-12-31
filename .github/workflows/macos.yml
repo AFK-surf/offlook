@@ -1,0 +1,183 @@
+name: macOS package
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  PION_SHA: 052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+  PION_TOOLCHAIN_SHA256: |
+    darwin-arm64 80b506848e255ee131fad8be7ceed3c39f9fd0089b9b0581883e34a5c25746d7
+
+concurrency:
+  group: macos-package-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  package:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 15 || 3 }}
+    steps:
+      - name: Record job start
+        timeout-minutes: 1
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_CACHE_DIR=${{ runner.temp }}/pion-cas" >> "$GITHUB_ENV"
+
+      - name: Checkout Mail
+        timeout-minutes: 1
+        uses: actions/checkout@v4
+        with:
+          path: mail
+          persist-credentials: false
+
+      - name: Fetch prebuilt Pion toolchain
+        id: pion
+        timeout-minutes: 2
+        uses: AFK-surf/pion/.github/actions/setup-pion@052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_SHA }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+          add-to-path: false
+
+      - name: Checkout pion
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        timeout-minutes: 3
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_SHA }}
+          path: pion
+          persist-credentials: false
+
+      - name: Restore pion toolchain cache
+        id: pion-cache
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            pion/out/pionc2
+            pion/out/qbe
+            pion/out/libpionrt.a
+          key: pion-macos-arm64-${{ env.PION_SHA }}-mt15.0
+
+      - name: Restore pionc CAS
+        id: pion-cas
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-${{ hashFiles('mail/pion.toml', 'mail/packages/**', 'mail/cmd/**') }}
+          restore-keys: |
+            pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-
+            pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-
+
+      - name: Bootstrap pionc2
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 3
+        run: |
+          set -eu
+          OUT_DIR="$PWD/pion/out"
+          COMPILER_DIR="$PWD/pion/compiler"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          export PION_QBE="$OUT_DIR/qbe"
+          export PION_RT_LIB="$OUT_DIR/libpionrt.a"
+          PION_RT_CLI_LIB="$OUT_DIR/libpionrt_cli.a"
+          sh pion/scripts/build-qbe.sh "$PION_QBE" &
+          PID_QBE=$!
+          sh pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli &
+          PID_RT=$!
+          gzip -dc pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa" &
+          PID_GZ=$!
+          FAIL=0
+          for pid in "$PID_QBE" "$PID_RT" "$PID_GZ"; do
+            wait "$pid" || FAIL=1
+          done
+          [ "$FAIL" -eq 0 ] || exit 1
+          "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
+          cc "$TMP_DIR/pionc0.o" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+          mkdir -p "$TMP_DIR/cas_s1" "$TMP_DIR/cas_s2"
+          PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$OUT_DIR/pionc0" build -o "$OUT_DIR/pionc1" "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli"
+          PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$TMP_DIR/cas_s2" "$OUT_DIR/pionc1" build -o "$OUT_DIR/pionc2" "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli"
+
+      - name: Save pion toolchain cache
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 3
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            pion/out/pionc2
+            pion/out/qbe
+            pion/out/libpionrt.a
+          key: pion-macos-arm64-${{ env.PION_SHA }}-mt15.0
+
+      - name: Configure toolchain
+        timeout-minutes: 1
+        env:
+          FETCHED: ${{ steps.pion.outputs.toolchain-dir }}
+        run: |
+          if [ "${{ steps.pion.outputs.toolchain-hit }}" = true ]; then
+            { echo "PIONC=$FETCHED/bin/pionc"; echo "PION_QBE=$FETCHED/bin/qbe"; echo "PION_RT_LIB=$FETCHED/lib/libpionrt.a"; } >> "$GITHUB_ENV"
+            echo "pionc: prebuilt ($FETCHED)"
+          else
+            { echo "PIONC=$GITHUB_WORKSPACE/pion/out/pionc2"; echo "PION_QBE=$GITHUB_WORKSPACE/pion/out/qbe"; echo "PION_RT_LIB=$GITHUB_WORKSPACE/pion/out/libpionrt.a"; } >> "$GITHUB_ENV"
+            echo "pionc: bootstrapped (${{ steps.pion.outputs.miss-reason }})"
+          fi
+
+      - name: Check and test
+        timeout-minutes: 3
+        working-directory: mail
+        run: |
+          set -eu
+          "$PIONC" check .
+          "$PIONC" check cmd/mail_app
+          "$PIONC" test .
+
+      - name: Build Mail.app
+        timeout-minutes: 3
+        run: |
+          bash mail/scripts/build-mac.sh
+          codesign --verify --deep --strict -vv mail/out/build/Mail.app
+
+      - name: Pack pionc CAS before save
+        id: pack-cas
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        timeout-minutes: 1
+        run: python3 -I mail/.github/scripts/pack_ci_cas.py mail/pion.lock mail/cmd/mail_app/pion.lock
+
+      - name: Save pionc CAS
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pack-cas.outputs.ok == 'true'
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-${{ hashFiles('mail/pion.toml', 'mail/packages/**', 'mail/cmd/**') }}
+
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: Mail-mac-${{ runner.arch }}
+          path: mail/out/build/Mail-mac.zip
+          if-no-files-found: error
+
+      - name: Check 60s duration target
+        if: always()
+        timeout-minutes: 1
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos-package duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos-package took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

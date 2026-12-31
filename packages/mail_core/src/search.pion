@@ -1,0 +1,230 @@
+///| Minimal pure search query parser and matcher (no IO).
+
+#derive(Eq)
+pub struct SearchQuery {
+  pub from : Array[String]
+  pub to : Array[String]
+  pub accounts : Array[String]
+  pub has_attachment : Option[Bool]
+  pub is_unread : Option[Bool]
+  pub terms : Array[String]
+}
+
+pub fn SearchQuery::empty() -> SearchQuery {
+  SearchQuery::{
+    from: [],
+    to: [],
+    accounts: [],
+    has_attachment: None,
+    is_unread: None,
+    terms: [],
+  }
+}
+
+pub fn SearchQuery::is_empty(self : SearchQuery) -> Bool {
+  self.from.is_empty() &&
+  self.to.is_empty() &&
+  self.accounts.is_empty() &&
+  self.has_attachment is None &&
+  self.is_unread is None &&
+  self.terms.is_empty()
+}
+
+fn lower_ascii(s : String) -> String {
+  ascii_lower(s)
+}
+
+fn is_ascii_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn tokenize_query(input : String) -> Array[String] {
+  let tokens : Array[String] = []
+  let n = input.length()
+  let mut i = 0
+  while i < n {
+    while i < n && is_ascii_ws(input.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i >= n {
+      break
+    }
+    let sb = StringBuilder::new()
+    let mut in_quotes = false
+    while i < n {
+      let b = input.code_unit_at(i)
+      if b == 34 {
+        in_quotes = !in_quotes
+        i = i + 1
+      } else if !in_quotes && is_ascii_ws(b) {
+        break
+      } else {
+        let step = utf8_char_len(b)
+        let next_i = if i + step <= n { i + step } else { n }
+        sb.write_string(input.slice(i, next_i))
+        i = next_i
+      }
+    }
+    let tok = sb.to_string()
+    if tok != "" {
+      tokens.push(tok)
+    }
+  }
+  tokens
+}
+
+fn split_key_value(tok : String) -> Option[(String, String)] {
+  let n = tok.length()
+  let mut colon = -1
+  let mut i = 0
+  while i < n {
+    if tok.code_unit_at(i) == 58 {
+      colon = i
+      break
+    }
+    i = i + 1
+  }
+  if colon <= 0 {
+    return None
+  }
+  Some((lower_ascii(tok.slice(0, colon)), tok.slice(colon + 1, n)))
+}
+
+///| Parses a search string supporting `from:`, `to:`, `has:attachment`, `is:unread`,
+///| `account:`, quoted phrases, and free terms.
+pub fn parse_query(input : String) -> SearchQuery {
+  let from : Array[String] = []
+  let to : Array[String] = []
+  let accounts : Array[String] = []
+  let mut has_attachment : Option[Bool] = None
+  let mut is_unread : Option[Bool] = None
+  let terms : Array[String] = []
+  for tok in tokenize_query(input) {
+    match split_key_value(tok) {
+      Some((key, raw_val)) => {
+        let value = lower_ascii(raw_val.trim())
+        if value == "" {
+          terms.push(lower_ascii(tok))
+        } else if key == "from" {
+          from.push(value)
+        } else if key == "to" {
+          to.push(value)
+        } else if key == "account" {
+          accounts.push(value)
+        } else if key == "has" && (value == "attachment" || value == "attachments") {
+          has_attachment = Some(true)
+        } else if key == "is" && value == "unread" {
+          is_unread = Some(true)
+        } else if key == "is" && value == "read" {
+          is_unread = Some(false)
+        } else {
+          terms.push(lower_ascii(tok))
+        }
+      }
+      None => terms.push(lower_ascii(tok))
+    }
+  }
+  SearchQuery::{ from, to, accounts, has_attachment, is_unread, terms }
+}
+
+fn addr_contains(addr : Address, needle : String) -> Bool {
+  lower_ascii(addr.email).contains(needle) || lower_ascii(addr.name).contains(needle)
+}
+
+fn any_addr_contains(addrs : Array[Address], needle : String) -> Bool {
+  for a in addrs {
+    if addr_contains(a, needle) {
+      return true
+    }
+  }
+  false
+}
+
+///| Evaluates whether a single `Message` satisfies `query`.
+pub fn matches_message(query : SearchQuery, msg : Message) -> Bool {
+  for f in query.from {
+    if !addr_contains(msg.from, f) {
+      return false
+    }
+  }
+  for t in query.to {
+    if !any_addr_contains(msg.to, t) && !any_addr_contains(msg.cc, t) {
+      return false
+    }
+  }
+  if !query.accounts.is_empty() {
+    let acc_lower = lower_ascii(msg.account_id)
+    let mut matched = false
+    for a in query.accounts {
+      if acc_lower == a || acc_lower.contains(a) {
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      return false
+    }
+  }
+  match query.has_attachment {
+    Some(want) => if (!msg.attachments.is_empty()) != want { return false }
+    None => ()
+  }
+  match query.is_unread {
+    Some(want) => if msg.unread != want { return false }
+    None => ()
+  }
+  for term in query.terms {
+    let in_subject = lower_ascii(msg.subject).contains(term)
+    let in_body = lower_ascii(msg.body_text).contains(term)
+    let in_from = addr_contains(msg.from, term)
+    let in_to = any_addr_contains(msg.to, term) || any_addr_contains(msg.cc, term)
+    if !in_subject && !in_body && !in_from && !in_to {
+      return false
+    }
+  }
+  true
+}
+
+///| Evaluates whether a `ThreadSummary` satisfies `query`.
+pub fn matches_thread(query : SearchQuery, thread : ThreadSummary) -> Bool {
+  for f in query.from {
+    if !any_addr_contains(thread.participants, f) {
+      return false
+    }
+  }
+  for t in query.to {
+    if !any_addr_contains(thread.participants, t) {
+      return false
+    }
+  }
+  if !query.accounts.is_empty() {
+    let acc_lower = lower_ascii(thread.account_id)
+    let mut matched = false
+    for a in query.accounts {
+      if acc_lower == a || acc_lower.contains(a) {
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      return false
+    }
+  }
+  match query.has_attachment {
+    Some(want) => if thread.has_attachment != want { return false }
+    None => ()
+  }
+  match query.is_unread {
+    Some(want) => if (thread.unread_count > 0) != want { return false }
+    None => ()
+  }
+  for term in query.terms {
+    let in_subject = lower_ascii(thread.subject).contains(term)
+    let in_snippet = lower_ascii(thread.snippet).contains(term)
+    let in_people = any_addr_contains(thread.participants, term)
+    if !in_subject && !in_snippet && !in_people {
+      return false
+    }
+  }
+  true
+}

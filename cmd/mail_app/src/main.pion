@@ -1,0 +1,15 @@
+///| Desktop entry point for Mail (macOS & Windows).
+
+import "host"
+import "hostapi"
+import "mail_core"
+import "mail_ui"
+import "ui"
+
+pub fn main(_world : World) -> Int {
+  let _ = mail_core::MailboxSnapshot::empty()
+  host::install()
+  hostapi::window_setup(120.0, 80.0, 1280.0, 800.0, inset=false)
+  ui::run("Mail", mail_ui::app_root)
+  0
+}
