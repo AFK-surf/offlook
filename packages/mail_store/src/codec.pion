@@ -277,12 +277,17 @@ fn decode_addresses(raw : String) -> Result[Array[mail_core::Address], StoreErro
 }
 
 fn attachment_to_json(att : mail_core::Attachment) -> json::JsonValue {
+  let cid = match att.content_id {
+    Some(s) => json::JsonValue::JStr(s)
+    None => json::JsonValue::JNull
+  }
   json::JsonValue::JObj([
     json::field("id", json::JsonValue::JStr(att.id)),
     json::field("filename", json::JsonValue::JStr(att.filename)),
     json::field("content_type", json::JsonValue::JStr(att.content_type)),
     json::field("size_bytes", json::JsonValue::JInt(att.size_bytes)),
     json::field("inline", json::JsonValue::JBool(att.inline)),
+    json::field("content_id", cid),
   ])
 }
 
@@ -307,7 +312,11 @@ fn attachment_from_json(v : json::JsonValue) -> Result[mail_core::Attachment, St
     Ok(b) => b
     Err(e) => return Err(e)
   }
-  Ok(mail_core::Attachment::{ id, filename, content_type, size_bytes, inline })
+  let content_id = match json_opt_str(v, "content_id") {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  Ok(mail_core::Attachment::{ id, filename, content_type, size_bytes, inline, content_id })
 }
 
 fn encode_attachments(atts : Array[mail_core::Attachment]) -> String {
@@ -419,6 +428,14 @@ fn encode_draft(d : mail_core::DraftPayload) -> String {
     Some(s) => json::JsonValue::JStr(s)
     None => json::JsonValue::JNull
   }
+  let refs_arr : Array[json::JsonValue] = []
+  for r in d.references {
+    refs_arr.push(json::JsonValue::JStr(r))
+  }
+  let ical_r = match d.ical_reply {
+    Some(s) => json::JsonValue::JStr(s)
+    None => json::JsonValue::JNull
+  }
   json::stringify(
     json::JsonValue::JObj([
       json::field("draft_id", json::JsonValue::JStr(d.draft_id)),
@@ -428,6 +445,8 @@ fn encode_draft(d : mail_core::DraftPayload) -> String {
       json::field("subject", json::JsonValue::JStr(d.subject)),
       json::field("body_text", json::JsonValue::JStr(d.body_text)),
       json::field("in_reply_to", irt),
+      json::field("references", json::JsonValue::JArr(refs_arr)),
+      json::field("ical_reply", ical_r),
     ]),
   )
 }
@@ -473,6 +492,23 @@ fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
     Ok(x) => x
     Err(e) => return Err(e)
   }
+  let references : Array[String] = match json_get(v, "references") {
+    Some(json::JsonValue::JArr(items)) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) => out.push(s)
+          _ => ()
+        }
+      }
+      out
+    }
+    _ => []
+  }
+  let ical_reply = match json_opt_str(v, "ical_reply") {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
   Ok(
     mail_core::DraftPayload::{
       draft_id,
@@ -482,6 +518,8 @@ fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
       subject,
       body_text,
       in_reply_to,
+      references,
+      ical_reply,
     },
   )
 }

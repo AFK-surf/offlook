@@ -57,7 +57,7 @@ test "migrate is idempotent on in-memory sqlite" {
     Ok(v) => v
     Err(e) => panic("schema_version failed: " + e.message())
   }
-  assert(ver == 1L)
+  assert(ver == current_schema_version)
   let _ = db.close()
 }
 

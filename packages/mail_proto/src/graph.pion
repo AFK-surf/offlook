@@ -264,6 +264,7 @@ fn graph_parse_message_json(
   }
   let mut in_reply_to : Option[String] = None
   let mut references : Array[String] = []
+  let mut is_bulk = false
   match json::obj_get(doc, "internetMessageHeaders") {
     Some(hv) =>
     match json::as_arr(hv) {
@@ -282,6 +283,9 @@ fn graph_parse_message_json(
           } else if strs::eq_ignore_ascii_case(hname, "References") && hval != "" {
             references = split_message_references(hval)
           }
+          if is_bulk_header(hname, hval) {
+            is_bulk = true
+          }
         }
       }
       None => ()
@@ -289,6 +293,7 @@ fn graph_parse_message_json(
     None => ()
   }
   let attachments : Array[mail_core::Attachment] = []
+  let mut ical_raw : Option[String] = None
   match json::obj_get(doc, "attachments") {
     Some(av) =>
     match json::as_arr(av) {
@@ -314,12 +319,40 @@ fn graph_parse_message_json(
             Some(v) => json::as_bool(v).unwrap_or(false)
             None => false
           }
+          let cid = match json::obj_get(item, "contentId") {
+            Some(v) =>
+            match json::as_str(v) {
+              Some(s) => normalize_header_cid(s)
+              None => None
+            }
+            None => None
+          }
+          if ical_raw is None &&
+          (strs::to_ascii_lower(ctype).starts_with("text/calendar") ||
+            strs::to_ascii_lower(aname).ends_with(".ics")) {
+            match json::obj_get(item, "contentBytes") {
+              Some(cb) =>
+              match json::as_str(cb) {
+                Some(b64) =>
+                match base64::decode_loose(b64) {
+                  Ok(raw_b) => {
+                    let s = raw_b.to_string()
+                    if s.trim() != "" { ical_raw = Some(s) }
+                  }
+                  Err(_) => ()
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
           attachments.push(mail_core::Attachment::{
             id: if aid != "" { aid } else { id + ":att:" + attachments.length().to_string() },
             filename: aname,
             content_type: ctype,
             size_bytes: size,
             inline: is_inline,
+            content_id: cid,
           })
         }
       }
@@ -345,6 +378,8 @@ fn graph_parse_message_json(
     starred,
     attachments,
     invite: None,
+    ical_raw,
+    is_bulk,
   })
 }
 
@@ -567,4 +602,39 @@ pub fn GraphProvider::send_message(
     return Err(ProtoError::Http(resp.status, resp.body.to_string()))
   }
   Ok(SendResult::{ remote_id: draft.draft_id, message_id })
+}
+
+///| Downloads raw attachment bytes from `/me/messages/{id}/attachments/{attId}`.
+pub fn GraphProvider::fetch_attachment(
+  self : GraphProvider,
+  remote_msg_id : String,
+  attachment_id : String,
+) -> Result[Bytes, ProtoError] {
+  let path = "/me/messages/" +
+  url::percent_encode(remote_msg_id, url::EncodeSet::Component) +
+  "/attachments/" +
+  url::percent_encode(attachment_id, url::EncodeSet::Component)
+  let resp = self.graph_request("GET", path, "")?
+  if resp.status == 404 {
+    return Err(ProtoError::NotFound("graph attachment not found: " + attachment_id))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid graph attachment JSON: " + e))
+  }
+  match json::obj_get(doc, "contentBytes") {
+    Some(v) =>
+    match json::as_str(v) {
+      Some(s) =>
+      match base64::decode_loose(s) {
+        Ok(b) => Ok(b)
+        Err(_) => Err(ProtoError::Parse("invalid base64 in graph attachment contentBytes"))
+      }
+      None => Err(ProtoError::Parse("graph attachment contentBytes is not a string"))
+    }
+    None => Err(ProtoError::Parse("graph attachment JSON missing contentBytes"))
+  }
 }

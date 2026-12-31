@@ -1,0 +1,171 @@
+///| Sandboxed HTML email rendering slot powered by Invar `ui::NativeView::site` + `mail_html`.
+///| Serves `/` (sanitized HTML with strict CSP, stripped trackers, dark mode) and `/cid/<encoded>`
+///| (inline attachments from `AttachmentCache` with on-demand provider fetch and traversal guards),
+///| and gates all external navigations through `is_allowed_external_url` -> `hostapi::open_url`.
+
+import "mail_core"
+import "mail_html"
+import "mail_ui"
+import "signals"
+import "strs"
+import "ui"
+import "url"
+import "view"
+
+///| Pure HTTP-like response produced for a `NativeView::site` request (also directly testable).
+#derive(Eq)
+pub struct SiteResponse {
+  pub status : Int
+  pub content_type : String
+  pub body : Bytes
+}
+
+fn site_error(status : Int, msg : String) -> SiteResponse {
+  SiteResponse::{ status, content_type: "text/plain; charset=utf-8", body: msg.to_bytes() }
+}
+
+///| Validates a decoded `cid:` identifier to block path traversal, slashes, control chars, or abuse.
+pub fn validate_cid_segment(cid : String) -> Bool {
+  let n = cid.length()
+  if n == 0 || n > 256 {
+    return false
+  }
+  if cid == "." || cid == ".." || cid.contains("..") {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let b = cid.code_unit_at(i)
+    if b == 47 || b == 92 || b == 0 || b < 32 || b == 127 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Strips query string and fragment from a request path.
+fn strip_path_query(path : String) -> String {
+  let mut end = path.length()
+  let mut i = 0
+  while i < path.length() {
+    let c = path.code_unit_at(i)
+    if c == 63 || c == 35 {
+      end = i
+      break
+    }
+    i = i + 1
+  }
+  path.slice(0, end)
+}
+
+///| Handles a single `NativeView::site` request for an email message (`/` or `/cid/<encoded>`).
+pub fn serve_email_site_request(
+  raw_path : String,
+  msg : mail_core::Message,
+  allow_remote_images : Bool,
+  is_dark : Bool,
+  load_cid : (String, String, String) -> Option[(String, Bytes)],
+) -> SiteResponse {
+  if raw_path.length() == 0 || raw_path.length() > 512 {
+    return site_error(400, "invalid request path length")
+  }
+  let path = strip_path_query(raw_path)
+  if path.contains("..") || path.contains("\\") {
+    return site_error(400, "path traversal rejected")
+  }
+  if path == "/" || path == "/index.html" {
+    let theme = if is_dark { mail_html::ThemeMode::Dark } else { mail_html::ThemeMode::Light }
+    let doc = match msg.body_html {
+      Some(html) if html.trim() != "" => mail_html::render_html_email(html, theme, allow_remote_images)
+      _ => mail_html::render_plain_text(msg.body_text, theme)
+    }
+    return SiteResponse::{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      body: doc.html.to_bytes(),
+    }
+  }
+  if path.starts_with("/cid/") {
+    let encoded = path.slice(5, path.length())
+    let decoded = url::percent_decode_str(encoded)
+    if !validate_cid_segment(decoded) {
+      return site_error(400, "invalid cid segment")
+    }
+    match load_cid(msg.account_id, msg.id, decoded) {
+      Some((ctype, bytes)) => {
+        let safe_ct = if ctype.trim() != "" { ctype.trim() } else { "application/octet-stream" }
+        return SiteResponse::{ status: 200, content_type: safe_ct, body: bytes }
+      }
+      None => return site_error(404, "inline attachment not found")
+    }
+  }
+  site_error(404, "not found")
+}
+
+///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site`.
+///| Mounts once per message and reloads in place on `allow_remote_images` or theme toggle.
+pub fn offlook_html_body_slot(
+  is_dark_fn : () -> Bool,
+  load_cid : (String, String, String) -> Option[(String, Bytes)],
+  on_external_link : (String) -> Unit,
+) -> mail_ui::MessageBodySlot {
+  mail_ui::MessageBodySlot::new(
+    fn(
+      parent : view::View,
+      msg_fn : () -> mail_core::Message,
+      images_allowed : () -> Bool,
+      on_open_link : (String) -> Unit,
+    ) -> Unit {
+      let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+        let msg = signals::untracked(msg_fn)
+        let allow_img = signals::untracked(images_allowed)
+        let dark = signals::untracked(is_dark_fn)
+        let resp = serve_email_site_request(req.path, msg, allow_img, dark, load_cid)
+        reply.head(
+          resp.status,
+          [
+            ("Content-Type", resp.content_type),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+          ],
+        )
+        if resp.body.length() > 0 {
+          reply.chunk(resp.body)
+        }
+        reply.end()
+      }
+      let leave = fn(href : String) -> Unit {
+        if is_allowed_external_url(href) {
+          on_open_link(href)
+          on_external_link(href)
+        }
+      }
+      let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
+      let host = ui::native(parent, nv)
+      let _ = host
+      .fills_across(view::Live::Is(true))
+      .min_height(view::Live::Is(Some(360.0)))
+      .height(view::Live::Is(Some(480.0)))
+
+      // Reload the sandboxed site in place when remote-image permission, theme, or body changes
+      // without tearing down the mounted NativeView.
+      parent.reacts(
+        fn() {
+          let m = msg_fn()
+          let img = images_allowed()
+          let dark = is_dark_fn()
+          let has_html = match m.body_html {
+            Some(h) => h.length()
+            None => 0
+          }
+          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + has_html.to_string()
+        },
+        fn(_key : String) -> Unit {
+          nv.reload(bypass_cache=true)
+        },
+        at_start=false,
+      )
+    },
+  )
+}

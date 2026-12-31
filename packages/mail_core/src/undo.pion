@@ -11,6 +11,8 @@ pub struct DraftPayload {
   pub subject : String
   pub body_text : String
   pub in_reply_to : Option[String]
+  pub references : Array[String]
+  pub ical_reply : Option[String]
 }
 
 #derive(Eq)

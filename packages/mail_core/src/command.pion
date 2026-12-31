@@ -49,6 +49,7 @@ pub enum AppCommand {
   QueueSend(DraftPayload)
   TriggerUndo(Option[Int64])
   RespondInvite(String, String, RsvpStatus)
+  SetAccountMuted(String, Bool)
 }
 
 #derive(Eq)

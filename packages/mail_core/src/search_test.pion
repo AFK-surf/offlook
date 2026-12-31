@@ -23,6 +23,7 @@ test "matches_message filters by sender, recipient, flags, account, and CJK term
     content_type: "application/pdf",
     size_bytes: 512L,
     inline: false,
+    content_id: None,
   }
   let msg = Message::{
     id: "m1",
@@ -42,6 +43,8 @@ test "matches_message filters by sender, recipient, flags, account, and CJK term
     starred: false,
     attachments: [att],
     invite: None,
+    ical_raw: None,
+    is_bulk: false,
   }
   assert_eq(
     matches_message(
@@ -74,6 +77,8 @@ test "matches_thread filters ThreadSummary" {
     starred: false,
     attachments: [],
     invite: None,
+    ical_raw: None,
+    is_bulk: false,
   }
   let threads = build_threads([msg])
   assert_eq(threads.length(), 1)

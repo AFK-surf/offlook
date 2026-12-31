@@ -589,6 +589,8 @@ test "smtp wire-level unified MIME (Date + <=998B lines), dot-stuffing, and enve
       subject: "统一 MIME 与 Date 校验",
       body_text: long_sb.to_string(),
       in_reply_to: Some("<imap-10@example.org>"),
+      references: [],
+      ical_reply: None,
     }
 
     test_res = (fn() -> Result[Unit, String] {
@@ -722,6 +724,8 @@ test "smtp real TLS 1.3 STARTTLS loopback handshake (trusted CA succeeds, untrus
       subject: "STARTTLS Encrypted",
       body_text: "Sent over real TLS 1.3 STARTTLS!",
       in_reply_to: None,
+      references: [],
+      ical_reply: None,
     }
 
     test_res = (fn() -> Result[Unit, String] {

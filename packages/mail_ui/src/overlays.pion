@@ -224,6 +224,8 @@ fn submit_compose(state : MailUiState) -> Unit {
     subject: if subj == "" { "（无主题）" } else { subj },
     body_text: body,
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   state.record_pending_send(draft, "", false)
   state.compose_to_field.set("")
@@ -967,6 +969,27 @@ fn show_manage_accounts_modal(state : MailUiState) -> Unit {
                 at_once=true,
                 contents=true,
               )
+
+              let _ = row.box(fn(mute_box : view::View) -> Unit {
+                let _ = mute_box
+                .row(view::Live::Is(true))
+                .shrink(view::Live::Is(0.0))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(desktop_tokens::sp_6)
+                let _ = desktop_ui::Label(
+                  mute_box,
+                  text=fn() { if acct_sig.get().muted { "已静音" } else { "通知" } },
+                  style=desktop_tokens::TextStyle::Footnote,
+                  ink=desktop_ui::Ink::Secondary,
+                  lines=desktop_ui::Lines::NoCut,
+                )
+                let _ = desktop_ui::Switch(
+                  mute_box,
+                  label=fn() { "账号通知 \{a_email}" },
+                  on=fn() { !acct_sig.get().muted },
+                  on_change=fn(notify_on : Bool) { state.set_account_muted(aid, !notify_on) },
+                )
+              })
 
               let _ = desktop_ui::Button(
                 row,

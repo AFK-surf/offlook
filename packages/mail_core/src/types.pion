@@ -41,6 +41,7 @@ pub struct Attachment {
   pub content_type : String
   pub size_bytes : Int64
   pub inline : Bool
+  pub content_id : Option[String]
 }
 
 #derive(Eq)
@@ -84,6 +85,7 @@ pub struct Account {
   pub provider : ProviderKind
   pub cursor : Option[SyncCursor]
   pub status : SyncStatus
+  pub muted : Bool
 }
 
 #derive(Eq)
@@ -105,6 +107,8 @@ pub struct Message {
   pub starred : Bool
   pub attachments : Array[Attachment]
   pub invite : Option[CalendarInvite]
+  pub ical_raw : Option[String]
+  pub is_bulk : Bool
 }
 
 #derive(Eq)

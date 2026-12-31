@@ -80,5 +80,26 @@ pub fn main(world : World) -> Int {
     return 1
   }
   io_println(world, "OK: \{onboard_path}")
+
+  // 4. Manage accounts modal with per-account mute switch (light mode)
+  let manage_path = "\{out_dir}/offlook-manage-accounts-light.png"
+  let ok_manage = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.open_manage_accounts()
+    },
+    path=manage_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+  )
+  if !ok_manage {
+    io_println(world, "FAIL: failed to render \{manage_path}")
+    return 1
+  }
+  io_println(world, "OK: \{manage_path}")
   0
 }

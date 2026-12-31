@@ -7,7 +7,7 @@ param(
     [switch]$Test
 )
 
-# Builds Mail (pure Pion + Invar) into out\<Configuration>\mail.exe.
+# Builds Offlook (pure Pion + Invar) into out\<Configuration>\offlook.exe and out\build\Offlook-win.zip.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $appPkg = Join-Path $root "cmd\mail_app"
@@ -135,7 +135,10 @@ if ($LASTEXITCODE -ne 0) { throw "failed to build CC wrapper" }
 & $ClangBin -O2 -DIS_CXX $wrapSrc -o $cxxWrap
 if ($LASTEXITCODE -ne 0) { throw "failed to build CXX wrapper" }
 
-$exeOut = Join-Path $outDir "mail.exe"
+$exeOut = Join-Path $outDir "offlook.exe"
+$buildDir = Join-Path $root "out\build"
+New-Item -ItemType Directory -Force $buildDir | Out-Null
+$zipOut = Join-Path $buildDir "Offlook-win.zip"
 $cmdFile = Join-Path $root "out\build-$Configuration.cmd"
 $buildLog = Join-Path $root "out\build-$Configuration.log"
 $relFlag = if ($Configuration -eq "Release") { "--release" } else { "" }
@@ -144,6 +147,8 @@ $testLine = if ($Test) {
     @"
 @"$Pionc" test . >> "$buildLog" 2>&1
 @if errorlevel 1 exit /b %ERRORLEVEL%
+@"$Pionc" test cmd\mail_app >> "$buildLog" 2>&1
+@if errorlevel 1 exit /b %ERRORLEVEL%
 "@
 } else { "" }
 @"
@@ -151,6 +156,7 @@ $testLine = if ($Test) {
 @set "CC=$ccWrap"
 @set "CXX=$cxxWrap"
 @set "PION_WIN_ABI=msvc"
+@set "INVAR_APP_ID=surf.afk.offlook"
 $icfLine
 $qbeLine
 @cd /d "$root"
@@ -170,5 +176,8 @@ if ($p.ExitCode -ne 0) {
     }
     throw "build failed (exit $($p.ExitCode)); full log in $buildLog"
 }
+if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+Compress-Archive -Path $exeOut -DestinationPath $zipOut -Force
 $size = (Get-Item $exeOut).Length
-Write-Host "build.ps1: $exeOut ($size bytes)"
+$zipSize = (Get-Item $zipOut).Length
+Write-Host "build.ps1: $exeOut ($size bytes), $zipOut ($zipSize bytes)"

@@ -390,6 +390,8 @@ test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, mo
         subject: "Re: Quarterly Planning 评审",
         body_text: "Looks good — ship it!",
         in_reply_to: Some("<g1@example.org>"),
+        references: [],
+        ical_reply: None,
       }
       let sent = match provider.send_message(draft) {
         Ok(r) => r

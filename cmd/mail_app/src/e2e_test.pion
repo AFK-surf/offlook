@@ -1,0 +1,801 @@
+///| End-to-end anti-fake-green integration test for Offlook `cmd/mail_app`:
+///| Uses real `127.0.0.1:0` loopback protocol stubs (OAuth2 + Gmail REST + IMAP4rev1 + SMTP),
+///| isolated temp SQLite WAL `MailStore` + `AttachmentCache` + `KeyringStore::file`, and
+///| production `AppBackend` + `serve_email_site_request` + `NoticeSink`.
+
+import "base64"
+import "fs_ops"
+import "json"
+import "mail_core"
+import "mail_proto"
+import "mail_ui"
+import "strs"
+
+fn e2e_hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    sb.write_string(digits.slice((v >> 4) & 0x0F, ((v >> 4) & 0x0F) + 1))
+    sb.write_string(digits.slice(v & 0x0F, (v & 0x0F) + 1))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn e2e_temp_dir(prefix : String) -> String {
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => e2e_hex(b)
+    Err(e) => panic("random_bytes failed: " + e.message())
+  }
+  let dir = ".offlook_e2e_" + prefix + "_" + rnd
+  match fs_ops::mkdir_p(dir, mode=448) {
+    Ok(_) => dir
+    Err(e) => panic("mkdir_p failed: " + e.message())
+  }
+}
+
+fn e2e_cleanup(dir : String) -> Unit {
+  let _ = fs_ops::remove(dir, recursive=true)
+}
+
+fn e2e_write_all(w : World, fd : Int, data : String) -> Unit {
+  let n = data.length()
+  let mut off = 0
+  while off < n {
+    let slice = if off == 0 { data } else { data.slice(off, n) }
+    let wrote = tcp_write(w, fd, slice)
+    if wrote <= 0 {
+      break
+    }
+    off = off + wrote
+  }
+}
+
+fn e2e_stop_listener(w : World, port : Int, stop : AtomicInt) -> Unit {
+  stop.store(1)
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  if fd >= 0 {
+    let _ = tcp_close(w, fd)
+  }
+}
+
+fn e2e_http_reply(w : World, fd : Int, status : Int, body : String) -> Unit {
+  let reason = if status == 200 {
+    "OK"
+  } else if status == 401 {
+    "Unauthorized"
+  } else if status == 404 {
+    "Not Found"
+  } else {
+    "Error"
+  }
+  let resp = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\n" +
+  "Content-Type: application/json\r\n" +
+  "Content-Length: " + body.to_bytes().length().to_string() + "\r\n" +
+  "Connection: close\r\n\r\n" + body
+  e2e_write_all(w, fd, resp)
+}
+
+fn e2e_read_http_req(w : World, fd : Int) -> (String, String, String) {
+  let mut raw = ""
+  let mut hdr_end = -1
+  while hdr_end < 0 {
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk.length() == 0 {
+      break
+    }
+    raw = raw + chunk
+    hdr_end = raw.index_of("\r\n\r\n")
+  }
+  if hdr_end < 0 {
+    return ("", "", "")
+  }
+  let head = raw.slice(0, hdr_end)
+  let mut body = raw.slice(hdr_end + 4, raw.length())
+  let mut cl = 0
+  for line in strs::lines(head) {
+    let lower = strs::to_ascii_lower(line)
+    if lower.starts_with("content-length:") {
+      cl = strs::parse_int(line.slice(15, line.length()).trim(), 10).unwrap_or(0)
+    }
+  }
+  while body.to_bytes().length() < cl {
+    let chunk = tcp_read(w, fd, 8192)
+    if chunk.length() == 0 {
+      break
+    }
+    body = body + chunk
+  }
+  let first_end = head.index_of("\r\n")
+  let req_line = if first_end >= 0 { head.slice(0, first_end) } else { head }
+  let parts = strs::fields(req_line)
+  let method = if parts.length() >= 1 { parts[0] } else { "" }
+  let path = if parts.length() >= 2 { parts[1] } else { "" }
+  (method, path, body)
+}
+
+struct StubLineBuf {
+  fd : Int
+  mut buf : String
+}
+
+fn StubLineBuf::read_line(self : StubLineBuf, w : World) -> Option[String] {
+  while true {
+    let nl = self.buf.index_of("\n")
+    if nl >= 0 {
+      let end = if nl > 0 && self.buf.code_unit_at(nl - 1) == 13 { nl - 1 } else { nl }
+      let line = self.buf.slice(0, end)
+      self.buf = self.buf.slice(nl + 1, self.buf.length())
+      return Some(line)
+    }
+    let chunk = tcp_read(w, self.fd, 8192)
+    if chunk.length() == 0 {
+      return None
+    }
+    self.buf = self.buf + chunk
+  }
+  None
+}
+
+fn b64url(s : String) -> String {
+  base64::url_encode_no_pad(s.to_bytes())
+}
+
+test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS RSVP, notifications, undo, search, and account removal" (w : World) {
+  let root_dir = e2e_temp_dir("full")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  // Sample inline PNG bytes (real PNG magic header + payload)
+  let inline_png_bytes = "\x89PNG\r\n\x1a\nOFFLOOK_INLINE_CID_OK".to_bytes()
+  let inline_png_b64url = base64::url_encode_no_pad(inline_png_bytes)
+
+  let sample_ics =
+  "BEGIN:VCALENDAR\r\n" +
+  "VERSION:2.0\r\n" +
+  "PRODID:-//Northstar//Cal//EN\r\n" +
+  "METHOD:REQUEST\r\n" +
+  "BEGIN:VEVENT\r\n" +
+  "UID:e2e-invite-001@example.com\r\n" +
+  "DTSTART:20270115T100000Z\r\n" +
+  "DTEND:20270115T110000Z\r\n" +
+  "SUMMARY:Q1 架构评审 / Roadmap Review\r\n" +
+  "LOCATION:Room 4B\r\n" +
+  "ORGANIZER;CN=Maya:mailto:maya@example.org\r\n" +
+  "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:lin@example.com\r\n" +
+  "END:VEVENT\r\n" +
+  "END:VCALENDAR\r\n"
+
+  let sample_html =
+  "<html><body><p>请查收架构图与日程邀请。</p>" +
+  "<img src=\"cid:hero-logo@example.com\" alt=\"Hero\">" +
+  "<img src=\"https://tracker.example.net/pixel.gif\" width=\"1\" height=\"1\">" +
+  "<a href=\"https://example.com/spec\">查看文档</a></body></html>"
+
+  // Shared stub state across threads (all Send via AtomicInt / Mutex[Array[String]])
+  let gmail_phase = AtomicInt::new(0)
+  let gmail_archive_calls = AtomicInt::new(0)
+  let gmail_sent_raws : Mutex[Array[String]] = Mutex::new([])
+
+  let imap_phase = AtomicInt::new(0)
+  let imap_archive_calls = AtomicInt::new(0)
+  let smtp_received : Mutex[Array[String]] = Mutex::new([])
+
+  // Start 3 real loopback listeners on 127.0.0.1:0:
+  // 1) HTTP stub (OAuth2 token + Google UserInfo + Gmail REST API)
+  // 2) IMAP4rev1 stub
+  // 3) SMTP stub
+  let http_ln = tcp_listen(w, "127.0.0.1", 0)
+  let http_port = tcp_local_port(w, http_ln)
+  assert(http_ln >= 0 && http_port > 0, "http listen failed")
+  let imap_ln = tcp_listen(w, "127.0.0.1", 0)
+  let imap_port = tcp_local_port(w, imap_ln)
+  assert(imap_ln >= 0 && imap_port > 0, "imap listen failed")
+  let smtp_ln = tcp_listen(w, "127.0.0.1", 0)
+  let smtp_port = tcp_local_port(w, smtp_ln)
+  assert(smtp_ln >= 0 && smtp_port > 0, "smtp listen failed")
+
+  let stop_http = AtomicInt::new(0)
+  let stop_imap = AtomicInt::new(0)
+  let stop_smtp = AtomicInt::new(0)
+
+  let mut test_err : Option[String] = None
+
+  scope(w, fn(sc : Scope) -> Unit {
+    // 1. OAuth2 + Google Profile + Gmail REST stub
+    spawn(sc, fn() -> Unit {
+      while stop_http.load() == 0 {
+        let fd = tcp_accept(w, http_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_http.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let (method, path, body) = e2e_read_http_req(w, fd)
+        if method == "POST" && path == "/oauth/token" {
+          e2e_http_reply(
+            w,
+            fd,
+            200,
+            "{\"access_token\":\"gmail-access-001\",\"refresh_token\":\"gmail-refresh-001\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"gmail.modify\"}",
+          )
+        } else if method == "GET" && path == "/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"lin@example.com\",\"name\":\"Lin Chen\"}")
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages?") {
+          // Initial sync returns 2 messages: gm-1 (HTML+cid+tracker+ICS) and gm-2 (List-Unsubscribe bulk)
+          e2e_http_reply(
+            w,
+            fd,
+            200,
+            "{\"messages\":[{\"id\":\"gm-1\"},{\"id\":\"gm-2\"}],\"historyId\":\"100\"}",
+          )
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/history?") {
+          if gmail_phase.load() == 0 {
+            e2e_http_reply(w, fd, 200, "{\"historyId\":\"100\",\"history\":[]}")
+          } else {
+            // Incremental sync returns 1 normal unread inbox msg (gm-3) + 1 bulk msg (gm-4)
+            e2e_http_reply(
+              w,
+              fd,
+              200,
+              "{\"historyId\":\"200\",\"history\":[{\"messagesAdded\":[{\"message\":{\"id\":\"gm-3\"}},{\"message\":{\"id\":\"gm-4\"}}]}]}",
+            )
+          }
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-1/attachments/att-cid-1") {
+          e2e_http_reply(w, fd, 200, "{\"size\":32,\"data\":\"" + inline_png_b64url + "\"}")
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-1?") {
+          let msg_json = "{\"id\":\"gm-1\",\"historyId\":\"100\",\"internalDate\":\"1798761600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"multipart/mixed\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Maya <maya@example.org>\"}," +
+          "{\"name\":\"To\",\"value\":\"Lin Chen <lin@example.com>\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Q1 架构评审 / Roadmap Review\"}," +
+          "{\"name\":\"Message-ID\",\"value\":\"<gm-1@example.org>\"}" +
+          "],\"parts\":[" +
+          "{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"" + b64url("请查收 Q1 架构评审文档与日程邀请。") + "\"}}," +
+          "{\"mimeType\":\"text/html\",\"body\":{\"data\":\"" + b64url(sample_html) + "\"}}," +
+          "{\"mimeType\":\"image/png\",\"filename\":\"hero.png\",\"headers\":[{\"name\":\"Content-ID\",\"value\":\"<hero-logo@example.com>\"},{\"name\":\"Content-Disposition\",\"value\":\"inline\"}],\"body\":{\"attachmentId\":\"att-cid-1\",\"size\":32}}," +
+          "{\"mimeType\":\"text/calendar\",\"filename\":\"invite.ics\",\"body\":{\"data\":\"" + b64url(sample_ics) + "\"}}" +
+          "]}}"
+          e2e_http_reply(w, fd, 200, msg_json)
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-2?") {
+          let msg_json = "{\"id\":\"gm-2\",\"historyId\":\"100\",\"internalDate\":\"1798761500000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Digest <news@example.net>\"}," +
+          "{\"name\":\"To\",\"value\":\"lin@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Weekly Digest\"}," +
+          "{\"name\":\"List-Unsubscribe\",\"value\":\"<mailto:unsub@example.net>\"}," +
+          "{\"name\":\"Message-ID\",\"value\":\"<gm-2@example.net>\"}" +
+          "],\"body\":{\"data\":\"" + b64url("Bulk newsletter digest.") + "\"}}}"
+          e2e_http_reply(w, fd, 200, msg_json)
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-3?") {
+          let msg_json = "{\"id\":\"gm-3\",\"historyId\":\"200\",\"internalDate\":\"1798762000000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Alex <alex@example.org>\"}," +
+          "{\"name\":\"To\",\"value\":\"lin@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"紧急：合同终稿确认\"}," +
+          "{\"name\":\"Message-ID\",\"value\":\"<gm-3@example.org>\"}" +
+          "],\"body\":{\"data\":\"" + b64url("请在今天下班前确认最终版本。") + "\"}}}"
+          e2e_http_reply(w, fd, 200, msg_json)
+        } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-4?") {
+          let msg_json = "{\"id\":\"gm-4\",\"historyId\":\"200\",\"internalDate\":\"1798762100000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Promo <promo@example.net>\"}," +
+          "{\"name\":\"To\",\"value\":\"lin@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"促销周报\"}," +
+          "{\"name\":\"List-Unsubscribe\",\"value\":\"<https://example.net/unsub>\"}," +
+          "{\"name\":\"Message-ID\",\"value\":\"<gm-4@example.net>\"}" +
+          "],\"body\":{\"data\":\"" + b64url("Auto bulk promo mail.") + "\"}}}"
+          e2e_http_reply(w, fd, 200, msg_json)
+        } else if method == "POST" && path == "/gmail/v1/users/me/messages/send" {
+          // Decode raw base64url MIME and record it
+          let decoded = match json::parse(body) {
+            Ok(doc) =>
+            match json::obj_get(doc, "raw") {
+              Some(rv) =>
+              match json::as_str(rv) {
+                Some(b64) => base64::url_decode_no_pad(b64).unwrap_or(Bytes::new(0)).to_string()
+                None => body
+              }
+              None => body
+            }
+            Err(_) => body
+          }
+          gmail_sent_raws.with_lock(fn(xs : Array[String]) -> Unit { xs.push(decoded) })
+          e2e_http_reply(w, fd, 200, "{\"id\":\"sent-gm-99\"}")
+        } else if method == "POST" && path.contains("/modify") {
+          if body.contains("\"INBOX\"") {
+            let _ = gmail_archive_calls.fetch_add(1)
+          }
+          e2e_http_reply(w, fd, 200, "{}")
+        } else {
+          e2e_http_reply(w, fd, 404, "{\"error\":\"not found\"}")
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    // 2. IMAP4rev1 loopback stub
+    spawn(sc, fn() -> Unit {
+      let msg1_raw =
+      "From: Sam <sam@example.net>\r\n" +
+      "To: ops@example.com\r\n" +
+      "Subject: IMAP Initial Note\r\n" +
+      "Message-ID: <imap-1@example.net>\r\n" +
+      "Date: Wed, 01 Jan 2027 08:00:00 +0000\r\n\r\n" +
+      "Initial IMAP body.\r\n"
+      let msg2_raw =
+      "From: Bot <bot@example.net>\r\n" +
+      "To: ops@example.com\r\n" +
+      "Subject: Muted Account Alert\r\n" +
+      "Message-ID: <imap-2@example.net>\r\n" +
+      "Date: Wed, 01 Jan 2027 09:00:00 +0000\r\n\r\n" +
+      "Should stay silent when account is muted.\r\n"
+      while stop_imap.load() == 0 {
+        let fd = tcp_accept(w, imap_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_imap.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let reader = StubLineBuf::{ fd, buf: "" }
+        e2e_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Offlook Stub IMAP\r\n")
+        while true {
+          let line = match reader.read_line(w) {
+            Some(l) => l
+            None => break
+          }
+          let sp = line.index_of(" ")
+          if sp < 0 {
+            continue
+          }
+          let tag = line.slice(0, sp)
+          let rest = line.slice(sp + 1, line.length())
+          let up = strs::to_ascii_upper(rest)
+          if up.starts_with("LOGIN ") {
+            if rest.contains("\"secret-ok\"") {
+              e2e_write_all(w, fd, tag + " OK LOGIN completed\r\n")
+            } else {
+              e2e_write_all(w, fd, tag + " NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")
+            }
+          } else if up.starts_with("SELECT ") {
+            e2e_write_all(w, fd, "* OK [UIDVALIDITY 777] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n")
+          } else if up.starts_with("UID SEARCH ") {
+            if imap_phase.load() == 0 {
+              if up.contains("UID 2:") {
+                e2e_write_all(w, fd, "* SEARCH\r\n" + tag + " OK SEARCH completed\r\n")
+              } else {
+                e2e_write_all(w, fd, "* SEARCH 1\r\n" + tag + " OK SEARCH completed\r\n")
+              }
+            } else {
+              if up.contains("UID 2:") {
+                e2e_write_all(w, fd, "* SEARCH 2\r\n" + tag + " OK SEARCH completed\r\n")
+              } else {
+                e2e_write_all(w, fd, "* SEARCH 1 2\r\n" + tag + " OK SEARCH completed\r\n")
+              }
+            }
+          } else if up.starts_with("UID FETCH ") {
+            if rest.contains(" 1 ") {
+              e2e_write_all(
+                w,
+                fd,
+                "* 1 FETCH (UID 1 FLAGS () BODY[] {" +
+                msg1_raw.to_bytes().length().to_string() +
+                "}\r\n" +
+                msg1_raw +
+                ")\r\n" +
+                tag +
+                " OK FETCH completed\r\n",
+              )
+            } else {
+              e2e_write_all(
+                w,
+                fd,
+                "* 2 FETCH (UID 2 FLAGS () BODY[] {" +
+                msg2_raw.to_bytes().length().to_string() +
+                "}\r\n" +
+                msg2_raw +
+                ")\r\n" +
+                tag +
+                " OK FETCH completed\r\n",
+              )
+            }
+          } else if up.starts_with("UID MOVE ") {
+            let _ = imap_archive_calls.fetch_add(1)
+            e2e_write_all(w, fd, tag + " OK MOVE completed\r\n")
+          } else if up.starts_with("UID STORE ") {
+            e2e_write_all(w, fd, tag + " OK STORE completed\r\n")
+          } else if up.starts_with("LOGOUT") {
+            e2e_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT completed\r\n")
+            break
+          } else {
+            e2e_write_all(w, fd, tag + " OK\r\n")
+          }
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    // 3. SMTP loopback stub
+    spawn(sc, fn() -> Unit {
+      while stop_smtp.load() == 0 {
+        let fd = tcp_accept(w, smtp_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_smtp.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let reader = StubLineBuf::{ fd, buf: "" }
+        e2e_write_all(w, fd, "220 offlook.local ESMTP\r\n")
+        let mut in_data = false
+        let data_sb = StringBuilder::new()
+        while true {
+          let line = match reader.read_line(w) {
+            Some(l) => l
+            None => break
+          }
+          if in_data {
+            if line == "." {
+              in_data = false
+              let msg_str = data_sb.to_string()
+              smtp_received.with_lock(fn(xs : Array[String]) -> Unit { xs.push(msg_str) })
+              e2e_write_all(w, fd, "250 2.0.0 OK queued\r\n")
+            } else {
+              data_sb.write_string(line)
+              data_sb.write_string("\r\n")
+            }
+            continue
+          }
+          let up = strs::to_ascii_upper(line)
+          if up.starts_with("EHLO") {
+            e2e_write_all(w, fd, "250-offlook.local\r\n250 AUTH PLAIN\r\n")
+          } else if up.starts_with("AUTH ") {
+            e2e_write_all(w, fd, "235 2.7.0 Authentication successful\r\n")
+          } else if up.starts_with("MAIL FROM") || up.starts_with("RCPT TO") {
+            e2e_write_all(w, fd, "250 2.1.0 OK\r\n")
+          } else if up == "DATA" {
+            in_data = true
+            e2e_write_all(w, fd, "354 End data with <CR><LF>.<CR><LF>\r\n")
+          } else if up == "QUIT" {
+            e2e_write_all(w, fd, "221 Bye\r\n")
+            break
+          } else {
+            e2e_write_all(w, fd, "250 OK\r\n")
+          }
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    // Main E2E verification body
+    let run_e2e = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+
+      // Step 1: 0-account initial state (no fake demo data!)
+      let snap0 = backend.snapshot(1000L)
+      if !snap0.accounts.is_empty() || !snap0.threads.is_empty() {
+        return Err("expected 0 accounts and 0 threads on fresh start")
+      }
+
+      // Step 2: IMAP bind with wrong password MUST be rejected by real verify_connection()
+      let imap_addr = "127.0.0.1:" + imap_port.to_string()
+      let smtp_addr = "127.0.0.1:" + smtp_port.to_string()
+      match backend.bind_imap_account(
+        "ops@example.com",
+        "wrong-pass",
+        imap_addr,
+        smtp_addr,
+        1100L,
+        emit,
+        tls_override=Some(mail_proto::TlsMode::Plain),
+      ) {
+        Ok(_) => return Err("wrong IMAP password should have been rejected")
+        Err(_) => ()
+      }
+      if !backend.snapshot(1150L).accounts.is_empty() {
+        return Err("failed IMAP bind must not persist account")
+      }
+
+      // Step 3: IMAP bind with valid password succeeds + initial sync
+      let imap_acc = backend.bind_imap_account(
+        "ops@example.com",
+        "secret-ok",
+        imap_addr,
+        smtp_addr,
+        1200L,
+        emit,
+        tls_override=Some(mail_proto::TlsMode::Plain),
+      )?
+
+      // Step 4: OAuth Gmail bind (real exchange_code + fetch_google_profile + initial sync)
+      let http_base = "http://127.0.0.1:" + http_port.to_string()
+      let gmail_acc = backend.bind_oauth_account(
+        .Gmail,
+        "test-client-id",
+        "http://127.0.0.1/callback",
+        "auth-code-123",
+        "pkce-verifier-123456789012345678901234567890",
+        1300L,
+        emit,
+        token_endpoint_override=http_base + "/oauth/token",
+        profile_base_override=http_base,
+        api_base_override=http_base,
+      )?
+      if gmail_acc.email != "lin@example.com" {
+        return Err("unexpected gmail profile email: " + gmail_acc.email)
+      }
+
+      // Assert 0 notifications fired during initial syncs!
+      if !notifier.shown.is_empty() {
+        return Err("initial sync must fire 0 notifications, got " + notifier.shown.length().to_string())
+      }
+
+      // Assert `.ics` calendar invite was hydrated into Message.invite
+      let gm1 = match backend.store.get_message("gm-1", account_id=Some(gmail_acc.id)) {
+        Ok(Some(m)) => m
+        _ => return Err("missing gm-1 after initial sync")
+      }
+      if gm1.invite is None {
+        return Err("expected gm-1.invite to be parsed from text/calendar")
+      }
+      let gm2 = match backend.store.get_message("gm-2", account_id=Some(gmail_acc.id)) {
+        Ok(Some(m)) => m
+        _ => return Err("missing gm-2 after initial sync")
+      }
+      if !gm2.is_bulk {
+        return Err("expected gm-2.is_bulk == true for List-Unsubscribe header")
+      }
+
+      // Step 5: Mute IMAP account, then run incremental sync delivering:
+      // - gm-3: normal unread inbox on unmuted Gmail -> MUST notify
+      // - gm-4: List-Unsubscribe bulk on unmuted Gmail -> MUST NOT notify
+      // - imap-2: normal unread inbox on muted IMAP -> MUST NOT notify
+      backend.handle_command(.SetAccountMuted(imap_acc.id, true), 1400L, emit)
+      gmail_phase.store(1)
+      imap_phase.store(1)
+      backend.handle_command(.SyncNow(None), 2000L, emit)
+
+      if notifier.shown.length() != 1 {
+        return Err("expected EXACTLY 1 incremental notification, got " + notifier.shown.length().to_string())
+      }
+      let shown_notice = notifier.shown[0]
+      if shown_notice.channel != "Offlook" || !shown_notice.body.contains("合同终稿确认") {
+        return Err("unexpected notification payload: " + shown_notice.body)
+      }
+
+      // Simulate tapping the notification -> opens thread; marking read -> cancels notification!
+      notifier.simulate_open(shown_notice.opens)
+      if !backend.poll_notification_open(2100L, emit) {
+        return Err("poll_notification_open returned false")
+      }
+      if backend.selected_thread_id != Some(shown_notice.opens) {
+        return Err("notification open did not select target thread")
+      }
+      backend.handle_command(.SetRead([shown_notice.opens], true), 2200L, emit)
+      if !notifier.cancelled.contains(shown_notice.opens) {
+        return Err("marking thread read did not cancel notification")
+      }
+
+      // Step 6: HTML sandbox (`/` + `/cid/<cid>` + path traversal + external link allowlist)
+      let load_cid = fn(aid : String, mid : String, cid : String) -> Option[(String, Bytes)] {
+        backend.load_inline_cid(aid, mid, cid, 2300L)
+      }
+      let html_resp = serve_email_site_request("/", gm1, false, false, load_cid)
+      if html_resp.status != 200 {
+        return Err("HTML site / returned status " + html_resp.status.to_string())
+      }
+      let rendered_html = html_resp.body.to_string()
+      if rendered_html.contains("tracker.example.net") {
+        return Err("1x1 tracking pixel was not stripped from rendered HTML")
+      }
+      if !rendered_html.contains("Content-Security-Policy") {
+        return Err("missing strict CSP meta tag in rendered HTML")
+      }
+      let cid_resp = serve_email_site_request("/cid/hero-logo%40example.com", gm1, false, false, load_cid)
+      if cid_resp.status != 200 || cid_resp.body != inline_png_bytes {
+        return Err("cid inline image response mismatch (status " + cid_resp.status.to_string() + ")")
+      }
+      let trav_resp = serve_email_site_request("/cid/..%2Fsecret", gm1, false, false, load_cid)
+      if trav_resp.status != 400 {
+        return Err("path traversal /cid/..%2Fsecret must return 400")
+      }
+      if is_allowed_external_url("javascript:alert(1)") ||
+      is_allowed_external_url("file:///etc/passwd") ||
+      is_allowed_external_url("data:text/html,hi") {
+        return Err("dangerous external URL scheme was not rejected")
+      }
+      if !is_allowed_external_url("https://example.com/spec") ||
+      !is_allowed_external_url("mailto:maya@example.org") {
+        return Err("valid https/mailto URL was rejected")
+      }
+
+      // Step 7: Calendar RSVP `Accepted` -> server receives real RFC 5545 METHOD:REPLY
+      backend.handle_command(.RespondInvite("gm-1", "e2e-invite-001@example.com", .Accepted), 2500L, emit)
+      let mut rsvp_ok = false
+      gmail_sent_raws.with_lock(fn(xs : Array[String]) -> Unit {
+        for raw in xs {
+          if raw.contains("text/calendar") && raw.contains("method=REPLY") {
+            rsvp_ok = true
+          }
+        }
+      })
+      if !rsvp_ok {
+        return Err("RSVP Accepted did not deliver RFC 5545 text/calendar method=REPLY to server")
+      }
+
+      // Step 8: Full-text search (CJK + English)
+      backend.handle_command(.SetSearch("架构评审"), 2600L, emit)
+      let snap_zh = backend.snapshot(2600L)
+      if snap_zh.threads.length() != 1 || !snap_zh.threads[0].subject.contains("架构评审") {
+        return Err("CJK FTS search failed")
+      }
+      backend.handle_command(.SetSearch("Roadmap"), 2650L, emit)
+      let snap_en = backend.snapshot(2650L)
+      if snap_en.threads.length() != 1 || !snap_en.threads[0].subject.contains("Roadmap") {
+        return Err("English FTS search failed")
+      }
+      backend.handle_command(.SetSearch(""), 2700L, emit)
+
+      // Step 9: 5s undo-send cancels before expiry, second send commits after 5s to SMTP stub
+      let draft_cancel = mail_core::DraftPayload::{
+        draft_id: "e2e-draft-cancel",
+        account_id: imap_acc.id,
+        to: [mail_core::Address::new("Sam", "sam@example.net")],
+        cc: [],
+        subject: "Cancel Me",
+        body_text: "Should be cancelled within 5s",
+        in_reply_to: None,
+        references: [],
+        ical_reply: None,
+      }
+      events.clear()
+      backend.handle_command(.QueueSend(draft_cancel), 10000L, emit)
+      backend.handle_command(.TriggerUndo(None), 12000L, emit)
+      backend.tick(16000L, emit)
+      let mut got_cancelled = false
+      for ev in events {
+        if ev == .SendCancelled("e2e-draft-cancel") {
+          got_cancelled = true
+        }
+      }
+      if !got_cancelled {
+        return Err("expected SendCancelled for draft cancelled within 5s")
+      }
+      let mut smtp_count = 0
+      smtp_received.with_lock(fn(xs : Array[String]) -> Unit { smtp_count = xs.length() })
+      if smtp_count != 0 {
+        return Err("cancelled draft must not be sent to SMTP stub")
+      }
+
+      let draft_commit = mail_core::DraftPayload::{
+        draft_id: "e2e-draft-commit",
+        account_id: imap_acc.id,
+        to: [mail_core::Address::new("Sam", "sam@example.net")],
+        cc: [],
+        subject: "Commit Me",
+        body_text: "Delivered after 5s undo window",
+        in_reply_to: None,
+        references: [],
+        ical_reply: None,
+      }
+      events.clear()
+      backend.handle_command(.QueueSend(draft_commit), 17000L, emit)
+      backend.tick(23000L, emit)
+      let mut got_committed = false
+      for ev in events {
+        if ev == .SendCommitted("e2e-draft-commit") {
+          got_committed = true
+        }
+      }
+      if !got_committed {
+        return Err("expected SendCommitted after 5s window")
+      }
+      smtp_received.with_lock(fn(xs : Array[String]) -> Unit { smtp_count = xs.length() })
+      if smtp_count != 1 {
+        return Err("expected SMTP stub to receive exactly 1 message, got " + smtp_count.to_string())
+      }
+
+      // Step 10: Archive + undo within 5s restores locally without touching remote server!
+      let gm1_tid = match backend.store.get_message_thread_id(gmail_acc.id, "gm-1") {
+        Ok(Some(t)) => t
+        _ => return Err("missing gm-1 thread_id")
+      }
+      backend.handle_command(.ArchiveThreads([gm1_tid]), 30000L, emit)
+      backend.handle_command(.TriggerUndo(None), 32000L, emit)
+      backend.tick(40000L, emit)
+      let restored_gm1 = match backend.store.get_message("gm-1", account_id=Some(gmail_acc.id)) {
+        Ok(Some(m)) => m
+        _ => return Err("gm-1 disappeared after undo archive")
+      }
+      if restored_gm1.folder != .Inbox {
+        return Err("gm-1 not restored to Inbox after undo archive")
+      }
+      if gmail_archive_calls.load() != 0 {
+        return Err("undone archive must NOT invoke remote Gmail archive_message")
+      }
+
+      // Step 11: Remove all accounts -> Keyring, SQLite, AttachmentCache all cleared -> 0 accounts!
+      backend.remove_account(imap_acc.id, 41000L, emit)?
+      backend.remove_account(gmail_acc.id, 42000L, emit)?
+
+      let final_snap = backend.snapshot(42100L)
+      if !final_snap.accounts.is_empty() || !final_snap.threads.is_empty() {
+        return Err("expected empty 0-account snapshot after removing all accounts")
+      }
+      match creds.load_secret(imap_password_key(imap_acc.id)) {
+        Ok(None) => ()
+        _ => return Err("IMAP password was not deleted from keyring")
+      }
+      match creds.load_token("google", gmail_acc.id) {
+        Ok(None) => ()
+        _ => return Err("Gmail refresh token was not deleted from keyring")
+      }
+      let ckey = safe_cache_key("gm-1", "att-cid-1")
+      match backend.cache.exists(gmail_acc.id, ckey) {
+        Ok(false) => ()
+        _ => return Err("AttachmentCache entry was not removed on account deletion")
+      }
+
+      backend.close()
+      Ok(())
+    }
+
+    match run_e2e() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+
+    e2e_stop_listener(w, http_port, stop_http)
+    e2e_stop_listener(w, imap_port, stop_imap)
+    e2e_stop_listener(w, smtp_port, stop_smtp)
+  })
+
+  let _ = tcp_close(w, http_ln)
+  let _ = tcp_close(w, imap_ln)
+  let _ = tcp_close(w, smtp_ln)
+  e2e_cleanup(root_dir)
+
+  match test_err {
+    Some(e) => panic("e2e failed: " + e)
+    None => ()
+  }
+}
+
+test "oauth client_id resolution and wire command/event round-trip" {
+  // Missing both custom and env returns clear Chinese guidance error
+  match resolve_oauth_client_id(.Google, "", fn(_) { "" }) {
+    Err(msg) => assert(msg.contains("OFFLOOK_GOOGLE_CLIENT_ID"), "expected env var hint")
+    Ok(_) => panic("expected error when client_id missing")
+  }
+  assert(
+    resolve_oauth_client_id(.Microsoft, "", fn(k) { if k == "OFFLOOK_MICROSOFT_CLIENT_ID" { "ms-env-id" } else { "" } }) ==
+    Ok("ms-env-id"),
+    "env fallback",
+  )
+  assert(
+    resolve_oauth_client_id(.Google, "custom-id", fn(_) { "env-id" }) == Ok("custom-id"),
+    "custom overrides env",
+  )
+
+  // Wire command & event round-trip
+  let cmd : mail_core::AppCommand = .SetAccountMuted("acc-1", true)
+  assert(decode_command(encode_command(cmd)) == Some(cmd), "command wire round-trip")
+  let ev : mail_core::AppEvent = .SendCancelled("draft-9")
+  assert(decode_event(encode_event(ev)) == Some(ev), "event wire round-trip")
+}

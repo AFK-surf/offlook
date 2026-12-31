@@ -238,3 +238,37 @@ pub fn AttachmentCache::delete(
     Err(e) => Err(map_fs_err(e))
   }
 }
+
+///| Deletes the entire per-account attachment cache subdirectory safely (rejects invalid account_id
+///| segments and symlinks). Returns `Ok(())` even if the account had no cached attachments.
+pub fn AttachmentCache::delete_account(
+  self : AttachmentCache,
+  account_id : String,
+) -> Result[Unit, StoreError] {
+  match validate_cache_segment(account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match fs_ops::stat_under_nofollow(self.root_dir, account_id) {
+    Ok(st) =>
+    match st.kind {
+      fs_ops::FileKind::Dir => {
+        let dir_path = self.root_dir + "/" + account_id
+        match fs_ops::remove(dir_path, recursive=true) {
+          Ok(_) => Ok(())
+          Err(fs_ops::FsError::NotFound) => Ok(())
+          Err(e) => Err(map_fs_err(e))
+        }
+      }
+      fs_ops::FileKind::Link => Err(StoreError::Io("symlink refused in attachment cache"))
+      _ =>
+      match fs_ops::unlink_under_nofollow(self.root_dir, account_id) {
+        Ok(_) => Ok(())
+        Err(fs_ops::FsError::NotFound) => Ok(())
+        Err(e) => Err(map_fs_err(e))
+      }
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(())
+    Err(e) => Err(map_fs_err(e))
+  }
+}

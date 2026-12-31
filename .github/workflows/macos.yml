@@ -143,12 +143,13 @@ jobs:
           "$PIONC" check .
           "$PIONC" check cmd/mail_app
           "$PIONC" test .
+          "$PIONC" test cmd/mail_app
 
-      - name: Build Mail.app
+      - name: Build Offlook.app
         timeout-minutes: 3
         run: |
           bash mail/scripts/build-mac.sh
-          codesign --verify --deep --strict -vv mail/out/build/Mail.app
+          codesign --verify --deep --strict -vv mail/out/build/Offlook.app
 
       - name: Pack pionc CAS before save
         id: pack-cas
@@ -168,8 +169,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: Mail-mac-${{ runner.arch }}
-          path: mail/out/build/Mail-mac.zip
+          name: Offlook-mac-${{ runner.arch }}
+          path: mail/out/build/Offlook-mac.zip
           if-no-files-found: error
 
       - name: Check 60s duration target

@@ -9,7 +9,9 @@ test "MailboxSnapshot::empty initializes all standard folders" {
 
 test "AppCommand and AppEvent variants preserve values" {
   let cmd : AppCommand = .SelectFolder(.Sent)
+  let mute_cmd : AppCommand = .SetAccountMuted("acc-1", true)
   let ev : AppEvent = .SyncStatusChanged("acc-1", .Syncing)
   assert_eq(cmd, .SelectFolder(.Sent))
+  assert_eq(mute_cmd, .SetAccountMuted("acc-1", true))
   assert_eq(ev, .SyncStatusChanged("acc-1", .Syncing))
 }

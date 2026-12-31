@@ -2,7 +2,7 @@
 
 import "sqlite"
 
-pub let current_schema_version : Int64 = 1L
+pub let current_schema_version : Int64 = 2L
 
 #derive(Eq)
 pub enum StoreError {
@@ -175,6 +175,52 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
   res
 }
 
+fn apply_migration_v2(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreError] {
+  let ddls = [
+    "ALTER TABLE accounts ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE messages ADD COLUMN is_bulk INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE messages ADD COLUMN ical_raw TEXT;",
+    "CREATE TABLE IF NOT EXISTS attachments (" +
+    "account_id TEXT NOT NULL, " +
+    "message_id TEXT NOT NULL, " +
+    "attachment_id TEXT NOT NULL, " +
+    "filename TEXT NOT NULL, " +
+    "content_type TEXT NOT NULL, " +
+    "size_bytes INTEGER NOT NULL, " +
+    "is_inline INTEGER NOT NULL, " +
+    "content_id TEXT, " +
+    "PRIMARY KEY (account_id, message_id, attachment_id)" +
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_attachments_cid ON attachments(account_id, message_id, content_id);",
+    "CREATE TABLE IF NOT EXISTS account_configs (" +
+    "account_id TEXT PRIMARY KEY, " +
+    "config_json TEXT NOT NULL, " +
+    "updated_at_ms INTEGER NOT NULL" +
+    ");",
+  ]
+  for ddl in ddls {
+    match db.exec(ddl) {
+      Ok(_) => ()
+      Err(e) => return Err(map_sql_err(e))
+    }
+  }
+  let stmt = match
+  db.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (2, ?);") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_int64(1, now_ms) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(_) => Ok(())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
 ///| Runs all pending migrations idempotently inside a transaction.
 pub fn migrate(db : sqlite::Db, now_ms~ : Int64 = 0L) -> Result[Int64, StoreError] {
   let ver = match schema_version(db) {
@@ -188,6 +234,12 @@ pub fn migrate(db : sqlite::Db, now_ms~ : Int64 = 0L) -> Result[Int64, StoreErro
     fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
       if ver < 1L {
         match apply_migration_v1(tx, now_ms) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      if ver < 2L {
+        match apply_migration_v2(tx, now_ms) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }

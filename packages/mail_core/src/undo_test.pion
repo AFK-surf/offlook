@@ -7,6 +7,8 @@ fn sample_draft(id : String) -> DraftPayload {
     subject: "Follow-up",
     body_text: "Sending notes now.",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
 }
 

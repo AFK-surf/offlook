@@ -822,6 +822,13 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   self.ensure_message_expanded(last.id)
   let reply_to = reply_recipients(snap)
   self.draft_seq.v = self.draft_seq.v + 1
+  let reply_refs : Array[String] = []
+  for r in last.references {
+    reply_refs.push(r)
+  }
+  if last.message_id != "" && !reply_refs.contains(last.message_id) {
+    reply_refs.push(last.message_id)
+  }
   let draft = mail_core::DraftPayload::{
     draft_id: "reply-\{self.draft_seq.v}",
     account_id: last.account_id,
@@ -830,6 +837,8 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
     subject: if last.subject.starts_with("Re:") { last.subject } else { "Re: " + last.subject },
     body_text: body,
     in_reply_to: Some(last.message_id),
+    references: reply_refs,
+    ical_reply: None,
   }
   self.record_pending_send(draft, tid, true)
   self.reply_drafts.remove(tid)
@@ -987,6 +996,11 @@ pub fn MailUiState::clear_search(self : MailUiState) -> Unit {
   if self.snapshot.untracked().search_text != "" {
     self.emit(.SetSearch(""))
   }
+}
+
+///| Sets per-account notification mute toggle via `AppCommand::SetAccountMuted`.
+pub fn MailUiState::set_account_muted(self : MailUiState, account_id : String, muted : Bool) -> Unit {
+  self.emit(.SetAccountMuted(account_id, muted))
 }
 
 ///| Looks up an account by ID from the current snapshot.

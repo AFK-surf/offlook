@@ -17,6 +17,7 @@ fn sample_account(
     provider,
     cursor,
     status: .Idle,
+    muted: false,
   }
 }
 
@@ -55,6 +56,8 @@ fn sample_msg(
     starred: false,
     attachments,
     invite,
+    ical_raw: None,
+    is_bulk: false,
   }
 }
 
@@ -127,6 +130,7 @@ test "disk SQLite WAL persistence across close and reopen with FTS hydration" {
     content_type: "application/pdf",
     size_bytes: 4096L,
     inline: false,
+    content_id: None,
   }
   // Insert reply BEFORE root to verify RFC 5322 thread reconciliation on disk.
   let m_reply = sample_msg(
@@ -193,6 +197,8 @@ test "disk SQLite WAL persistence across close and reopen with FTS hydration" {
     subject: "Re: 季度预算复核",
     body_text: "收到，明早确认。",
     in_reply_to: Some("<reply-1@example.com>"),
+    references: [],
+    ical_reply: None,
   }
   let persisted_outbox_id = match store1.enqueue_send(draft, 4000L, delay_ms=5000L) {
     Ok(id) => {
@@ -282,6 +288,7 @@ test "CJK and English BM25 ranking combined with structured search operators" {
     content_type: "application/pdf",
     size_bytes: 2048L,
     inline: false,
+    content_id: None,
   }
   // Older message with high term frequency for "架构评审" should outrank newer 1-mention msg.
   let m_high_cjk = sample_msg(
@@ -610,6 +617,8 @@ test "outbox 5-second undo-send state machine" {
     subject: "Cancel me",
     body_text: "Oops forgot attachment",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   let draft_b = mail_core::DraftPayload::{
     draft_id: "draft-b",
@@ -619,6 +628,8 @@ test "outbox 5-second undo-send state machine" {
     subject: "Send me",
     body_text: "All good to go",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   let draft_c = mail_core::DraftPayload::{
     draft_id: "draft-c",
@@ -628,6 +639,8 @@ test "outbox 5-second undo-send state machine" {
     subject: "Fail me",
     body_text: "Will hit SMTP error",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
 
   let id_a = match store.enqueue_send(draft_a, 1000L, delay_ms=5000L) {
@@ -958,6 +971,8 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
     subject: "First try",
     body_text: "Initial draft body",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   let id1 = match store1.enqueue_send(draft, 1000L, delay_ms=5000L) {
     Ok(id) => id
@@ -987,6 +1002,8 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
     subject: "Second try",
     body_text: "Edited draft body with attachment",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   let id2 = match store1.enqueue_send(edited, 2000L, delay_ms=5000L) {
     Ok(id) => id
@@ -1127,6 +1144,8 @@ test "multi-account isolation: identical message ids, active_messages, undo_log,
     subject: "Bye",
     body_text: "Body",
     in_reply_to: None,
+    references: [],
+    ical_reply: None,
   }
   let _ = store.enqueue_send(d1, 3300L, delay_ms=5000L)
   match store.delete_account("acc-imap-1") {
@@ -1238,4 +1257,85 @@ test "single-account view with explicit account: search loads matching cross-acc
   }
 
   let _ = store.close()
+}
+
+test "v2 migration: account mute, inline cid lookup, is_bulk, ical_raw, account_configs, and cache delete_account" {
+  let dir = make_temp_dir("v2")
+  let store = match MailStore::open(dir + "/offlook.db") {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("open failed: " + e.message())
+    }
+  }
+  let cache = match AttachmentCache::new(dir + "/att") {
+    Ok(c) => c
+    Err(e) => {
+      let _ = store.close()
+      cleanup_temp_dir(dir)
+      panic("cache failed: " + e.message())
+    }
+  }
+  let acc = sample_account("acc-v2", "V2", "v2@example.com", .Gmail, None)
+  assert(store.upsert_account(acc, now_ms=10L) == Ok(()))
+  assert(store.set_account_muted("acc-v2", true, now_ms=20L) == Ok(()))
+  match store.get_account("acc-v2") {
+    Ok(Some(a)) => assert(a.muted)
+    _ => panic("expected muted account")
+  }
+  assert(store.set_account_config("acc-v2", "{\"oauth_client_id\":\"cid-1\"}", now_ms=30L) == Ok(()))
+  assert(store.get_account_config("acc-v2") == Ok(Some("{\"oauth_client_id\":\"cid-1\"}")))
+
+  let cid_att = mail_core::Attachment::{
+    id: "att-inline-1",
+    filename: "logo.png",
+    content_type: "image/png",
+    size_bytes: 16L,
+    inline: true,
+    content_id: Some("<Logo-1@Example.com>"),
+  }
+  let msg = mail_core::Message::{
+    ..sample_msg(
+      "m-v2",
+      "acc-v2",
+      .Inbox,
+      "<m-v2@example.com>",
+      None,
+      [],
+      "Maya",
+      "maya@example.org",
+      "v2@example.com",
+      "Inline + ICS",
+      "Body",
+      1000L,
+      true,
+      [cid_att],
+      None,
+    ),
+    ical_raw: Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR"),
+    is_bulk: true,
+  }
+  assert(store.upsert_messages([msg], now_ms=40L) == Ok(1))
+  match store.find_inline_attachment("acc-v2", "m-v2", "logo-1@example.com") {
+    Ok(Some(found)) => {
+      assert(found.id == "att-inline-1")
+      assert(found.content_type == "image/png")
+    }
+    _ => panic("expected find_inline_attachment hit")
+  }
+  match store.get_message("m-v2", account_id=Some("acc-v2")) {
+    Ok(Some(loaded)) => {
+      assert(loaded.is_bulk)
+      assert(loaded.ical_raw == Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR"))
+    }
+    _ => panic("expected loaded v2 message")
+  }
+  let _ = cache.put("acc-v2", "att-inline-1", "pngdata".to_bytes())
+  assert(cache.exists("acc-v2", "att-inline-1") == Ok(true))
+  assert(cache.delete_account("acc-v2") == Ok(()))
+  assert(cache.exists("acc-v2", "att-inline-1") == Ok(false))
+  assert(store.delete_account("acc-v2") == Ok(()))
+  assert(store.get_account_config("acc-v2") == Ok(None))
+  let _ = store.close()
+  cleanup_temp_dir(dir)
 }

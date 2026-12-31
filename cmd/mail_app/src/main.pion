@@ -1,15 +1,361 @@
-///| Desktop entry point for Mail (macOS & Windows).
+///| Production desktop entry point for Offlook (macOS `Offlook.app` & Windows `offlook.exe`).
+///| Dual-thread architecture via `ui::Worker::pair`:
+///| - Background worker thread owns `AppBackend` (SQLite WAL, Keyring, IMAP/SMTP/Gmail/Graph sync & send)
+///| - Render thread stays 100% free of blocking disk/network IO, driving `mail_ui::mail_app_with_state`,
+///|   `ui::NativeView::site` HTML sandbox, `hostapi::browser_login` OAuth, and `hostapi::notice_*`.
 
+import "fs_ops"
 import "host"
 import "hostapi"
 import "mail_core"
+import "mail_proto"
 import "mail_ui"
+import "os"
+import "signals"
+import "strs"
+import "thread"
 import "ui"
+import "view"
 
-pub fn main(_world : World) -> Int {
-  let _ = mail_core::MailboxSnapshot::empty()
+fn has_demo_flag(args : Array[String]) -> Bool {
+  for a in args {
+    if a == "--demo" {
+      return true
+    }
+  }
+  false
+}
+
+///| Resolves the platform-appropriate Offlook data directory (overridable via `OFFLOOK_DATA_DIR`).
+pub fn resolve_data_dir() -> String {
+  let override_dir = hostapi::env("OFFLOOK_DATA_DIR").trim()
+  if override_dir != "" {
+    return override_dir
+  }
+  let os_kind = os::os_name()
+  if os_kind == "macos" {
+    let home = hostapi::env("HOME").trim()
+    if home != "" {
+      return strs::trim_suffix(home, "/") + "/Library/Application Support/Offlook"
+    }
+  } else if os_kind == "windows" {
+    let local_app = hostapi::env("LOCALAPPDATA").trim()
+    if local_app != "" {
+      return strs::trim_suffix(local_app, "\\") + "\\Offlook"
+    }
+  } else {
+    let home = hostapi::env("HOME").trim()
+    if home != "" {
+      return strs::trim_suffix(home, "/") + "/.local/share/offlook"
+    }
+  }
+  ".offlook-data"
+}
+
+fn open_credential_store_from_dir(kr_dir : String) -> mail_proto::CredentialStore {
+  if kr_dir != "" {
+    mail_proto::CredentialStore::Keyring(
+      mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+    )
+  } else {
+    mail_proto::CredentialStore::Keyring(
+      mail_proto::KeyringStore::system(service=mail_proto::KEYRING_SERVICE),
+    )
+  }
+}
+
+fn flush_worker_notices(
+  bridge : NoticeSink,
+  last_badge : signals::Ref[Int],
+  emit_resp : (WorkerResp) -> Unit,
+) -> Unit {
+  if !bridge.shown.is_empty() {
+    for n in bridge.shown {
+      emit_resp(.NoticeShow(n.tag, n.title, n.body, n.opens, n.silent))
+    }
+    bridge.shown.clear()
+  }
+  if !bridge.cancelled.is_empty() {
+    for tag in bridge.cancelled {
+      emit_resp(.NoticeCancel(tag))
+    }
+    bridge.cancelled.clear()
+  }
+  if bridge.badge != last_badge.v {
+    last_badge.v = bridge.badge
+    emit_resp(.SetBadge(bridge.badge))
+  }
+}
+
+fn preload_inline_cids_for_active(
+  backend : AppBackend,
+  snap : mail_core::MailboxSnapshot,
+  now_ms : Int64,
+  emit_resp : (WorkerResp) -> Unit,
+) -> Unit {
+  for m in snap.active_messages {
+    for att in m.attachments {
+      match att.content_id {
+        Some(cid) if cid.trim() != "" =>
+        match backend.load_inline_cid(m.account_id, m.id, cid, now_ms) {
+          Some((ct, bytes)) => emit_resp(.CidReady(m.account_id, m.id, cid, ct, bytes.to_imm()))
+          None => ()
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+fn schedule_repeating(root : view::View, ms : Double, tick : () -> Unit) -> Unit {
+  let _ = ui::after(root, ms, fn() -> Unit {
+    tick()
+    schedule_repeating(root, ms, tick)
+  })
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
   host::install()
   hostapi::window_setup(120.0, 80.0, 1280.0, 800.0, inset=false)
-  ui::run("Mail", mail_ui::app_root)
+
+  if has_demo_flag(args) {
+    ui::run("Offlook", mail_ui::app_root)
+    return 0
+  }
+
+  let data_dir = resolve_data_dir()
+  let kr_dir = hostapi::env("OFFLOOK_KEYRING_DIR").trim()
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let (worker, ctx) : (ui::Worker[WorkerReq, WorkerResp], ui::WorkerCtx[WorkerReq, WorkerResp]) =
+    ui::Worker::pair()
+
+  // Spawn dedicated background worker thread owning SQLite + Keyring + Network IO.
+  // Never touches render-thread `hostapi`; relays OS notifications back via `WorkerResp`.
+  let bg_dir = data_dir
+  let bg_kr = kr_dir
+  let bg_world = world
+  let bg_fn = fn() -> Unit {
+    let creds = open_credential_store_from_dir(bg_kr)
+    let tls = mail_proto::TlsOptions::from_world(bg_world)
+    let notice_bridge = NoticeSink::new()
+    let last_badge : signals::Ref[Int] = signals::ref_new(-1)
+    let backend = match AppBackend::open(bg_dir, creds, notice_bridge, tls) {
+      Ok(b) => b
+      Err(err_msg) => {
+        ctx.emit(.Event(encode_event(.ErrorRaised(err_msg))))
+        return
+      }
+    }
+    let init_now = clock_now_ms(bg_world)
+    let init_snap = backend.snapshot(init_now)
+    ctx.emit(.Event(encode_event(.SnapshotUpdated(init_snap))))
+    flush_worker_notices(notice_bridge, last_badge, fn(r) { ctx.emit(r) })
+    if !init_snap.accounts.is_empty() {
+      backend.sync_all(None, init_now, fn(ev) {
+        ctx.emit(.Event(encode_event(ev)))
+      })
+      flush_worker_notices(notice_bridge, last_badge, fn(r) { ctx.emit(r) })
+    }
+
+    ctx.run_loop(fn(req : WorkerReq, reply : (WorkerResp) -> Unit) -> Unit {
+      let now_ms = clock_now_ms(bg_world)
+      let emit_ev = fn(ev : mail_core::AppEvent) -> Unit {
+        reply(.Event(encode_event(ev)))
+      }
+      match req {
+        .Command(raw_json) =>
+        match decode_command(raw_json) {
+          Some(cmd) => {
+            backend.handle_command(cmd, now_ms, emit_ev)
+            match cmd {
+              .SelectThread(_) =>
+              preload_inline_cids_for_active(backend, backend.snapshot(now_ms), now_ms, reply)
+              _ => ()
+            }
+          }
+          None => ()
+        }
+        .BindImap(seq, email, password, imap_h, smtp_h) => {
+          reply(.AddConnecting(seq, email))
+          match backend.bind_imap_account(email, password, imap_h, smtp_h, now_ms, emit_ev) {
+            Ok(acc) => reply(.AddConnected(seq, acc.email))
+            Err(err) => reply(.AddFailed(seq, err))
+          }
+        }
+        .BindOAuth(seq, kind_str, client_id, redirect_uri, code, verifier) => {
+          reply(.AddConnecting(seq, kind_str))
+          let prov = wire_to_provider(kind_str)
+          match backend.bind_oauth_account(prov, client_id, redirect_uri, code, verifier, now_ms, emit_ev) {
+            Ok(acc) => reply(.AddConnected(seq, acc.email))
+            Err(err) => reply(.AddFailed(seq, err))
+          }
+        }
+        .RemoveAccount(aid) => {
+          match backend.remove_account(aid, now_ms, emit_ev) {
+            Ok(_) => ()
+            Err(err) => emit_ev(.ErrorRaised(err))
+          }
+        }
+        .Tick(t_ms) => backend.tick(t_ms, emit_ev)
+        .PeriodicSync(t_ms) => backend.sync_all(None, t_ms, emit_ev)
+        .NoticeOpened(tid) => {
+          let _ = backend.open_notification_thread(tid, now_ms, emit_ev)
+        }
+        .FetchCid(aid, mid, cid) =>
+        match backend.load_inline_cid(aid, mid, cid, now_ms) {
+          Some((ct, bytes)) => reply(.CidReady(aid, mid, cid, ct, bytes.to_imm()))
+          None => ()
+        }
+      }
+      flush_worker_notices(notice_bridge, last_badge, reply)
+    })
+    backend.close()
+  }
+  let bg_res = thread::start(move bg_fn)
+  match bg_res {
+    Ok(t) => t.detach()
+    Err(_) => ()
+  }
+
+  let app_world = world
+  ui::run("Offlook", fn(root : view::View) -> Unit {
+    let snap_sig = signals::signal(mail_core::MailboxSnapshot::empty())
+    let oauth_flow = OAuthFlow::new()
+    let cid_ram : Map[String, (String, Bytes)] = Map::new()
+    let cid_rev = signals::signal(0)
+    let state_ref : signals::Ref[Option[mail_ui::MailUiState]] = ui::ref_new(None)
+
+    let cbs = mail_ui::MailAppCallbacks::{
+      on_add_account: Some(fn(req : mail_ui::AddAccountRequest) -> Unit {
+        let seq = match state_ref.v {
+          Some(st) => st.add_attempt_seq.v
+          None => 0
+        }
+        match req.kind {
+          .Imap => {
+            let _ = worker.send(.BindImap(seq, req.email, req.password, req.imap_host, req.smtp_host))
+          }
+          .Google | .Microsoft =>
+          match oauth_flow.start(app_world, req.kind, req.oauth_client_id, seq) {
+            Ok(_) => ()
+            Err(msg) =>
+            match state_ref.v {
+              Some(st) => st.set_add_account_step(.Failed(msg), attempt_seq=seq)
+              None => ()
+            }
+          }
+        }
+      }),
+      on_cancel_add_account: Some(fn() -> Unit {
+        oauth_flow.cancel()
+      }),
+      on_reauth_account: Some(fn(aid : String) -> Unit {
+        match state_ref.v {
+          Some(st) => {
+            let _ = aid
+            st.manage_dialog.close()
+            st.open_add_account()
+          }
+          None => ()
+        }
+      }),
+      on_remove_account: Some(fn(aid : String) -> Unit {
+        let _ = worker.send(.RemoveAccount(aid))
+      }),
+      on_save_attachment: None,
+      on_open_link: Some(fn(href : String) -> Unit {
+        let _ = host_open_external_url(href)
+      }),
+    }
+
+    let state = mail_ui::MailUiState::new(
+      snapshot=snap_sig,
+      on_command=fn(cmd : mail_core::AppCommand) -> Unit {
+        let _ = worker.send(.Command(encode_command(cmd)))
+      },
+      callbacks=cbs,
+    )
+    state_ref.v = Some(state)
+
+    // Bind worker responses to render thread.
+    worker.bind_in(root, fn(resp : WorkerResp) -> Unit {
+      match resp {
+        .Event(raw) =>
+        match decode_event(raw) {
+          Some(ev) => state.apply_event(ev)
+          None => ()
+        }
+        .AddConnecting(seq, label) => state.set_add_account_step(.Connecting(label), attempt_seq=seq)
+        .AddConnected(seq, email) => state.set_add_account_step(.Connected(email), attempt_seq=seq)
+        .AddFailed(seq, err) => state.set_add_account_step(.Failed(err), attempt_seq=seq)
+        .CidReady(aid, mid, cid, ct, imm_bytes) => {
+          let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
+          cid_ram.set(key, (ct, imm_bytes.to_bytes()))
+          cid_rev.set(cid_rev.untracked() + 1)
+        }
+        .NoticeShow(tag, title, body, opens, silent) =>
+        host_show_notice(tag, title, body, opens, silent=silent)
+        .NoticeCancel(tag) => host_cancel_notice(tag)
+        .SetBadge(n) => host_set_badge(n)
+      }
+    })
+
+    // 1-second timer: flush 5s undo-send/deferred-archive timers, poll OAuth callback & OS notification taps.
+    schedule_repeating(root, 1000.0, fn() -> Unit {
+      let now = ui::wall_ms().to_int64()
+      let _ = worker.send(.Tick(now))
+      let opened_tid = host_poll_opened().trim()
+      if opened_tid != "" {
+        let _ = worker.send(.NoticeOpened(opened_tid))
+      }
+      if oauth_flow.is_active() {
+        match oauth_flow.poll() {
+          Ok(Some(ready)) => {
+            let _ = worker.send(
+              .BindOAuth(
+                ready.attempt_seq,
+                add_kind_to_wire(ready.kind),
+                ready.client_id,
+                ready.redirect_uri,
+                ready.code,
+                ready.code_verifier,
+              ),
+            )
+          }
+          Ok(None) => ()
+          Err(err_msg) => state.set_add_account_step(.Failed(err_msg))
+        }
+      }
+    })
+
+    // 60-second background incremental sync timer.
+    schedule_repeating(root, 60000.0, fn() -> Unit {
+      let now = ui::wall_ms().to_int64()
+      let _ = worker.send(.PeriodicSync(now))
+    })
+
+    let body_slot = offlook_html_body_slot(
+      fn() {
+        let _ = cid_rev.get()
+        state.is_dark()
+      },
+      fn(aid : String, mid : String, cid : String) -> Option[(String, Bytes)] {
+        let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
+        match cid_ram.get(key) {
+          Some(hit) => Some(hit)
+          None => {
+            let _ = worker.send(.FetchCid(aid, mid, cid))
+            None
+          }
+        }
+      },
+      fn(href : String) -> Unit {
+        let _ = host_open_external_url(href)
+      },
+    )
+
+    mail_ui::mail_app_with_state(root, state, body_slot=body_slot)
+  })
   0
 }
