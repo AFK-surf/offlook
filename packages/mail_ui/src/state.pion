@@ -122,6 +122,10 @@ pub struct MailUiState {
   pub imap_pass_error : signals::Signal[Bool]
   pub imap_show_advanced : signals::Signal[Bool]
   pub last_add_request : signals::Ref[Option[AddAccountRequest]]
+  ///| Monotonic attempt counter guarding against stale async account-binding callbacks.
+  pub add_attempt_seq : signals::Ref[Int]
+  ///| Last search query emitted via `SetSearch` (protects live typing from stale async echoes).
+  last_sent_search : signals::Ref[String]
   ///| Scroll controllers & overlay hosts.
   pub list_scroll : view::Scroll
   pub read_scroll : view::Scroll
@@ -245,6 +249,8 @@ fn make_state_core(
     imap_pass_error: signals::signal(false),
     imap_show_advanced: signals::signal(false),
     last_add_request: ui::ref_new(None),
+    add_attempt_seq: ui::ref_new(0),
+    last_sent_search: ui::ref_new(snap0.search_text),
     list_scroll: view::Scroll::list(),
     read_scroll: view::Scroll::new(),
     scope_menu: desktop_ui::MenuCard::new(),
@@ -286,9 +292,22 @@ pub fn MailUiState::is_dark(self : MailUiState) -> Bool {
 pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) -> Unit {
   match ev {
     .SnapshotUpdated(next) => {
-      // Backflow external search_text into `search_field` when not actively editing a different string
-      if self.search_field.text() != next.search_text {
+      // Backflow external `search_text` into `search_field` ONLY when the field is not actively focused,
+      // preventing stale async echoes from clobbering characters the user is typing.
+      if !self.search_field.focused() && self.search_field.text() != next.search_text {
         self.search_field.set(next.search_text)
+        self.last_sent_search.v = next.search_text
+      }
+      // If the last account was removed, reset a completed `Connected` step back to `PickProvider`
+      // so the 0-account onboarding card never lands in a buttonless dead end.
+      if next.accounts.is_empty() {
+        match self.add_step.untracked() {
+          .Connected(_) => {
+            self.clear_add_account_secrets()
+            self.add_step.set(AddAccountStep::PickProvider)
+          }
+          _ => ()
+        }
       }
       // Attach snapshot's `pending_undo_id` to the most recently queued pending send without an undo_id
       match next.pending_undo_id {
@@ -470,6 +489,10 @@ fn MailUiState::sync_undo_toast(self : MailUiState, snap : mail_core::MailboxSna
 
 ///| Emits an `AppCommand` through the bound worker or external callback.
 pub fn MailUiState::emit(self : MailUiState, cmd : mail_core::AppCommand) -> Unit {
+  match cmd {
+    .SetSearch(q) => self.last_sent_search.v = q
+    _ => ()
+  }
   (self.on_command)(cmd)
 }
 
@@ -489,9 +512,66 @@ pub fn MailUiState::trigger_undo(self : MailUiState, id : Option[Int64]) -> Unit
   self.emit(.TriggerUndo(id))
 }
 
-///| Advances the account-binding flow from host async events (`Connecting` -> `Connected` / `Failed`).
-pub fn MailUiState::set_add_account_step(self : MailUiState, step : AddAccountStep) -> Unit {
-  self.add_step.set(step)
+///| Clears sensitive IMAP/OAuth form fields and pending request credentials.
+pub fn MailUiState::clear_add_account_secrets(self : MailUiState) -> Unit {
+  self.imap_email_field.set("")
+  self.imap_pass_field.set("")
+  self.imap_in_field.set("")
+  self.imap_out_field.set("")
+  self.oauth_client_id_field.set("")
+  self.imap_email_error.set(false)
+  self.imap_pass_error.set(false)
+  self.imap_show_advanced.set(false)
+  self.oauth_show_custom.set(false)
+  self.last_add_request.v = None
+}
+
+///| Advances the account-binding flow from host async events (`Connecting` / `OAuthWaiting` -> `Connected` / `Failed`).
+///| Ignores stale late `Connected`/`Failed` callbacks if the user has already cancelled or returned to `PickProvider`,
+///| and clears sensitive IMAP credentials automatically upon entering `Connected`.
+pub fn MailUiState::set_add_account_step(
+  self : MailUiState,
+  step : AddAccountStep,
+  attempt_seq? : Int,
+) -> Unit {
+  match attempt_seq {
+    Some(seq) if seq != self.add_attempt_seq.v => return
+    _ => ()
+  }
+  match step {
+    .Connected(_) => {
+      let cur = self.add_step.untracked()
+      let in_flight = match cur {
+        .OAuthWaiting(_) | .Connecting(_) => true
+        _ => false
+      }
+      if !in_flight {
+        return
+      }
+      self.clear_add_account_secrets()
+      self.add_step.set(step)
+    }
+    .Failed(_) => {
+      let cur = self.add_step.untracked()
+      let in_flight = match cur {
+        .OAuthWaiting(_) | .Connecting(_) => true
+        _ => false
+      }
+      if !in_flight {
+        return
+      }
+      self.add_step.set(step)
+    }
+    _ => self.add_step.set(step)
+  }
+}
+
+///| Cancels any in-flight OAuth or IMAP binding attempt when the modal is dismissed.
+pub fn MailUiState::cancel_add_if_in_flight(self : MailUiState) -> Unit {
+  match self.add_step.untracked() {
+    .OAuthWaiting(_) | .Connecting(_) => self.cancel_add_account()
+    _ => ()
+  }
 }
 
 ///| Requests opening the compose email modal.
@@ -499,8 +579,11 @@ pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
   self.compose_open_req.set(self.compose_open_req.untracked() + 1)
 }
 
-///| Requests opening the add-account modal.
+///| Requests opening the add-account modal (always starts clean with credentials cleared).
 pub fn MailUiState::open_add_account(self : MailUiState) -> Unit {
+  self.add_attempt_seq.v = self.add_attempt_seq.v + 1
+  self.clear_add_account_secrets()
+  self.add_step.set(AddAccountStep::PickProvider)
   self.add_open_req.set(self.add_open_req.untracked() + 1)
 }
 
@@ -511,6 +594,7 @@ pub fn MailUiState::open_manage_accounts(self : MailUiState) -> Unit {
 
 ///| Initiates OAuth binding for Google or Microsoft (transitions to `OAuthWaiting` and invokes `callbacks.on_add_account`).
 pub fn MailUiState::start_oauth(self : MailUiState, kind : AddAccountKind) -> Unit {
+  self.add_attempt_seq.v = self.add_attempt_seq.v + 1
   self.add_step.set(AddAccountStep::OAuthWaiting(kind))
   let req = AddAccountRequest::{
     kind,
@@ -531,6 +615,7 @@ pub fn MailUiState::start_oauth(self : MailUiState, kind : AddAccountKind) -> Un
 pub fn MailUiState::retry_add_account(self : MailUiState) -> Unit {
   match self.last_add_request.v {
     Some(req) => {
+      self.add_attempt_seq.v = self.add_attempt_seq.v + 1
       let next_req = AddAccountRequest::{
         ..req,
         oauth_client_id: self.oauth_client_id_field.text().trim().to_string(),
@@ -549,12 +634,14 @@ pub fn MailUiState::retry_add_account(self : MailUiState) -> Unit {
   }
 }
 
-///| Cancels an in-flight OAuth or IMAP binding attempt.
+///| Cancels an in-flight OAuth or IMAP binding attempt, clears credentials, and resets to `PickProvider`.
 pub fn MailUiState::cancel_add_account(self : MailUiState) -> Unit {
+  self.add_attempt_seq.v = self.add_attempt_seq.v + 1
   match self.callbacks.on_cancel_add_account {
     Some(f) => f()
     None => ()
   }
+  self.clear_add_account_secrets()
   self.add_step.set(AddAccountStep::PickProvider)
 }
 
@@ -588,11 +675,11 @@ pub fn MailUiState::move_selection(self : MailUiState, delta : Int) -> Unit {
   self.scroll_index_into_view(next)
 }
 
-///| Ensures thread row `index` is visible inside `list_scroll`.
+///| Ensures thread row `index` is visible inside `list_scroll` using the shared fixed row geometry
+///| (`thread_row_height` / `thread_row_stride`, refined by `Tree::show_in_sight` on the mounted row).
 fn MailUiState::scroll_index_into_view(self : MailUiState, index : Int) -> Unit {
-  let row_stride = 76.0
-  let row_top = index.to_double() * row_stride
-  let row_bottom = row_top + 74.0
+  let row_top = index.to_double() * thread_row_stride
+  let row_bottom = row_top + thread_row_height
   match self.list_scroll.shown_by() {
     Some(vp) => {
       let vp_h = vp.rect().3
@@ -896,6 +983,7 @@ pub fn MailUiState::focus_search(self : MailUiState) -> Unit {
 pub fn MailUiState::clear_search(self : MailUiState) -> Unit {
   self.search_field.set("")
   self.search_field.let_go()
+  self.last_sent_search.v = ""
   if self.snapshot.untracked().search_text != "" {
     self.emit(.SetSearch(""))
   }

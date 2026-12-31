@@ -533,7 +533,9 @@ test "Account binding async state machine: IMAP form -> Connecting -> Failed -> 
   step_frames(t)
   assert_contains_text(t, "应用专用密码不正确")
 
-  // Host reports success -> shows Connected state
+  // Retry -> enters Connecting again -> Host reports success -> shows Connected state
+  state.retry_add_account()
+  step_frames(t)
   state.set_add_account_step(.Connected("dev@example.net"))
   step_frames(t)
   assert_contains_text(t, "dev@example.net 已连接")
@@ -724,4 +726,283 @@ test "format.pion Gregorian calendar 2027+, leap year, standard > quotes, CJK wh
   if recips.length() != 2 || recips[0].email != "maya@example.org" || recips[1].email != "kenji@example.com" {
     panic("expected reply_recipients to exclude own account emails")
   }
+}
+
+test "Removing last account after Connected resets onboarding back to PickProvider" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  step_frames(t)
+
+  // Connect an account so `add_step` reaches `Connected`
+  state.open_add_account()
+  step_frames(t)
+  t.tap_text("其他邮箱")
+  step_frames(t)
+  state.imap_email_field.set("user@example.net")
+  state.imap_pass_field.set("secret-pass")
+  step_frames(t)
+  t.tap_text("连接")
+  step_frames(t)
+  state.set_add_account_step(.Connected("user@example.net"))
+  step_frames(t)
+  state.add_dialog.close()
+  step_frames(t)
+
+  // Host removes the last account -> empty accounts snapshot arrives
+  let empty_snap = mail_core::MailboxSnapshot::{
+    accounts: [],
+    active_account_id: None,
+    active_folder: .Inbox,
+    search_text: "",
+    threads: [],
+    selected_thread_id: None,
+    active_messages: [],
+    pending_undo_id: None,
+    pending_undo_label: None,
+    unread_by_folder: [],
+  }
+  state.apply_event(.SnapshotUpdated(empty_snap))
+  step_frames(t)
+
+  if state.add_step.untracked() != AddAccountStep::PickProvider {
+    panic("expected removing last account to reset add_step from Connected to PickProvider")
+  }
+  assert_contains_text(t, "连接你的邮箱")
+  assert_contains_text(t, "Google")
+  assert_contains_text(t, "Microsoft")
+  assert_contains_text(t, "其他邮箱")
+  t.dispose()
+}
+
+test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + stale late result ignored" {
+  let cancel_count = ui::ref_new(0)
+  let cbs = MailAppCallbacks::{
+    on_add_account: None,
+    on_cancel_add_account: Some(fn() { cancel_count.v = cancel_count.v + 1 }),
+    on_reauth_account: None,
+    on_remove_account: None,
+    on_save_attachment: None,
+    on_open_link: None,
+  }
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light, callbacks=cbs)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  step_frames(t)
+
+  // 1. IMAP connect -> Failed keeps credentials for retry -> Retry -> Connected clears secrets
+  state.open_add_account()
+  step_frames(t)
+  t.tap_text("其他邮箱")
+  step_frames(t)
+  state.imap_email_field.set("alice@example.net")
+  state.imap_pass_field.set("super-secret-imap-pass")
+  step_frames(t)
+  t.tap_text("连接")
+  step_frames(t)
+
+  // Failure retains password/request so user can retry without retyping everything
+  state.set_add_account_step(.Failed("临时网络错误"))
+  step_frames(t)
+  if state.imap_pass_field.text() != "super-secret-imap-pass" || state.last_add_request.v is None {
+    panic("expected Failed state to preserve form credentials for retry")
+  }
+
+  // Retry and succeed -> Connected MUST clear password, email, and last_add_request
+  t.advance(300.0)
+  step_frames(t)
+  t.click(view::Role::Button, label="重试")
+  step_frames(t)
+  match state.add_step.untracked() {
+    .Connecting(_) => ()
+    _ => panic("expected 重试 click to transition Failed -> Connecting")
+  }
+  state.set_add_account_step(.Connected("alice@example.net"))
+  step_frames(t)
+  if state.imap_pass_field.text() != "" || state.imap_email_field.text() != "" || state.last_add_request.v is Some(_) {
+    panic("expected Connected state to clear IMAP secrets and last_add_request")
+  }
+  state.add_dialog.close()
+  t.advance(300.0)
+  step_frames(t)
+
+  // Reopen add dialog -> fields stay empty
+  state.open_add_account()
+  step_frames(t)
+  if state.imap_pass_field.text() != "" || state.last_add_request.v is Some(_) {
+    panic("expected reopening add dialog to have empty credentials")
+  }
+
+  // 2. Start OAuthWaiting -> dismiss modal with Esc -> fires on_cancel_add_account + resets to PickProvider
+  t.tap_text("Google")
+  step_frames(t)
+  match state.add_step.untracked() {
+    .OAuthWaiting(.Google) => ()
+    _ => panic("expected OAuthWaiting(Google)")
+  }
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+  if cancel_count.v != 1 {
+    panic("expected closing OAuthWaiting modal via Esc to fire on_cancel_add_account once, got \{cancel_count.v}")
+  }
+  if state.add_step.untracked() != AddAccountStep::PickProvider {
+    panic("expected Esc close of OAuthWaiting to reset add_step to PickProvider")
+  }
+
+  // 3. Stale late Connected/Failed callbacks arriving after cancel MUST be ignored
+  state.set_add_account_step(.Connected("stale@example.com"))
+  state.set_add_account_step(.Failed("stale error"))
+  step_frames(t)
+  if state.add_step.untracked() != AddAccountStep::PickProvider {
+    panic("expected stale late Connected/Failed callbacks not to overwrite PickProvider")
+  }
+  t.dispose()
+}
+
+test "Search backflow protects active typing from stale async echoes and still syncs when blurred" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  step_frames(t)
+
+  // Focus search input and type "a", then quickly "abc"
+  state.focus_search()
+  step_frames(t)
+  state.search_field.set("a")
+  step_frames(t)
+  state.search_field.set("abc")
+  step_frames(t)
+  if !state.search_field.focused() {
+    panic("expected search_field to remain focused while typing")
+  }
+
+  // Simulate out-of-order stale async echo from earlier "a" query
+  let cur = state.snapshot.untracked()
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, search_text: "a" }))
+  step_frames(t)
+  if state.search_field.text() != "abc" {
+    panic("expected stale echo 'a' NOT to clobber active typing 'abc', got '\{state.search_field.text()}'")
+  }
+
+  // Once blurred, external snapshot.search_text syncs cleanly into search_field
+  state.search_field.let_go()
+  step_frames(t)
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, search_text: "invoice" }))
+  step_frames(t)
+  if state.search_field.text() != "invoice" {
+    panic("expected blurred search_field to accept external search_text 'invoice', got '\{state.search_field.text()}'")
+  }
+  t.dispose()
+}
+
+test "30 threads J/K scroll-follow keeps selected row strictly inside list viewport" {
+  let acct = mail_core::Account::{
+    id: "acct-1",
+    display_name: "Gmail",
+    email: "lin@example.com",
+    provider: .Gmail,
+    cursor: None,
+    status: .Idle,
+  }
+  let msgs : Array[mail_core::Message] = []
+  let mut i = 0
+  while i < 30 {
+    let tag = if i < 10 { "0\{i}" } else { "\{i}" }
+    let subj = "Thread Item \{tag}"
+    msgs.push(mail_core::Message::{
+      id: "m-\{tag}",
+      account_id: "acct-1",
+      folder: .Inbox,
+      message_id: "<m-\{tag}@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: mail_core::Address::new("Sender \{tag}", "sender\{tag}@example.org"),
+      to: [mail_core::Address::new("Lin", "lin@example.com")],
+      cc: [],
+      subject: subj,
+      body_text: "Body text for item \{tag}.",
+      body_html: None,
+      // Newest first: item 00 is newest, item 29 is oldest
+      sent_at_ms: demo_anchor_ms - (i.to_int64() + 1L) * 60000L,
+      unread: i % 3 == 0,
+      starred: false,
+      attachments: [],
+      invite: None,
+    })
+    i = i + 1
+  }
+  let init_snap = build_snapshot([acct], msgs, None, .Inbox, "", None, None, None)
+  let snap_sig = signals::signal(init_snap)
+  let state = MailUiState::new(
+    snapshot=snap_sig,
+    on_command=fn(cmd : mail_core::AppCommand) -> Unit {
+      match cmd {
+        .SelectThread(tid) => {
+          let cur = snap_sig.untracked()
+          let next = build_snapshot([acct], msgs, cur.active_account_id, cur.active_folder, cur.search_text, Some(tid), None, None)
+          snap_sig.set(next)
+        }
+        _ => ()
+      }
+    },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+    tz_offset_min=fn() { demo_tz_offset_min },
+  )
+
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  step_frames(t)
+
+  let vp = match state.list_scroll.shown_by() {
+    Some(v) => v
+    None => panic("expected list_scroll viewport to be mounted")
+  }
+  let (_, vp_y, _, vp_h) = vp.rect()
+  if vp_h <= 0.0 {
+    panic("expected positive list viewport height, got \{vp_h}")
+  }
+
+  let assert_row_in_viewport = fn(subject_needle : String) -> Unit {
+    let mut found = false
+    for d in t.drawn() {
+      // List panel occupies left ~340px (reading pane title is on the right >340px)
+      if d.x < 340.0 && d.words.contains(subject_needle) {
+        found = true
+        if d.y < vp_y - 1.0 || d.y + d.h > vp_y + vp_h + 1.0 {
+          panic("selected row '\{subject_needle}' at y=[\{d.y}, \{d.y + d.h}] is outside list viewport [\{vp_y}, \{vp_y + vp_h}]")
+        }
+        break
+      }
+    }
+    if !found {
+      panic("expected selected row '\{subject_needle}' to be drawn inside list panel")
+    }
+  }
+
+  // Press J 25 times -> selects "Thread Item 25" (far below initial 900px viewport)
+  let mut j = 0
+  while j < 25 {
+    t.key(ui::key_of_char('j'))
+    t.frame()
+    j = j + 1
+  }
+  step_frames(t)
+  let scroll_after_j = state.list_scroll.drawn_now()
+  if scroll_after_j <= 0.0 {
+    panic("expected list_scroll to scroll down after 25 J presses, got \{scroll_after_j}")
+  }
+  assert_row_in_viewport("Thread Item 25")
+
+  // Press K 20 times -> moves back up to "Thread Item 05"
+  let mut k = 0
+  while k < 20 {
+    t.key(ui::key_of_char('k'))
+    t.frame()
+    k = k + 1
+  }
+  step_frames(t)
+  let scroll_after_k = state.list_scroll.drawn_now()
+  if scroll_after_k >= scroll_after_j {
+    panic("expected list_scroll to scroll back up after 20 K presses (\{scroll_after_k} vs \{scroll_after_j})")
+  }
+  assert_row_in_viewport("Thread Item 05")
+  t.dispose()
 }

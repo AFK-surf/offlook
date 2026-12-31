@@ -11,6 +11,11 @@ import "view"
 ///| Width of the left floating list panel in desktop points.
 let list_panel_w : Double = 340.0
 
+///| Single-source fixed row geometry shared by `thread_row` and `scroll_index_into_view`.
+let thread_row_height : Double = 74.0
+let thread_row_gap : Double = 2.0
+let thread_row_stride : Double = 76.0
+
 ///| Unread count for a given folder from `MailboxSnapshot.unread_by_folder`.
 fn folder_unread(snap : mail_core::MailboxSnapshot, folder : mail_core::FolderKind) -> Int {
   for pair in snap.unread_by_folder {
@@ -246,21 +251,12 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
         )
       })
 
-      // Single-emission search sync (field -> SetSearch) + external backflow (snapshot -> field)
+      // Single-emission search sync (field -> SetSearch); external backflow lives exclusively in `state.apply_event`.
       panel.reacts(
         fn() { state.search_field.text() },
         fn(q : String) -> Unit {
           if state.snapshot.untracked().search_text != q {
             state.emit(.SetSearch(q))
-          }
-        },
-        at_start=false,
-      )
-      panel.reacts(
-        fn() { state.snapshot.get().search_text },
-        fn(q : String) -> Unit {
-          if state.search_field.text() != q {
-            state.search_field.set(q)
           }
         },
         at_start=false,
@@ -326,7 +322,7 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
                   key=fn(t : mail_core::ThreadSummary) { t.thread_id },
                   holds=held_selected,
                   row=fn(container : view::View, item : () -> mail_core::ThreadSummary) -> Unit {
-                    let _ = container.padding(view::Live::Is((0.0, 0.0, 0.0, desktop_tokens::sp_2)))
+                    let _ = container.padding(view::Live::Is((0.0, 0.0, 0.0, thread_row_gap)))
                     thread_row(
                       container,
                       state,
@@ -453,6 +449,7 @@ fn thread_row(
     children=fn(body : view::View) -> Unit {
       let _ = body
       .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(thread_row_height)))
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Start)))
       .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
@@ -633,4 +630,13 @@ fn thread_row(
     },
   )
   let _ = row.fills_across(view::Live::Is(true))
+  row.reacts(
+    is_selected,
+    fn(on : Bool) -> Unit {
+      if on {
+        row.tree.show_in_sight(row.id())
+      }
+    },
+    at_start=false,
+  )
 }

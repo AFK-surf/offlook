@@ -55,6 +55,15 @@ pub fn mount_overlays(root : view::View, state : MailUiState) -> Unit {
     },
   )
   let _ = desktop_ui::Dialog(root, host=state.add_dialog)
+  root.reacts(
+    fn() { state.add_dialog.is_open() },
+    fn(open : Bool) -> Unit {
+      if !open {
+        state.cancel_add_if_in_flight()
+      }
+    },
+    at_start=false,
+  )
   let _ = desktop_ui::Dialog(root, host=state.manage_dialog)
   let _ = desktop_ui::AlertDialog(root, host=state.confirm_remove_dialog)
   let _ = desktop_ui::Sonner(root, host=state.notices, position=desktop_ui::SonnerPosition::BottomStart)
@@ -84,7 +93,11 @@ pub fn onboarding_view(parent : view::View, state : MailUiState) -> Unit {
           let _ = desktop_ui::Label(
             head,
             text=fn() {
-              match state.add_step.get() {
+              let effective = match state.add_step.get() {
+                .Connected(_) if state.snapshot.get().accounts.is_empty() => AddAccountStep::PickProvider
+                other => other
+              }
+              match effective {
                 .PickProvider => "连接你的邮箱"
                 .OAuthWaiting(.Google) => "用 Google 登录"
                 .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
@@ -378,11 +391,8 @@ fn show_compose_modal(state : MailUiState) -> Unit {
 
 ///| Opens the "添加邮箱" modal dialog driven by the shared async `AddAccountStep` state machine.
 fn show_add_account_modal(state : MailUiState) -> Unit {
+  state.clear_add_account_secrets()
   state.add_step.set(AddAccountStep::PickProvider)
-  state.imap_email_error.set(false)
-  state.imap_pass_error.set(false)
-  state.imap_show_advanced.set(false)
-  state.oauth_show_custom.set(false)
 
   state.add_dialog.show(
     title=fn() {
@@ -401,6 +411,10 @@ fn show_add_account_modal(state : MailUiState) -> Unit {
       account_binding_flow(body, state, embedded=false)
     },
     actions=[],
+    closes=fn() {
+      state.cancel_add_if_in_flight()
+      true
+    },
   )
 }
 
@@ -408,7 +422,17 @@ fn show_add_account_modal(state : MailUiState) -> Unit {
 #render_thread
 fn account_binding_flow(parent : view::View, state : MailUiState, embedded~ : Bool) -> Unit {
   parent.pick(
-    fn() { state.add_step.get() },
+    fn() {
+      let step = state.add_step.get()
+      if embedded && state.snapshot.get().accounts.is_empty() {
+        match step {
+          .Connected(_) => AddAccountStep::PickProvider
+          other => other
+        }
+      } else {
+        step
+      }
+    },
     fn(slot : view::View, step : AddAccountStep) -> Unit {
       match step {
         .PickProvider => add_provider_picker(slot, state)
@@ -771,6 +795,7 @@ fn submit_imap_form(state : MailUiState) -> Unit {
     smtp_host: smtp_h,
     oauth_client_id: "",
   }
+  state.add_attempt_seq.v = state.add_attempt_seq.v + 1
   state.last_add_request.v = Some(req)
   state.add_step.set(AddAccountStep::Connecting(em))
   match state.callbacks.on_add_account {
