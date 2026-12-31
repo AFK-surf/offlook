@@ -487,12 +487,13 @@ fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
 }
 
 struct UndoFolderItem {
+  account_id : String
   id : String
   folder : String
-  unread : Bool
 }
 
 struct UndoBoolItem {
+  account_id : String
   id : String
   value : Bool
 }
@@ -502,9 +503,9 @@ fn encode_undo_folder_payload(label : String, items : Array[UndoFolderItem]) -> 
   for it in items {
     arr.push(
       json::JsonValue::JObj([
+        json::field("account_id", json::JsonValue::JStr(it.account_id)),
         json::field("id", json::JsonValue::JStr(it.id)),
         json::field("folder", json::JsonValue::JStr(it.folder)),
-        json::field("unread", json::JsonValue::JBool(it.unread)),
       ]),
     )
   }
@@ -531,6 +532,10 @@ fn decode_undo_folder_payload(raw : String) -> Result[(String, Array[UndoFolderI
   }
   let out : Array[UndoFolderItem] = []
   for x in items_val {
+    let account_id = match json_req_str(x, "account_id") {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
     let id = match json_req_str(x, "id") {
       Ok(s) => s
       Err(e) => return Err(e)
@@ -539,11 +544,7 @@ fn decode_undo_folder_payload(raw : String) -> Result[(String, Array[UndoFolderI
       Ok(s) => s
       Err(e) => return Err(e)
     }
-    let unread = match json_req_bool(x, "unread") {
-      Ok(b) => b
-      Err(e) => return Err(e)
-    }
-    out.push(UndoFolderItem::{ id, folder, unread })
+    out.push(UndoFolderItem::{ account_id, id, folder })
   }
   Ok((label, out))
 }
@@ -553,6 +554,7 @@ fn encode_undo_bool_payload(label : String, items : Array[UndoBoolItem]) -> Stri
   for it in items {
     arr.push(
       json::JsonValue::JObj([
+        json::field("account_id", json::JsonValue::JStr(it.account_id)),
         json::field("id", json::JsonValue::JStr(it.id)),
         json::field("value", json::JsonValue::JBool(it.value)),
       ]),
@@ -581,6 +583,10 @@ fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]
   }
   let out : Array[UndoBoolItem] = []
   for x in items_val {
+    let account_id = match json_req_str(x, "account_id") {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
     let id = match json_req_str(x, "id") {
       Ok(s) => s
       Err(e) => return Err(e)
@@ -589,27 +595,37 @@ fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]
       Ok(b) => b
       Err(e) => return Err(e)
     }
-    out.push(UndoBoolItem::{ id, value })
+    out.push(UndoBoolItem::{ account_id, id, value })
   }
   Ok((label, out))
 }
 
-fn encode_undo_rsvp_payload(label : String, message_id : String, prev_invite_json : String) -> String {
+fn encode_undo_rsvp_payload(
+  label : String,
+  account_id : String,
+  message_id : String,
+  prev_invite_json : String,
+) -> String {
   json::stringify(
     json::JsonValue::JObj([
       json::field("label", json::JsonValue::JStr(label)),
+      json::field("account_id", json::JsonValue::JStr(account_id)),
       json::field("message_id", json::JsonValue::JStr(message_id)),
       json::field("prev_invite_json", json::JsonValue::JStr(prev_invite_json)),
     ]),
   )
 }
 
-fn decode_undo_rsvp_payload(raw : String) -> Result[(String, String, String), StoreError] {
+fn decode_undo_rsvp_payload(raw : String) -> Result[(String, String, String, String), StoreError] {
   let v = match json::parse(raw) {
     Ok(parsed) => parsed
     Err(e) => return Err(StoreError::Codec("undo rsvp json: " + e))
   }
   let label = match json_req_str(v, "label") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let account_id = match json_req_str(v, "account_id") {
     Ok(s) => s
     Err(e) => return Err(e)
   }
@@ -621,7 +637,7 @@ fn decode_undo_rsvp_payload(raw : String) -> Result[(String, String, String), St
     Ok(s) => s
     Err(e) => return Err(e)
   }
-  Ok((label, message_id, prev_invite_json))
+  Ok((label, account_id, message_id, prev_invite_json))
 }
 
 fn extract_undo_label(payload_json : String) -> Option[String] {

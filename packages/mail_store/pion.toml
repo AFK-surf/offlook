@@ -9,9 +9,6 @@ mail_core = { workspace = true }
 sqlite = { workspace = true }
 fts = { workspace = true }
 fs_ops = { workspace = true }
-time = { workspace = true }
-crypto = { workspace = true }
-base64 = { workspace = true }
 
 [native]
 allow_deps = ["sqlite", "fs_ops"]

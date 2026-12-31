@@ -1,10 +1,12 @@
-///| Atomic, path-traversal-safe local attachment cache backed by `fs_ops`.
+///| Atomic, path-traversal-safe, symlink-safe local attachment cache backed by `fs_ops`.
 
 import "fs_ops"
 
 pub struct AttachmentCache {
   priv root_dir : String
 }
+
+let dir_mode_private : Int = 448 // 0o700
 
 fn map_fs_err(e : fs_ops::FsError) -> StoreError {
   StoreError::Io(e.message())
@@ -23,9 +25,55 @@ fn trim_trailing_seps(path : String) -> String {
   path.slice(0, end)
 }
 
-///| Strictly validates a single cache path segment (`account_id` or `attachment_id`).
-///| Rejects empty strings, `.`, `..`, path separators (`/` or `\`), `:`, NUL, control chars,
-///| and embedded `..` sequences.
+fn ascii_upper_stem(segment : String) -> String {
+  let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let n = segment.length()
+  let mut end = n
+  let mut i = 0
+  while i < n {
+    if segment.code_unit_at(i) == 46 {
+      end = i
+      break
+    }
+    i = i + 1
+  }
+  let sb = StringBuilder::new()
+  i = 0
+  while i < end {
+    let b = segment.code_unit_at(i)
+    if b >= 97 && b <= 122 {
+      let idx = b - 97
+      sb.write_string(upper.slice(idx, idx + 1))
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn is_windows_reserved_name(segment : String) -> Bool {
+  let stem = ascii_upper_stem(segment)
+  if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" {
+    return true
+  }
+  if stem.length() == 4 {
+    let b3 = stem.code_unit_at(3)
+    if b3 >= 49 && b3 <= 57 {
+      let pref = stem.slice(0, 3)
+      if pref == "COM" || pref == "LPT" {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| Strictly validates a single cache path segment (`account_id` or `safe_id`).
+///| Rejects empty strings, `.`, `..`, embedded `..`, path separators (`/` or `\`), `:`,
+///| control characters (`< 32` and `0x7F`), trailing space or `.`, and case-insensitive
+///| Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`,
+///| including forms with extensions such as `NUL.pdf`).
 pub fn validate_cache_segment(segment : String) -> Result[Unit, StoreError] {
   let n = segment.length()
   if n == 0 {
@@ -37,37 +85,56 @@ pub fn validate_cache_segment(segment : String) -> Result[Unit, StoreError] {
   if segment.contains("..") {
     return Err(StoreError::InvalidInput("cache path segment must not contain '..'"))
   }
+  let last = segment.code_unit_at(n - 1)
+  if last == 32 || last == 46 {
+    return Err(
+      StoreError::InvalidInput("cache path segment must not end with space or '.'"),
+    )
+  }
   let mut i = 0
   while i < n {
     let b = segment.code_unit_at(i)
-    if b == 47 || b == 92 || b == 58 || b == 0 || b < 32 {
+    if b == 47 || b == 92 || b == 58 || b == 0 || b < 32 || b == 127 {
       return Err(
         StoreError::InvalidInput("cache path segment contains forbidden path character"),
       )
     }
     i = i + 1
   }
+  if is_windows_reserved_name(segment) {
+    return Err(
+      StoreError::InvalidInput("cache path segment uses reserved Windows device name"),
+    )
+  }
   Ok(())
 }
 
-///| Creates an `AttachmentCache` rooted at `root_dir`.
+///| Creates an `AttachmentCache` rooted at `root_dir` (`0o700`, refusing symlinks).
 pub fn AttachmentCache::new(root_dir : String) -> Result[AttachmentCache, StoreError] {
   if root_dir.trim() == "" {
     return Err(StoreError::InvalidInput("cache root_dir must not be empty"))
   }
   let clean = trim_trailing_seps(root_dir)
-  match fs_ops::mkdir_p(clean, mode=0) {
-    Ok(_) => Ok(AttachmentCache::{ root_dir: clean })
+  match fs_ops::mkdir_p(clean, mode=dir_mode_private) {
+    Ok(_) => ()
+    Err(e) => return Err(map_fs_err(e))
+  }
+  match fs_ops::stat_under_nofollow(clean, "") {
+    Ok(st) =>
+    match st.kind {
+      fs_ops::FileKind::Dir => Ok(AttachmentCache::{ root_dir: clean })
+      _ => Err(StoreError::Io("cache root_dir must be a real directory"))
+    }
     Err(e) => Err(map_fs_err(e))
   }
 }
 
-///| Computes the validated path `<root_dir>/<account_id>/<safe_id>`.
-pub fn AttachmentCache::path_for(
+fn AttachmentCache::rel_for(
   self : AttachmentCache,
   account_id : String,
   safe_id : String,
 ) -> Result[String, StoreError] {
+  let _ = self.root_dir
   match validate_cache_segment(account_id) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -76,81 +143,96 @@ pub fn AttachmentCache::path_for(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  Ok(self.root_dir + "/" + account_id + "/" + safe_id)
+  Ok(account_id + "/" + safe_id)
 }
 
-///| Atomically writes `data` to `<root_dir>/<account_id>/<safe_id>` via temp file + rename.
+///| Computes the validated path `<root_dir>/<account_id>/<safe_id>`.
+pub fn AttachmentCache::path_for(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+) -> Result[String, StoreError] {
+  let rel = match self.rel_for(account_id, safe_id) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  Ok(self.root_dir + "/" + rel)
+}
+
+///| Atomically writes `data` to `<root_dir>/<account_id>/<safe_id>` via root-confined
+///| no-follow temp file + fsync + rename (`0o700` dir, `0o600` file).
 pub fn AttachmentCache::put(
   self : AttachmentCache,
   account_id : String,
   safe_id : String,
   data : Bytes,
 ) -> Result[String, StoreError] {
-  let target = match self.path_for(account_id, safe_id) {
-    Ok(p) => p
+  let rel = match self.rel_for(account_id, safe_id) {
+    Ok(r) => r
     Err(e) => return Err(e)
   }
-  let acc_dir = self.root_dir + "/" + account_id
-  match fs_ops::mkdir_p(acc_dir, mode=0) {
+  match fs_ops::ensure_dir_mode_under_nofollow(self.root_dir, account_id, dir_mode_private) {
     Ok(_) => ()
     Err(e) => return Err(map_fs_err(e))
   }
-  match fs_ops::write_file_atomic(target, data, mode=-1, sync_dir=true) {
-    Ok(_) => Ok(target)
+  match fs_ops::write_atomic_under_nofollow(self.root_dir, rel, data, mode=0) {
+    Ok(_) => Ok(self.root_dir + "/" + rel)
     Err(e) => Err(map_fs_err(e))
   }
 }
 
-///| Reads cached attachment bytes, returning `Ok(None)` when absent.
+///| Reads cached attachment bytes without following symlinks, returning `Ok(None)` when absent.
 pub fn AttachmentCache::get(
   self : AttachmentCache,
   account_id : String,
   safe_id : String,
 ) -> Result[Option[Bytes], StoreError] {
-  let target = match self.path_for(account_id, safe_id) {
-    Ok(p) => p
+  let rel = match self.rel_for(account_id, safe_id) {
+    Ok(r) => r
     Err(e) => return Err(e)
   }
-  match fs_ops::read_file(target) {
-    Ok(bytes) => Ok(Some(bytes))
+  match fs_ops::read_under_nofollow(self.root_dir, rel) {
+    Ok(ur) => Ok(Some(ur.data))
     Err(fs_ops::FsError::NotFound) => Ok(None)
     Err(e) => Err(map_fs_err(e))
   }
 }
 
-///| Returns `true` if `<root_dir>/<account_id>/<safe_id>` exists on disk.
+///| Returns `true` if `<root_dir>/<account_id>/<safe_id>` exists as a regular file.
+///| Rejects symlinks.
 pub fn AttachmentCache::exists(
   self : AttachmentCache,
   account_id : String,
   safe_id : String,
 ) -> Result[Bool, StoreError] {
-  let target = match self.path_for(account_id, safe_id) {
-    Ok(p) => p
+  let rel = match self.rel_for(account_id, safe_id) {
+    Ok(r) => r
     Err(e) => return Err(e)
   }
-  match fs_ops::stat(target) {
-    Ok(_) => Ok(true)
+  match fs_ops::stat_under_nofollow(self.root_dir, rel) {
+    Ok(st) =>
+    match st.kind {
+      fs_ops::FileKind::File => Ok(true)
+      fs_ops::FileKind::Link => Err(StoreError::Io("symlink refused in attachment cache"))
+      _ => Ok(false)
+    }
     Err(fs_ops::FsError::NotFound) => Ok(false)
     Err(e) => Err(map_fs_err(e))
   }
 }
 
-///| Deletes a cached attachment, returning `true` if it existed.
+///| Atomically deletes a cached attachment without following symlinks (zero TOCTOU).
+///| Returns `Ok(true)` if removed, `Ok(false)` if absent.
 pub fn AttachmentCache::delete(
   self : AttachmentCache,
   account_id : String,
   safe_id : String,
 ) -> Result[Bool, StoreError] {
-  let target = match self.path_for(account_id, safe_id) {
-    Ok(p) => p
+  let rel = match self.rel_for(account_id, safe_id) {
+    Ok(r) => r
     Err(e) => return Err(e)
   }
-  match fs_ops::stat(target) {
-    Ok(_) => ()
-    Err(fs_ops::FsError::NotFound) => return Ok(false)
-    Err(e) => return Err(map_fs_err(e))
-  }
-  match fs_ops::remove(target, recursive=false) {
+  match fs_ops::unlink_under_nofollow(self.root_dir, rel) {
     Ok(_) => Ok(true)
     Err(fs_ops::FsError::NotFound) => Ok(false)
     Err(e) => Err(map_fs_err(e))

@@ -106,6 +106,18 @@ test "AttachmentCache rejects path traversal and invalid segments" {
     "foo..bar",
     "drive:file",
     "line\nbreak",
+    "trailing ",
+    "trailing.",
+    "CON",
+    "con",
+    "PRN",
+    "AUX",
+    "NUL",
+    "NUL.pdf",
+    "com1",
+    "COM9.txt",
+    "lpt1.bin",
+    "LPT9",
   ]
   let sample = "secret".to_bytes()
   for bad in bad_segments {
@@ -139,4 +151,65 @@ test "AttachmentCache rejects path traversal and invalid segments" {
     }
   }
   cleanup_temp_dir(dir)
+}
+
+test "AttachmentCache refuses symlink traversal on get, exists, and put" {
+  let dir = make_temp_dir("cache_sym")
+  let outside_dir = make_temp_dir("cache_outside")
+  let outside_file = outside_dir + "/secret.txt"
+  match fs_ops::write_file_atomic(outside_file, "outside-secret".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      cleanup_temp_dir(outside_dir)
+      panic("write outside file failed: " + e.message())
+    }
+  }
+  let cache = match AttachmentCache::new(dir) {
+    Ok(c) => c
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      cleanup_temp_dir(outside_dir)
+      panic("AttachmentCache::new failed: " + e.message())
+    }
+  }
+  let _ = fs_ops::mkdir_p(dir + "/acc-sym", mode=448)
+  // On unprivileged Windows environments symlink creation may return PermissionDenied;
+  // when symlink creation succeeds (Linux/macOS/privileged Windows), enforce strict rejection.
+  match fs_ops::symlink(outside_file, dir + "/acc-sym/escape.bin", is_dir=false) {
+    Ok(_) => {
+      match cache.get("acc-sym", "escape.bin") {
+        Err(StoreError::Io(_)) => ()
+        _ => {
+          cleanup_temp_dir(dir)
+          cleanup_temp_dir(outside_dir)
+          panic("expected get to refuse symlink")
+        }
+      }
+      match cache.exists("acc-sym", "escape.bin") {
+        Err(StoreError::Io(_)) => ()
+        _ => {
+          cleanup_temp_dir(dir)
+          cleanup_temp_dir(outside_dir)
+          panic("expected exists to refuse symlink")
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  match fs_ops::symlink(outside_dir, dir + "/acc-dirlink", is_dir=true) {
+    Ok(_) => {
+      match cache.put("acc-dirlink", "payload.bin", "data".to_bytes()) {
+        Err(StoreError::Io(_)) => ()
+        _ => {
+          cleanup_temp_dir(dir)
+          cleanup_temp_dir(outside_dir)
+          panic("expected put to refuse symlinked account dir")
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  cleanup_temp_dir(dir)
+  cleanup_temp_dir(outside_dir)
 }

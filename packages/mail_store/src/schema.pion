@@ -65,7 +65,8 @@ pub fn query_journal_mode(db : sqlite::Db) -> Result[String, StoreError] {
 
 ///| Returns the highest applied schema version, or `0` if none applied yet.
 pub fn schema_version(db : sqlite::Db) -> Result[Int64, StoreError] {
-  match db.exec(
+  match
+  db.exec(
     "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
   ) {
     Ok(_) => ()
@@ -102,7 +103,7 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
     "updated_at_ms INTEGER NOT NULL" +
     ");",
     "CREATE TABLE IF NOT EXISTS messages (" +
-    "id TEXT PRIMARY KEY, " +
+    "id TEXT NOT NULL, " +
     "account_id TEXT NOT NULL, " +
     "thread_id TEXT NOT NULL, " +
     "folder TEXT NOT NULL, " +
@@ -121,14 +122,17 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
     "starred INTEGER NOT NULL, " +
     "attachments_json TEXT NOT NULL, " +
     "invite_json TEXT, " +
-    "updated_at_ms INTEGER NOT NULL" +
+    "updated_at_ms INTEGER NOT NULL, " +
+    "PRIMARY KEY (account_id, id)" +
     ");",
     "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_sent ON messages(account_id, folder, sent_at_ms DESC);",
     "CREATE INDEX IF NOT EXISTS idx_messages_thread_sent ON messages(thread_id, sent_at_ms ASC);",
     "CREATE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id);",
     "CREATE TABLE IF NOT EXISTS outbox (" +
-    "id TEXT PRIMARY KEY, " +
+    "seq INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "id TEXT NOT NULL UNIQUE, " +
     "account_id TEXT NOT NULL, " +
+    "draft_id TEXT NOT NULL, " +
     "draft_json TEXT NOT NULL, " +
     "send_after_ms INTEGER NOT NULL, " +
     "state TEXT NOT NULL, " +
@@ -136,14 +140,17 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
     "created_at_ms INTEGER NOT NULL" +
     ");",
     "CREATE INDEX IF NOT EXISTS idx_outbox_state_send_after ON outbox(state, send_after_ms ASC);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_draft ON outbox(account_id, draft_id) WHERE draft_id != '' AND state IN ('pending', 'sending');",
     "CREATE TABLE IF NOT EXISTS undo_log (" +
     "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "account_id TEXT NOT NULL DEFAULT '', " +
     "action_kind TEXT NOT NULL, " +
     "payload_json TEXT NOT NULL, " +
     "created_at_ms INTEGER NOT NULL, " +
     "expires_at_ms INTEGER NOT NULL" +
     ");",
     "CREATE INDEX IF NOT EXISTS idx_undo_log_created ON undo_log(id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_undo_log_account_id ON undo_log(account_id, id DESC);",
   ]
   for ddl in ddls {
     match db.exec(ddl) {
@@ -151,9 +158,8 @@ fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreErro
       Err(e) => return Err(map_sql_err(e))
     }
   }
-  let stmt = match db.prepare(
-    "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?);",
-  ) {
+  let stmt = match
+  db.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?);") {
     Ok(s) => s
     Err(e) => return Err(map_sql_err(e))
   }
