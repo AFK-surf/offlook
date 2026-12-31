@@ -1,0 +1,142 @@
+///| Tests for atomic attachment cache and path-traversal rejection.
+
+test "AttachmentCache atomic put, get, overwrite, exists, and delete" {
+  let dir = make_temp_dir("cache")
+  let cache = match AttachmentCache::new(dir) {
+    Ok(c) => c
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("AttachmentCache::new failed: " + e.message())
+    }
+  }
+  let initial_exists = match cache.exists("acc-work", "att-001.pdf") {
+    Ok(b) => b
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("exists failed: " + e.message())
+    }
+  }
+  assert(!initial_exists)
+  let missing = match cache.get("acc-work", "att-001.pdf") {
+    Ok(v) => v
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("get missing failed: " + e.message())
+    }
+  }
+  assert(missing is None)
+
+  let payload1 = "hello-attachment-v1".to_bytes()
+  let path1 = match cache.put("acc-work", "att-001.pdf", payload1) {
+    Ok(p) => p
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("put v1 failed: " + e.message())
+    }
+  }
+  assert(path1.ends_with("/acc-work/att-001.pdf"))
+
+  let read1 = match cache.get("acc-work", "att-001.pdf") {
+    Ok(Some(b)) => b
+    Ok(None) => {
+      cleanup_temp_dir(dir)
+      panic("expected cached bytes after put")
+    }
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("get v1 failed: " + e.message())
+    }
+  }
+  assert(read1.as_view().to_string() == "hello-attachment-v1")
+
+  // Atomic overwrite replaces previous contents cleanly.
+  let payload2 = "updated-attachment-v2-中文".to_bytes()
+  match cache.put("acc-work", "att-001.pdf", payload2) {
+    Ok(_) => ()
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("put v2 failed: " + e.message())
+    }
+  }
+  let read2 = match cache.get("acc-work", "att-001.pdf") {
+    Ok(Some(b)) => b
+    _ => {
+      cleanup_temp_dir(dir)
+      panic("expected updated bytes")
+    }
+  }
+  assert(read2.as_view().to_string() == "updated-attachment-v2-中文")
+
+  let deleted = match cache.delete("acc-work", "att-001.pdf") {
+    Ok(b) => b
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("delete failed: " + e.message())
+    }
+  }
+  assert(deleted)
+  let deleted_again = match cache.delete("acc-work", "att-001.pdf") {
+    Ok(b) => b
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("second delete failed: " + e.message())
+    }
+  }
+  assert(!deleted_again)
+  cleanup_temp_dir(dir)
+}
+
+test "AttachmentCache rejects path traversal and invalid segments" {
+  let dir = make_temp_dir("cache_sec")
+  let cache = match AttachmentCache::new(dir) {
+    Ok(c) => c
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("AttachmentCache::new failed: " + e.message())
+    }
+  }
+  let bad_segments = [
+    "",
+    ".",
+    "..",
+    "../escape",
+    "..\\escape",
+    "a/b",
+    "a\\b",
+    "foo..bar",
+    "drive:file",
+    "line\nbreak",
+  ]
+  let sample = "secret".to_bytes()
+  for bad in bad_segments {
+    match cache.path_for(bad, "safe-id") {
+      Err(StoreError::InvalidInput(_)) => ()
+      _ => {
+        cleanup_temp_dir(dir)
+        panic("expected InvalidInput for bad account_id: " + bad)
+      }
+    }
+    match cache.path_for("acc-work", bad) {
+      Err(StoreError::InvalidInput(_)) => ()
+      _ => {
+        cleanup_temp_dir(dir)
+        panic("expected InvalidInput for bad safe_id: " + bad)
+      }
+    }
+    match cache.put("acc-work", bad, sample) {
+      Err(StoreError::InvalidInput(_)) => ()
+      _ => {
+        cleanup_temp_dir(dir)
+        panic("expected put InvalidInput for bad safe_id: " + bad)
+      }
+    }
+    match cache.get(bad, "safe-id") {
+      Err(StoreError::InvalidInput(_)) => ()
+      _ => {
+        cleanup_temp_dir(dir)
+        panic("expected get InvalidInput for bad account_id: " + bad)
+      }
+    }
+  }
+  cleanup_temp_dir(dir)
+}

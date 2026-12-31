@@ -1,0 +1,158 @@
+///| Atomic, path-traversal-safe local attachment cache backed by `fs_ops`.
+
+import "fs_ops"
+
+pub struct AttachmentCache {
+  priv root_dir : String
+}
+
+fn map_fs_err(e : fs_ops::FsError) -> StoreError {
+  StoreError::Io(e.message())
+}
+
+fn trim_trailing_seps(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 {
+    let b = path.code_unit_at(end - 1)
+    if b == 47 || b == 92 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  path.slice(0, end)
+}
+
+///| Strictly validates a single cache path segment (`account_id` or `attachment_id`).
+///| Rejects empty strings, `.`, `..`, path separators (`/` or `\`), `:`, NUL, control chars,
+///| and embedded `..` sequences.
+pub fn validate_cache_segment(segment : String) -> Result[Unit, StoreError] {
+  let n = segment.length()
+  if n == 0 {
+    return Err(StoreError::InvalidInput("cache path segment must not be empty"))
+  }
+  if segment == "." || segment == ".." {
+    return Err(StoreError::InvalidInput("cache path segment must not be '.' or '..'"))
+  }
+  if segment.contains("..") {
+    return Err(StoreError::InvalidInput("cache path segment must not contain '..'"))
+  }
+  let mut i = 0
+  while i < n {
+    let b = segment.code_unit_at(i)
+    if b == 47 || b == 92 || b == 58 || b == 0 || b < 32 {
+      return Err(
+        StoreError::InvalidInput("cache path segment contains forbidden path character"),
+      )
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+///| Creates an `AttachmentCache` rooted at `root_dir`.
+pub fn AttachmentCache::new(root_dir : String) -> Result[AttachmentCache, StoreError] {
+  if root_dir.trim() == "" {
+    return Err(StoreError::InvalidInput("cache root_dir must not be empty"))
+  }
+  let clean = trim_trailing_seps(root_dir)
+  match fs_ops::mkdir_p(clean, mode=0) {
+    Ok(_) => Ok(AttachmentCache::{ root_dir: clean })
+    Err(e) => Err(map_fs_err(e))
+  }
+}
+
+///| Computes the validated path `<root_dir>/<account_id>/<safe_id>`.
+pub fn AttachmentCache::path_for(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+) -> Result[String, StoreError] {
+  match validate_cache_segment(account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match validate_cache_segment(safe_id) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  Ok(self.root_dir + "/" + account_id + "/" + safe_id)
+}
+
+///| Atomically writes `data` to `<root_dir>/<account_id>/<safe_id>` via temp file + rename.
+pub fn AttachmentCache::put(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+  data : Bytes,
+) -> Result[String, StoreError] {
+  let target = match self.path_for(account_id, safe_id) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let acc_dir = self.root_dir + "/" + account_id
+  match fs_ops::mkdir_p(acc_dir, mode=0) {
+    Ok(_) => ()
+    Err(e) => return Err(map_fs_err(e))
+  }
+  match fs_ops::write_file_atomic(target, data, mode=-1, sync_dir=true) {
+    Ok(_) => Ok(target)
+    Err(e) => Err(map_fs_err(e))
+  }
+}
+
+///| Reads cached attachment bytes, returning `Ok(None)` when absent.
+pub fn AttachmentCache::get(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+) -> Result[Option[Bytes], StoreError] {
+  let target = match self.path_for(account_id, safe_id) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match fs_ops::read_file(target) {
+    Ok(bytes) => Ok(Some(bytes))
+    Err(fs_ops::FsError::NotFound) => Ok(None)
+    Err(e) => Err(map_fs_err(e))
+  }
+}
+
+///| Returns `true` if `<root_dir>/<account_id>/<safe_id>` exists on disk.
+pub fn AttachmentCache::exists(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+) -> Result[Bool, StoreError] {
+  let target = match self.path_for(account_id, safe_id) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match fs_ops::stat(target) {
+    Ok(_) => Ok(true)
+    Err(fs_ops::FsError::NotFound) => Ok(false)
+    Err(e) => Err(map_fs_err(e))
+  }
+}
+
+///| Deletes a cached attachment, returning `true` if it existed.
+pub fn AttachmentCache::delete(
+  self : AttachmentCache,
+  account_id : String,
+  safe_id : String,
+) -> Result[Bool, StoreError] {
+  let target = match self.path_for(account_id, safe_id) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match fs_ops::stat(target) {
+    Ok(_) => ()
+    Err(fs_ops::FsError::NotFound) => return Ok(false)
+    Err(e) => return Err(map_fs_err(e))
+  }
+  match fs_ops::remove(target, recursive=false) {
+    Ok(_) => Ok(true)
+    Err(fs_ops::FsError::NotFound) => Ok(false)
+    Err(e) => Err(map_fs_err(e))
+  }
+}

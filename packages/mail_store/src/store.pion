@@ -1,0 +1,2673 @@
+///| Persistent SQLite WAL + CJK BM25 FTS + undo/outbox MailStore.
+
+import "fts"
+import "mail_core"
+import "sqlite"
+
+pub let default_undo_ttl_ms : Int64 = 60000L
+
+#derive(Eq)
+pub enum OutboxState {
+  Pending
+  Sending
+  Sent
+  Cancelled
+  Failed
+}
+
+fn outbox_state_to_str(s : OutboxState) -> String {
+  match s {
+    .Pending => "pending"
+    .Sending => "sending"
+    .Sent => "sent"
+    .Cancelled => "cancelled"
+    .Failed => "failed"
+  }
+}
+
+fn outbox_state_from_str(s : String) -> Result[OutboxState, StoreError] {
+  if s == "pending" {
+    Ok(.Pending)
+  } else if s == "sending" {
+    Ok(.Sending)
+  } else if s == "sent" {
+    Ok(.Sent)
+  } else if s == "cancelled" {
+    Ok(.Cancelled)
+  } else if s == "failed" {
+    Ok(.Failed)
+  } else {
+    Err(StoreError::Codec("unknown outbox state: " + s))
+  }
+}
+
+#derive(Eq)
+pub struct OutboxItem {
+  pub id : String
+  pub account_id : String
+  pub draft : mail_core::DraftPayload
+  pub send_after_ms : Int64
+  pub state : OutboxState
+  pub last_error : Option[String]
+  pub created_at_ms : Int64
+}
+
+pub struct MailStore {
+  priv db : sqlite::Db
+  priv fts_index : fts::Index
+  priv msg_id_to_doc : Map[String, Int64]
+  priv doc_to_msg_id : Map[Int64, String]
+  priv mut next_doc_id : Int64
+  priv mut next_outbox_seq : Int64
+  priv mut closed : Bool
+}
+
+fn bind_opt_text(
+  stmt : sqlite::Stmt,
+  index : Int,
+  opt : Option[String],
+) -> Result[Unit, StoreError] {
+  match opt {
+    Some(s) =>
+    match stmt.bind_text(index, s) {
+      Ok(_) => Ok(())
+      Err(e) => Err(map_sql_err(e))
+    }
+    None =>
+    match stmt.bind_null(index) {
+      Ok(_) => Ok(())
+      Err(e) => Err(map_sql_err(e))
+    }
+  }
+}
+
+fn col_opt_text(stmt : sqlite::Stmt, index : Int) -> Result[Option[String], StoreError] {
+  match stmt.column_type(index) {
+    Ok(sqlite::ColumnType::Null) => Ok(None)
+    Ok(_) =>
+    match stmt.column_text(index) {
+      Ok(s) => Ok(Some(s))
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn build_fts_document(msg : mail_core::Message) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(msg.subject)
+  sb.write_string("\n")
+  sb.write_string(msg.body_text)
+  sb.write_string("\n")
+  sb.write_string(msg.from.name)
+  sb.write_string(" ")
+  sb.write_string(msg.from.email)
+  for a in msg.to {
+    sb.write_string(" ")
+    sb.write_string(a.name)
+    sb.write_string(" ")
+    sb.write_string(a.email)
+  }
+  for a in msg.cc {
+    sb.write_string(" ")
+    sb.write_string(a.name)
+    sb.write_string(" ")
+    sb.write_string(a.email)
+  }
+  for att in msg.attachments {
+    sb.write_string(" ")
+    sb.write_string(att.filename)
+  }
+  sb.to_string()
+}
+
+fn MailStore::index_message(self : MailStore, msg : mail_core::Message) -> Unit {
+  let doc_id = match self.msg_id_to_doc.get(msg.id) {
+    Some(existing) => existing
+    None => {
+      let id = self.next_doc_id
+      self.next_doc_id = self.next_doc_id + 1L
+      self.msg_id_to_doc.set(msg.id, id)
+      self.doc_to_msg_id.set(id, msg.id)
+      id
+    }
+  }
+  self.fts_index.upsert(
+    doc_id,
+    build_fts_document(msg),
+    order_key=msg.sent_at_ms,
+  )
+}
+
+fn MailStore::unindex_message(self : MailStore, msg_id : String) -> Unit {
+  match self.msg_id_to_doc.get(msg_id) {
+    Some(doc_id) => {
+      let _ = self.fts_index.remove(doc_id)
+      self.msg_id_to_doc.remove(msg_id)
+      self.doc_to_msg_id.remove(doc_id)
+    }
+    None => ()
+  }
+}
+
+fn decode_message_row(stmt : sqlite::Stmt) -> Result[(mail_core::Message, String), StoreError] {
+  let id = match stmt.column_text(0) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let account_id = match stmt.column_text(1) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let thread_id = match stmt.column_text(2) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let folder_str = match stmt.column_text(3) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let folder = match folder_from_str(folder_str) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let message_id = match stmt.column_text(4) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let in_reply_to = match col_opt_text(stmt, 5) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let references_json = match stmt.column_text(6) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let references = match decode_string_array(references_json) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let from_name = match stmt.column_text(7) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let from_email = match stmt.column_text(8) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let to_json = match stmt.column_text(9) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let to = match decode_addresses(to_json) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let cc_json = match stmt.column_text(10) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let cc = match decode_addresses(cc_json) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let subject = match stmt.column_text(11) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let body_text = match stmt.column_text(12) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let body_html = match col_opt_text(stmt, 13) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let sent_at_ms = match stmt.column_int64(14) {
+    Ok(n) => n
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let unread_i = match stmt.column_int64(15) {
+    Ok(n) => n
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let starred_i = match stmt.column_int64(16) {
+    Ok(n) => n
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let attachments_json = match stmt.column_text(17) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let attachments = match decode_attachments(attachments_json) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let invite_json = match col_opt_text(stmt, 18) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let invite = match invite_json {
+    Some(raw) =>
+    match decode_invite(raw) {
+      Ok(inv) => Some(inv)
+      Err(e) => return Err(e)
+    }
+    None => None
+  }
+  let msg = mail_core::Message::{
+    id,
+    account_id,
+    folder,
+    message_id,
+    in_reply_to,
+    references,
+    from: mail_core::Address::{ name: from_name, email: from_email },
+    to,
+    cc,
+    subject,
+    body_text,
+    body_html,
+    sent_at_ms,
+    unread: unread_i != 0L,
+    starred: starred_i != 0L,
+    attachments,
+    invite,
+  }
+  Ok((msg, thread_id))
+}
+
+let message_select_cols : String =
+"id, account_id, thread_id, folder, message_id, in_reply_to, references_json, " +
+"from_name, from_email, to_json, cc_json, subject, body_text, body_html, " +
+"sent_at_ms, unread, starred, attachments_json, invite_json"
+
+fn load_all_messages_from_db(db : sqlite::Db) -> Result[Array[(mail_core::Message, String)], StoreError] {
+  let stmt = match db.prepare(
+    "SELECT " + message_select_cols + " FROM messages ORDER BY sent_at_ms DESC, id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let out : Array[(mail_core::Message, String)] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_message_row(stmt) {
+        Ok(pair) => out.push(pair)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+fn load_account_messages_from_db(
+  db : sqlite::Db,
+  account_id : String,
+) -> Result[Array[(mail_core::Message, String)], StoreError] {
+  let stmt = match db.prepare(
+    "SELECT " + message_select_cols + " FROM messages WHERE account_id = ? ORDER BY sent_at_ms ASC, id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(1, account_id) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stmt.finalize()
+      return Err(map_sql_err(e))
+    }
+  }
+  let out : Array[(mail_core::Message, String)] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_message_row(stmt) {
+        Ok(pair) => out.push(pair)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+fn init_store(db : sqlite::Db) -> Result[MailStore, StoreError] {
+  match apply_pragmas(db) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = db.close()
+      return Err(e)
+    }
+  }
+  match migrate(db, now_ms=0L) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = db.close()
+      return Err(e)
+    }
+  }
+  let store = MailStore::{
+    db,
+    fts_index: fts::Index::new(),
+    msg_id_to_doc: Map::new(),
+    doc_to_msg_id: Map::new(),
+    next_doc_id: 1L,
+    next_outbox_seq: 1L,
+    closed: false,
+  }
+  let existing = match load_all_messages_from_db(store.db) {
+    Ok(rows) => rows
+    Err(e) => {
+      let _ = store.db.close()
+      return Err(e)
+    }
+  }
+  for pair in existing {
+    store.index_message(pair.0)
+  }
+  Ok(store)
+}
+
+///| Opens a persistent file-backed SQLite WAL `MailStore` and hydrates its FTS index.
+pub fn MailStore::open(path : String) -> Result[MailStore, StoreError] {
+  if path.trim() == "" {
+    return Err(StoreError::InvalidInput("database path must not be empty"))
+  }
+  let db = match sqlite::Db::open(path, busy_timeout_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(map_sql_err(e))
+  }
+  init_store(db)
+}
+
+///| Opens an in-memory SQLite `MailStore` for fast tests and ephemeral usage.
+pub fn MailStore::open_in_memory() -> Result[MailStore, StoreError] {
+  let db = match sqlite::Db::open_in_memory(busy_timeout_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(map_sql_err(e))
+  }
+  init_store(db)
+}
+
+///| Closes the underlying SQLite connection. Safe to call multiple times.
+pub fn MailStore::close(self : MailStore) -> Result[Unit, StoreError] {
+  if self.closed {
+    return Ok(())
+  }
+  self.closed = true
+  match self.db.close() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+///| Returns the active SQLite `journal_mode` (e.g. `"wal"` for file-backed stores).
+pub fn MailStore::journal_mode(self : MailStore) -> Result[String, StoreError] {
+  query_journal_mode(self.db)
+}
+
+///| Returns the applied schema migration version.
+pub fn MailStore::schema_version(self : MailStore) -> Result[Int64, StoreError] {
+  schema_version(self.db)
+}
+
+///| Returns the number of documents currently indexed in the in-memory FTS index.
+pub fn MailStore::fts_doc_count(self : MailStore) -> Int {
+  self.fts_index.len()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts CRUD
+// ---------------------------------------------------------------------------------------------
+
+pub fn MailStore::upsert_account(
+  self : MailStore,
+  account : mail_core::Account,
+  now_ms~ : Int64 = 0L,
+) -> Result[Unit, StoreError] {
+  if account.id.trim() == "" {
+    return Err(StoreError::InvalidInput("account.id must not be empty"))
+  }
+  let (cursor_kind, cursor_value) = cursor_to_pair(account.cursor)
+  let (status_kind, status_error) = status_to_pair(account.status)
+  let stmt = match self.db.prepare(
+    "INSERT INTO accounts(id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error, updated_at_ms) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(id) DO UPDATE SET " +
+    "display_name=excluded.display_name, email=excluded.email, provider=excluded.provider, " +
+    "cursor_kind=excluded.cursor_kind, cursor_value=excluded.cursor_value, " +
+    "status_kind=excluded.status_kind, status_error=excluded.status_error, updated_at_ms=excluded.updated_at_ms;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = run_upsert_account_stmt(
+    stmt,
+    account,
+    cursor_kind,
+    cursor_value,
+    status_kind,
+    status_error,
+    now_ms,
+  )
+  let _ = stmt.finalize()
+  res
+}
+
+fn run_upsert_account_stmt(
+  stmt : sqlite::Stmt,
+  account : mail_core::Account,
+  cursor_kind : Option[String],
+  cursor_value : Option[String],
+  status_kind : String,
+  status_error : Option[String],
+  now_ms : Int64,
+) -> Result[Unit, StoreError] {
+  match stmt.bind_text(1, account.id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(2, account.display_name) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(3, account.email) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(4, provider_to_str(account.provider)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match bind_opt_text(stmt, 5, cursor_kind) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match bind_opt_text(stmt, 6, cursor_value) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_text(7, status_kind) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match bind_opt_text(stmt, 8, status_error) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_int64(9, now_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.step() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn decode_account_row(stmt : sqlite::Stmt) -> Result[mail_core::Account, StoreError] {
+  let id = match stmt.column_text(0) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let display_name = match stmt.column_text(1) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let email = match stmt.column_text(2) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let provider_str = match stmt.column_text(3) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let provider = match provider_from_str(provider_str) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let cursor_kind = match col_opt_text(stmt, 4) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let cursor_value = match col_opt_text(stmt, 5) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let cursor = match cursor_from_pair(cursor_kind, cursor_value) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let status_kind = match stmt.column_text(6) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let status_error = match col_opt_text(stmt, 7) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let status = match status_from_pair(status_kind, status_error) {
+    Ok(st) => st
+    Err(e) => return Err(e)
+  }
+  Ok(mail_core::Account::{ id, display_name, email, provider, cursor, status })
+}
+
+pub fn MailStore::get_account(
+  self : MailStore,
+  account_id : String,
+) -> Result[Option[mail_core::Account], StoreError] {
+  let stmt = match self.db.prepare(
+    "SELECT id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error " +
+    "FROM accounts WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, account_id) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_account_row(stmt) {
+        Ok(a) => Ok(Some(a))
+        Err(e) => Err(e)
+      }
+      Ok(sqlite::StepResult::Done) => Ok(None)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+pub fn MailStore::list_accounts(self : MailStore) -> Result[Array[mail_core::Account], StoreError] {
+  let stmt = match self.db.prepare(
+    "SELECT id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error " +
+    "FROM accounts ORDER BY id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let out : Array[mail_core::Account] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_account_row(stmt) {
+        Ok(a) => out.push(a)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+pub fn MailStore::delete_account(self : MailStore, account_id : String) -> Result[Unit, StoreError] {
+  let removed_ids = match self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Array[String], StoreError] {
+      let ids : Array[String] = []
+      let q = match tx.prepare("SELECT id FROM messages WHERE account_id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      match q.bind_text(1, account_id) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = q.finalize()
+          return Err(map_sql_err(e))
+        }
+      }
+      let mut q_err : Option[StoreError] = None
+      while true {
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match q.column_text(0) {
+            Ok(mid) => ids.push(mid)
+            Err(e) => {
+              q_err = Some(map_sql_err(e))
+              break
+            }
+          }
+          Ok(sqlite::StepResult::Done) => break
+          Err(e) => {
+            q_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = q.finalize()
+      match q_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      let del_stmts = [
+        "DELETE FROM messages WHERE account_id = ?;",
+        "DELETE FROM outbox WHERE account_id = ?;",
+        "DELETE FROM accounts WHERE id = ?;",
+      ]
+      for sql in del_stmts {
+        let s = match tx.prepare(sql) {
+          Ok(st) => st
+          Err(e) => return Err(map_sql_err(e))
+        }
+        let step_res = match s.bind_text(1, account_id) {
+          Ok(_) =>
+          match s.step() {
+            Ok(_) => Ok(())
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        let _ = s.finalize()
+        match step_res {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(ids)
+    },
+    map_sql_err,
+  ) {
+    Ok(ids) => ids
+    Err(e) => return Err(e)
+  }
+  for mid in removed_ids {
+    self.unindex_message(mid)
+  }
+  Ok(())
+}
+
+pub fn MailStore::update_cursor(
+  self : MailStore,
+  account_id : String,
+  cursor : Option[mail_core::SyncCursor],
+  now_ms~ : Int64 = 0L,
+) -> Result[Unit, StoreError] {
+  let (kind, cur_val) = cursor_to_pair(cursor)
+  let stmt = match self.db.prepare(
+    "UPDATE accounts SET cursor_kind = ?, cursor_value = ?, updated_at_ms = ? WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = run_update_cursor_stmt(stmt, kind, cur_val, now_ms, account_id)
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) =>
+    match self.db.changes() {
+      Ok(n) =>
+      if n == 0L {
+        Err(StoreError::NotFound("account: " + account_id))
+      } else {
+        Ok(())
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn run_update_cursor_stmt(
+  stmt : sqlite::Stmt,
+  kind : Option[String],
+  cur_val : Option[String],
+  now_ms : Int64,
+  account_id : String,
+) -> Result[Unit, StoreError] {
+  match bind_opt_text(stmt, 1, kind) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match bind_opt_text(stmt, 2, cur_val) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_int64(3, now_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(4, account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.step() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+pub fn MailStore::update_sync_status(
+  self : MailStore,
+  account_id : String,
+  status : mail_core::SyncStatus,
+  now_ms~ : Int64 = 0L,
+) -> Result[Unit, StoreError] {
+  let (kind, err_msg) = status_to_pair(status)
+  let stmt = match self.db.prepare(
+    "UPDATE accounts SET status_kind = ?, status_error = ?, updated_at_ms = ? WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = run_update_status_stmt(stmt, kind, err_msg, now_ms, account_id)
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) =>
+    match self.db.changes() {
+      Ok(n) =>
+      if n == 0L {
+        Err(StoreError::NotFound("account: " + account_id))
+      } else {
+        Ok(())
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn run_update_status_stmt(
+  stmt : sqlite::Stmt,
+  kind : String,
+  err_msg : Option[String],
+  now_ms : Int64,
+  account_id : String,
+) -> Result[Unit, StoreError] {
+  match stmt.bind_text(1, kind) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match bind_opt_text(stmt, 2, err_msg) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_int64(3, now_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(4, account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.step() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages batch upsert & delete (with RFC 5322 thread_id reconciliation)
+// ---------------------------------------------------------------------------------------------
+
+fn bind_and_step_upsert_message(
+  stmt : sqlite::Stmt,
+  msg : mail_core::Message,
+  initial_thread_id : String,
+  now_ms : Int64,
+) -> Result[Unit, StoreError] {
+  match stmt.reset() {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.clear_bindings() {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(1, msg.id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(2, msg.account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(3, initial_thread_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(4, folder_to_str(msg.folder)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(5, msg.message_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match bind_opt_text(stmt, 6, msg.in_reply_to) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_text(7, encode_string_array(msg.references)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(8, msg.from.name) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(9, msg.from.email) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(10, encode_addresses(msg.to)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(11, encode_addresses(msg.cc)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(12, msg.subject) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(13, msg.body_text) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match bind_opt_text(stmt, 14, msg.body_html) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_int64(15, msg.sent_at_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(16, if msg.unread { 1L } else { 0L }) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(17, if msg.starred { 1L } else { 0L }) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(18, encode_attachments(msg.attachments)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let inv_opt = match msg.invite {
+    Some(inv) => Some(encode_invite(inv))
+    None => None
+  }
+  match bind_opt_text(stmt, 19, inv_opt) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match stmt.bind_int64(20, now_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.step() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn reconcile_account_threads(tx : sqlite::Db, account_id : String) -> Result[Unit, StoreError] {
+  let rows = match load_account_messages_from_db(tx, account_id) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  if rows.is_empty() {
+    return Ok(())
+  }
+  let msgs : Array[mail_core::Message] = []
+  let current_tid : Map[String, String] = Map::new()
+  for pair in rows {
+    msgs.push(pair.0)
+    current_tid.set(pair.0.id, pair.1)
+  }
+  let summaries = mail_core::build_threads(msgs)
+  let upd = match tx.prepare("UPDATE messages SET thread_id = ? WHERE id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let mut err : Option[StoreError] = None
+  for th in summaries {
+    for mid in th.message_ids {
+      let needs_update = match current_tid.get(mid) {
+        Some(prev) => prev != th.thread_id
+        None => true
+      }
+      if needs_update {
+        let _ = upd.reset()
+        let _ = upd.clear_bindings()
+        match upd.bind_text(1, th.thread_id) {
+          Ok(_) => ()
+          Err(e) => {
+            err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_text(2, mid) {
+          Ok(_) => ()
+          Err(e) => {
+            err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.step() {
+          Ok(_) => ()
+          Err(e) => {
+            err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+    }
+    if err is Some(_) {
+      break
+    }
+  }
+  let _ = upd.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+///| Atomically upserts a batch of messages, reconciles RFC 5322 `thread_id` per affected
+///| account via `mail_core::build_threads`, and updates the in-memory BM25 FTS index.
+pub fn MailStore::upsert_messages(
+  self : MailStore,
+  messages : Array[mail_core::Message],
+  now_ms~ : Int64 = 0L,
+) -> Result[Int, StoreError] {
+  if messages.is_empty() {
+    return Ok(0)
+  }
+  let affected_accounts : Array[String] = []
+  let seen_acc : Map[String, Bool] = Map::new()
+  for m in messages {
+    if m.id.trim() == "" || m.account_id.trim() == "" {
+      return Err(StoreError::InvalidInput("message id and account_id must not be empty"))
+    }
+    if !seen_acc.contains(m.account_id) {
+      seen_acc.set(m.account_id, true)
+      affected_accounts.push(m.account_id)
+    }
+  }
+  let count = match self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int, StoreError] {
+      let stmt = match tx.prepare(
+        "INSERT INTO messages(" +
+        "id, account_id, thread_id, folder, message_id, in_reply_to, references_json, " +
+        "from_name, from_email, to_json, cc_json, subject, body_text, body_html, " +
+        "sent_at_ms, unread, starred, attachments_json, invite_json, updated_at_ms" +
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "account_id=excluded.account_id, folder=excluded.folder, message_id=excluded.message_id, " +
+        "in_reply_to=excluded.in_reply_to, references_json=excluded.references_json, " +
+        "from_name=excluded.from_name, from_email=excluded.from_email, to_json=excluded.to_json, " +
+        "cc_json=excluded.cc_json, subject=excluded.subject, body_text=excluded.body_text, " +
+        "body_html=excluded.body_html, sent_at_ms=excluded.sent_at_ms, unread=excluded.unread, " +
+        "starred=excluded.starred, attachments_json=excluded.attachments_json, " +
+        "invite_json=excluded.invite_json, updated_at_ms=excluded.updated_at_ms;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut err : Option[StoreError] = None
+      for m in messages {
+        let norm = mail_core::normalize_message_id(m.message_id)
+        let init_tid = if norm != "" { m.account_id + ":" + norm } else { m.account_id + ":" + m.id }
+        match bind_and_step_upsert_message(stmt, m, init_tid, now_ms) {
+          Ok(_) => ()
+          Err(e) => {
+            err = Some(e)
+            break
+          }
+        }
+      }
+      let _ = stmt.finalize()
+      match err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      for acc_id in affected_accounts {
+        match reconcile_account_threads(tx, acc_id) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(messages.length())
+    },
+    map_sql_err,
+  ) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  for m in messages {
+    self.index_message(m)
+  }
+  Ok(count)
+}
+
+///| Deletes messages by id in a transaction and removes them from the FTS index.
+pub fn MailStore::delete_messages(
+  self : MailStore,
+  message_ids : Array[String],
+) -> Result[Int, StoreError] {
+  if message_ids.is_empty() {
+    return Ok(0)
+  }
+  let deleted = match self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int, StoreError] {
+      let stmt = match tx.prepare("DELETE FROM messages WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut total = 0
+      let mut err : Option[StoreError] = None
+      for mid in message_ids {
+        let _ = stmt.reset()
+        let _ = stmt.clear_bindings()
+        match stmt.bind_text(1, mid) {
+          Ok(_) => ()
+          Err(e) => {
+            err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match stmt.step() {
+          Ok(_) =>
+          match tx.changes() {
+            Ok(n) => total = total + n.to_int()
+            Err(e) => {
+              err = Some(map_sql_err(e))
+              break
+            }
+          }
+          Err(e) => {
+            err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = stmt.finalize()
+      match err {
+        Some(e) => Err(e)
+        None => Ok(total)
+      }
+    },
+    map_sql_err,
+  ) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  for mid in message_ids {
+    self.unindex_message(mid)
+  }
+  Ok(deleted)
+}
+
+pub fn MailStore::get_message(
+  self : MailStore,
+  message_id : String,
+) -> Result[Option[mail_core::Message], StoreError] {
+  let stmt = match self.db.prepare(
+    "SELECT " + message_select_cols + " FROM messages WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, message_id) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_message_row(stmt) {
+        Ok(pair) => Ok(Some(pair.0))
+        Err(e) => Err(e)
+      }
+      Ok(sqlite::StepResult::Done) => Ok(None)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+// ---------------------------------------------------------------------------------------------
+// High-frequency undoable mail actions
+// ---------------------------------------------------------------------------------------------
+
+fn insert_undo_row(
+  tx : sqlite::Db,
+  action_kind : String,
+  payload_json : String,
+  created_at_ms : Int64,
+  expires_at_ms : Int64,
+) -> Result[Int64, StoreError] {
+  let stmt = match tx.prepare(
+    "INSERT INTO undo_log(action_kind, payload_json, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?);",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let step_res = match stmt.bind_text(1, action_kind) {
+    Ok(_) =>
+    match stmt.bind_text(2, payload_json) {
+      Ok(_) =>
+      match stmt.bind_int64(3, created_at_ms) {
+        Ok(_) =>
+        match stmt.bind_int64(4, expires_at_ms) {
+          Ok(_) =>
+          match stmt.step() {
+            Ok(_) => Ok(())
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  match step_res {
+    Ok(_) =>
+    match tx.last_insert_rowid() {
+      Ok(id) => Ok(id)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn move_threads_to_folder(
+  db : sqlite::Db,
+  thread_ids : Array[String],
+  target_folder : mail_core::FolderKind,
+  action_kind : String,
+  label : String,
+  now_ms : Int64,
+) -> Result[Int64, StoreError] {
+  if thread_ids.is_empty() {
+    return Ok(0L)
+  }
+  let target_str = folder_to_str(target_folder)
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+      let prev_items : Array[UndoFolderItem] = []
+      let q = match tx.prepare(
+        "SELECT id, folder, unread FROM messages WHERE thread_id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut q_err : Option[StoreError] = None
+      for tid in thread_ids {
+        let _ = q.reset()
+        let _ = q.clear_bindings()
+        match q.bind_text(1, tid) {
+          Ok(_) => ()
+          Err(e) => {
+            q_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        while true {
+          match q.step() {
+            Ok(sqlite::StepResult::Row) => {
+              let mid = match q.column_text(0) {
+                Ok(s) => s
+                Err(e) => {
+                  q_err = Some(map_sql_err(e))
+                  break
+                }
+              }
+              let folder = match q.column_text(1) {
+                Ok(s) => s
+                Err(e) => {
+                  q_err = Some(map_sql_err(e))
+                  break
+                }
+              }
+              let unread_i = match q.column_int64(2) {
+                Ok(n) => n
+                Err(e) => {
+                  q_err = Some(map_sql_err(e))
+                  break
+                }
+              }
+              prev_items.push(
+                UndoFolderItem::{ id: mid, folder, unread: unread_i != 0L },
+              )
+            }
+            Ok(sqlite::StepResult::Done) => break
+            Err(e) => {
+              q_err = Some(map_sql_err(e))
+              break
+            }
+          }
+        }
+        if q_err is Some(_) {
+          break
+        }
+      }
+      let _ = q.finalize()
+      match q_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if prev_items.is_empty() {
+        return Ok(0L)
+      }
+      let upd = match tx.prepare(
+        "UPDATE messages SET folder = ?, updated_at_ms = ? WHERE id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut u_err : Option[StoreError] = None
+      for it in prev_items {
+        let _ = upd.reset()
+        let _ = upd.clear_bindings()
+        match upd.bind_text(1, target_str) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_int64(2, now_ms) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_text(3, it.id) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.step() {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = upd.finalize()
+      match u_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      let payload = encode_undo_folder_payload(label, prev_items)
+      insert_undo_row(tx, action_kind, payload, now_ms, now_ms + default_undo_ttl_ms)
+    },
+    map_sql_err,
+  )
+}
+
+///| Archives all messages in `thread_ids` and records a reversible undo entry.
+pub fn MailStore::archive_threads(
+  self : MailStore,
+  thread_ids : Array[String],
+  now_ms~ : Int64 = 0L,
+) -> Result[Int64, StoreError] {
+  let label = if thread_ids.length() == 1 {
+    "Archived conversation"
+  } else {
+    "Archived " + thread_ids.length().to_string() + " conversations"
+  }
+  move_threads_to_folder(self.db, thread_ids, .Archive, "archive", label, now_ms)
+}
+
+///| Moves all messages in `thread_ids` to Trash and records a reversible undo entry.
+pub fn MailStore::trash_threads(
+  self : MailStore,
+  thread_ids : Array[String],
+  now_ms~ : Int64 = 0L,
+) -> Result[Int64, StoreError] {
+  let label = if thread_ids.length() == 1 {
+    "Moved conversation to Trash"
+  } else {
+    "Moved " + thread_ids.length().to_string() + " conversations to Trash"
+  }
+  move_threads_to_folder(self.db, thread_ids, .Trash, "trash", label, now_ms)
+}
+
+///| Marks all messages in `thread_ids` as read (`read = true`) or unread (`read = false`).
+pub fn MailStore::set_read(
+  self : MailStore,
+  thread_ids : Array[String],
+  read : Bool,
+  now_ms~ : Int64 = 0L,
+) -> Result[Int64, StoreError] {
+  if thread_ids.is_empty() {
+    return Ok(0L)
+  }
+  let target_unread = if read { 0L } else { 1L }
+  let label = if read { "Marked as read" } else { "Marked as unread" }
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+      let prev_items : Array[UndoBoolItem] = []
+      let q = match tx.prepare("SELECT id, unread FROM messages WHERE thread_id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut q_err : Option[StoreError] = None
+      for tid in thread_ids {
+        let _ = q.reset()
+        let _ = q.clear_bindings()
+        match q.bind_text(1, tid) {
+          Ok(_) => ()
+          Err(e) => {
+            q_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        while true {
+          match q.step() {
+            Ok(sqlite::StepResult::Row) => {
+              let mid = match q.column_text(0) {
+                Ok(s) => s
+                Err(e) => {
+                  q_err = Some(map_sql_err(e))
+                  break
+                }
+              }
+              let prev_unread = match q.column_int64(1) {
+                Ok(n) => n != 0L
+                Err(e) => {
+                  q_err = Some(map_sql_err(e))
+                  break
+                }
+              }
+              prev_items.push(UndoBoolItem::{ id: mid, value: prev_unread })
+            }
+            Ok(sqlite::StepResult::Done) => break
+            Err(e) => {
+              q_err = Some(map_sql_err(e))
+              break
+            }
+          }
+        }
+        if q_err is Some(_) {
+          break
+        }
+      }
+      let _ = q.finalize()
+      match q_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if prev_items.is_empty() {
+        return Ok(0L)
+      }
+      let upd = match tx.prepare(
+        "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut u_err : Option[StoreError] = None
+      for it in prev_items {
+        let _ = upd.reset()
+        let _ = upd.clear_bindings()
+        match upd.bind_int64(1, target_unread) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_int64(2, now_ms) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_text(3, it.id) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.step() {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = upd.finalize()
+      match u_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      let payload = encode_undo_bool_payload(label, prev_items)
+      insert_undo_row(tx, "read", payload, now_ms, now_ms + default_undo_ttl_ms)
+    },
+    map_sql_err,
+  )
+}
+
+///| Sets or clears the starred flag on all messages in `thread_id`.
+pub fn MailStore::set_starred(
+  self : MailStore,
+  thread_id : String,
+  starred : Bool,
+  now_ms~ : Int64 = 0L,
+) -> Result[Int64, StoreError] {
+  let target_starred = if starred { 1L } else { 0L }
+  let label = if starred { "Starred conversation" } else { "Unstarred conversation" }
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+      let prev_items : Array[UndoBoolItem] = []
+      let q = match tx.prepare("SELECT id, starred FROM messages WHERE thread_id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      match q.bind_text(1, thread_id) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = q.finalize()
+          return Err(map_sql_err(e))
+        }
+      }
+      let mut q_err : Option[StoreError] = None
+      while true {
+        match q.step() {
+          Ok(sqlite::StepResult::Row) => {
+            let mid = match q.column_text(0) {
+              Ok(s) => s
+              Err(e) => {
+                q_err = Some(map_sql_err(e))
+                break
+              }
+            }
+            let prev_starred = match q.column_int64(1) {
+              Ok(n) => n != 0L
+              Err(e) => {
+                q_err = Some(map_sql_err(e))
+                break
+              }
+            }
+            prev_items.push(UndoBoolItem::{ id: mid, value: prev_starred })
+          }
+          Ok(sqlite::StepResult::Done) => break
+          Err(e) => {
+            q_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = q.finalize()
+      match q_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if prev_items.is_empty() {
+        return Ok(0L)
+      }
+      let upd = match tx.prepare(
+        "UPDATE messages SET starred = ?, updated_at_ms = ? WHERE id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut u_err : Option[StoreError] = None
+      for it in prev_items {
+        let _ = upd.reset()
+        let _ = upd.clear_bindings()
+        match upd.bind_int64(1, target_starred) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_int64(2, now_ms) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_text(3, it.id) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.step() {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = upd.finalize()
+      match u_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      let payload = encode_undo_bool_payload(label, prev_items)
+      insert_undo_row(tx, "star", payload, now_ms, now_ms + default_undo_ttl_ms)
+    },
+    map_sql_err,
+  )
+}
+
+///| Updates the RSVP status of a calendar invite embedded in `message_id`.
+pub fn MailStore::respond_invite(
+  self : MailStore,
+  message_id : String,
+  invite_uid : String,
+  status : mail_core::RsvpStatus,
+  now_ms~ : Int64 = 0L,
+) -> Result[Int64, StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+      let q = match tx.prepare("SELECT invite_json FROM messages WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let prev_raw = match q.bind_text(1, message_id) {
+        Ok(_) =>
+        match q.step() {
+          Ok(sqlite::StepResult::Row) => col_opt_text(q, 0)
+          Ok(sqlite::StepResult::Done) => Err(StoreError::NotFound("message: " + message_id))
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = q.finalize()
+      let raw = match prev_raw {
+        Ok(Some(s)) => s
+        Ok(None) => return Err(StoreError::NotFound("invite on message: " + message_id))
+        Err(e) => return Err(e)
+      }
+      let inv = match decode_invite(raw) {
+        Ok(i) => i
+        Err(e) => return Err(e)
+      }
+      if inv.uid != invite_uid {
+        return Err(StoreError::InvalidInput("invite uid mismatch"))
+      }
+      let next_inv = mail_core::CalendarInvite::{
+        uid: inv.uid,
+        summary: inv.summary,
+        start_ms: inv.start_ms,
+        end_ms: inv.end_ms,
+        location: inv.location,
+        organizer: inv.organizer,
+        status,
+      }
+      let next_raw = encode_invite(next_inv)
+      let upd = match tx.prepare(
+        "UPDATE messages SET invite_json = ?, updated_at_ms = ? WHERE id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let u_res = match upd.bind_text(1, next_raw) {
+        Ok(_) =>
+        match upd.bind_int64(2, now_ms) {
+          Ok(_) =>
+          match upd.bind_text(3, message_id) {
+            Ok(_) =>
+            match upd.step() {
+              Ok(_) => Ok(())
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = upd.finalize()
+      match u_res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let payload = encode_undo_rsvp_payload("Updated RSVP", message_id, raw)
+      insert_undo_row(tx, "rsvp", payload, now_ms, now_ms + default_undo_ttl_ms)
+    },
+    map_sql_err,
+  )
+}
+
+fn apply_undo_entry(
+  tx : sqlite::Db,
+  undo_id : Int64,
+  action_kind : String,
+  payload_json : String,
+  now_ms : Int64,
+) -> Result[Bool, StoreError] {
+  if action_kind == "archive" || action_kind == "trash" {
+    let (_, items) = match decode_undo_folder_payload(payload_json) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let upd = match tx.prepare(
+      "UPDATE messages SET folder = ?, unread = ?, updated_at_ms = ? WHERE id = ?;",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(map_sql_err(e))
+    }
+    let mut err : Option[StoreError] = None
+    for it in items {
+      let _ = upd.reset()
+      let _ = upd.clear_bindings()
+      match upd.bind_text(1, it.folder) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_int64(2, if it.unread { 1L } else { 0L }) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_int64(3, now_ms) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_text(4, it.id) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.step() {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+    }
+    let _ = upd.finalize()
+    match err {
+      Some(e) => return Err(e)
+      None => ()
+    }
+  } else if action_kind == "read" {
+    let (_, items) = match decode_undo_bool_payload(payload_json) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let upd = match tx.prepare(
+      "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE id = ?;",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(map_sql_err(e))
+    }
+    let mut err : Option[StoreError] = None
+    for it in items {
+      let _ = upd.reset()
+      let _ = upd.clear_bindings()
+      match upd.bind_int64(1, if it.value { 1L } else { 0L }) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_int64(2, now_ms) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_text(3, it.id) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.step() {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+    }
+    let _ = upd.finalize()
+    match err {
+      Some(e) => return Err(e)
+      None => ()
+    }
+  } else if action_kind == "star" {
+    let (_, items) = match decode_undo_bool_payload(payload_json) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let upd = match tx.prepare(
+      "UPDATE messages SET starred = ?, updated_at_ms = ? WHERE id = ?;",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(map_sql_err(e))
+    }
+    let mut err : Option[StoreError] = None
+    for it in items {
+      let _ = upd.reset()
+      let _ = upd.clear_bindings()
+      match upd.bind_int64(1, if it.value { 1L } else { 0L }) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_int64(2, now_ms) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_text(3, it.id) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.step() {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+    }
+    let _ = upd.finalize()
+    match err {
+      Some(e) => return Err(e)
+      None => ()
+    }
+  } else if action_kind == "rsvp" {
+    let (_, message_id, prev_invite_json) = match decode_undo_rsvp_payload(payload_json) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let upd = match tx.prepare(
+      "UPDATE messages SET invite_json = ?, updated_at_ms = ? WHERE id = ?;",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(map_sql_err(e))
+    }
+    let u_res = match upd.bind_text(1, prev_invite_json) {
+      Ok(_) =>
+      match upd.bind_int64(2, now_ms) {
+        Ok(_) =>
+        match upd.bind_text(3, message_id) {
+          Ok(_) =>
+          match upd.step() {
+            Ok(_) => Ok(())
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    let _ = upd.finalize()
+    match u_res {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  } else {
+    return Err(StoreError::Codec("unknown undo action_kind: " + action_kind))
+  }
+  let del = match tx.prepare("DELETE FROM undo_log WHERE id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let d_res = match del.bind_int64(1, undo_id) {
+    Ok(_) =>
+    match del.step() {
+      Ok(_) => Ok(true)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = del.finalize()
+  d_res
+}
+
+///| Undoes the most recent unexpired action in `undo_log`.
+pub fn MailStore::undo_last(self : MailStore, now_ms : Int64) -> Result[Bool, StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Bool, StoreError] {
+      let q = match tx.prepare(
+        "SELECT id, action_kind, payload_json FROM undo_log " +
+        "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let row_opt = match q.bind_int64(1, now_ms) {
+        Ok(_) =>
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match (q.column_int64(0), q.column_text(1), q.column_text(2)) {
+            (Ok(id), Ok(kind), Ok(payload)) => Ok(Some((id, kind, payload)))
+            (Err(e), _, _) => Err(map_sql_err(e))
+            (_, Err(e), _) => Err(map_sql_err(e))
+            (_, _, Err(e)) => Err(map_sql_err(e))
+          }
+          Ok(sqlite::StepResult::Done) => Ok(None)
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = q.finalize()
+      match row_opt {
+        Ok(Some((id, kind, payload))) => apply_undo_entry(tx, id, kind, payload, now_ms)
+        Ok(None) => Ok(false)
+        Err(e) => Err(e)
+      }
+    },
+    map_sql_err,
+  )
+}
+
+///| Undoes a specific entry in `undo_log` by `id` if it exists and has not expired.
+pub fn MailStore::undo_by_id(
+  self : MailStore,
+  id : Int64,
+  now_ms : Int64,
+) -> Result[Bool, StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Bool, StoreError] {
+      let q = match tx.prepare(
+        "SELECT action_kind, payload_json, expires_at_ms FROM undo_log WHERE id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let row_opt = match q.bind_int64(1, id) {
+        Ok(_) =>
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match (q.column_text(0), q.column_text(1), q.column_int64(2)) {
+            (Ok(kind), Ok(payload), Ok(exp)) => Ok(Some((kind, payload, exp)))
+            (Err(e), _, _) => Err(map_sql_err(e))
+            (_, Err(e), _) => Err(map_sql_err(e))
+            (_, _, Err(e)) => Err(map_sql_err(e))
+          }
+          Ok(sqlite::StepResult::Done) => Ok(None)
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = q.finalize()
+      match row_opt {
+        Ok(Some((kind, payload, exp))) =>
+        if exp > 0L && now_ms > exp {
+          Ok(false)
+        } else {
+          apply_undo_entry(tx, id, kind, payload, now_ms)
+        }
+        Ok(None) => Ok(false)
+        Err(e) => Err(e)
+      }
+    },
+    map_sql_err,
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot projection & CJK BM25 + structured search
+// ---------------------------------------------------------------------------------------------
+
+fn join_terms(terms : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < terms.length() {
+    if i > 0 {
+      sb.write_string(" ")
+    }
+    sb.write_string(terms[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn sort_threads_by_bm25(
+  threads : Array[mail_core::ThreadSummary],
+  scores : Map[String, Double],
+) -> Unit {
+  let n = threads.length()
+  let mut i = 1
+  while i < n {
+    let key = threads[i]
+    let key_score = scores.get(key.thread_id).unwrap_or(0.0)
+    let mut j = i - 1
+    while j >= 0 {
+      let cur = threads[j]
+      let cur_score = scores.get(cur.thread_id).unwrap_or(0.0)
+      let should_move = if cur_score < key_score {
+        true
+      } else if cur_score > key_score {
+        false
+      } else if cur.latest_at_ms < key.latest_at_ms {
+        true
+      } else if cur.latest_at_ms > key.latest_at_ms {
+        false
+      } else {
+        cur.thread_id > key.thread_id
+      }
+      if should_move {
+        threads[j + 1] = cur
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    threads[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn compute_unread_by_folder(
+  all_rows : Array[(mail_core::Message, String)],
+  active_account_id : Option[String],
+) -> Array[(mail_core::FolderKind, Int)] {
+  let mut inbox = 0
+  let mut sent = 0
+  let mut drafts = 0
+  let mut archive = 0
+  let mut trash = 0
+  for pair in all_rows {
+    let m = pair.0
+    if !m.unread {
+      continue
+    }
+    let acc_ok = match active_account_id {
+      Some(aid) => m.account_id == aid
+      None => true
+    }
+    if !acc_ok {
+      continue
+    }
+    match m.folder {
+      .Inbox => inbox = inbox + 1
+      .Sent => sent = sent + 1
+      .Drafts => drafts = drafts + 1
+      .Archive => archive = archive + 1
+      .Trash => trash = trash + 1
+    }
+  }
+  [
+    (.Inbox, inbox),
+    (.Sent, sent),
+    (.Drafts, drafts),
+    (.Archive, archive),
+    (.Trash, trash),
+  ]
+}
+
+fn latest_pending_undo(
+  db : sqlite::Db,
+  now_ms : Int64,
+) -> Result[(Option[Int64], Option[String]), StoreError] {
+  let q = match db.prepare(
+    "SELECT id, payload_json FROM undo_log " +
+    "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match q.bind_int64(1, now_ms) {
+    Ok(_) =>
+    match q.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (q.column_int64(0), q.column_text(1)) {
+        (Ok(id), Ok(payload)) => Ok((Some(id), extract_undo_label(payload)))
+        (Err(e), _) => Err(map_sql_err(e))
+        (_, Err(e)) => Err(map_sql_err(e))
+      }
+      Ok(sqlite::StepResult::Done) => Ok((None, None))
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = q.finalize()
+  res
+}
+
+fn load_thread_messages(
+  db : sqlite::Db,
+  thread_id : String,
+) -> Result[Array[mail_core::Message], StoreError] {
+  let stmt = match db.prepare(
+    "SELECT " + message_select_cols + " FROM messages WHERE thread_id = ? ORDER BY sent_at_ms ASC, id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(1, thread_id) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stmt.finalize()
+      return Err(map_sql_err(e))
+    }
+  }
+  let out : Array[mail_core::Message] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_message_row(stmt) {
+        Ok(pair) => out.push(pair.0)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+///| Projects a complete `MailboxSnapshot` using CJK BM25 full-text search combined
+///| with `mail_core::parse_query` structured operators (`from:`, `to:`, `has:attachment`,
+///| `is:unread`, `account:`), accurate `unread_by_folder`, pending undo state, and `active_messages`.
+pub fn MailStore::query_snapshot(
+  self : MailStore,
+  active_account_id : Option[String],
+  active_folder : mail_core::FolderKind,
+  search_text : String,
+  selected_thread_id : Option[String],
+  now_ms : Int64,
+) -> Result[mail_core::MailboxSnapshot, StoreError] {
+  let accounts = match self.list_accounts() {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let all_rows = match load_all_messages_from_db(self.db) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let unread_by_folder = compute_unread_by_folder(all_rows, active_account_id)
+  let query = mail_core::parse_query(search_text)
+  let has_terms = !query.terms.is_empty()
+  let score_by_msg_id : Map[String, Double] = Map::new()
+  if has_terms {
+    let hits = self.fts_index.search(join_terms(query.terms), limit=2000)
+    for h in hits {
+      match self.doc_to_msg_id.get(h.doc_id) {
+        Some(mid) => score_by_msg_id.set(mid, h.score)
+        None => ()
+      }
+    }
+  }
+  let filter_query = mail_core::SearchQuery::{
+    from: query.from,
+    to: query.to,
+    accounts: query.accounts,
+    has_attachment: query.has_attachment,
+    is_unread: query.is_unread,
+    terms: [],
+  }
+  let matched : Array[mail_core::Message] = []
+  for pair in all_rows {
+    let m = pair.0
+    if query.is_empty() {
+      let acc_ok = match active_account_id {
+        Some(aid) => m.account_id == aid
+        None => true
+      }
+      if !acc_ok || m.folder != active_folder {
+        continue
+      }
+      matched.push(m)
+    } else {
+      // Scope by active_account_id only when query did not explicitly filter `account:`.
+      if query.accounts.is_empty() {
+        match active_account_id {
+          Some(aid) => if m.account_id != aid { continue }
+          None => ()
+        }
+      }
+      // Exclude Trash from global search unless the user is actively viewing Trash.
+      if active_folder == .Trash {
+        if m.folder != .Trash {
+          continue
+        }
+      } else if m.folder == .Trash {
+        continue
+      }
+      if has_terms && !score_by_msg_id.contains(m.id) {
+        continue
+      }
+      if !mail_core::matches_message(filter_query, m) {
+        continue
+      }
+      matched.push(m)
+    }
+  }
+  let threads = mail_core::build_threads(matched)
+  if has_terms {
+    let thread_scores : Map[String, Double] = Map::new()
+    for th in threads {
+      let mut best = 0.0
+      for mid in th.message_ids {
+        let s = score_by_msg_id.get(mid).unwrap_or(0.0)
+        if s > best {
+          best = s
+        }
+      }
+      thread_scores.set(th.thread_id, best)
+    }
+    sort_threads_by_bm25(threads, thread_scores)
+  }
+  let active_messages = match selected_thread_id {
+    Some(tid) =>
+    match load_thread_messages(self.db, tid) {
+      Ok(xs) => xs
+      Err(e) => return Err(e)
+    }
+    None => []
+  }
+  let (pending_undo_id, pending_undo_label) = match latest_pending_undo(self.db, now_ms) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  Ok(
+    mail_core::MailboxSnapshot::{
+      accounts,
+      active_account_id,
+      active_folder,
+      search_text,
+      threads,
+      selected_thread_id,
+      active_messages,
+      pending_undo_id,
+      pending_undo_label,
+      unread_by_folder,
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outbox queue (persistent 5-second undo-send state machine)
+// ---------------------------------------------------------------------------------------------
+
+fn decode_outbox_row(stmt : sqlite::Stmt) -> Result[OutboxItem, StoreError] {
+  let id = match stmt.column_text(0) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let account_id = match stmt.column_text(1) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let draft_json = match stmt.column_text(2) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let draft = match decode_draft(draft_json) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let send_after_ms = match stmt.column_int64(3) {
+    Ok(n) => n
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let state_str = match stmt.column_text(4) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let state = match outbox_state_from_str(state_str) {
+    Ok(st) => st
+    Err(e) => return Err(e)
+  }
+  let last_error = match col_opt_text(stmt, 5) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let created_at_ms = match stmt.column_int64(6) {
+    Ok(n) => n
+    Err(e) => return Err(map_sql_err(e))
+  }
+  Ok(
+    OutboxItem::{
+      id,
+      account_id,
+      draft,
+      send_after_ms,
+      state,
+      last_error,
+      created_at_ms,
+    },
+  )
+}
+
+///| Enqueues a draft into the persistent outbox with a `delay_ms` undo-send window.
+pub fn MailStore::enqueue_send(
+  self : MailStore,
+  draft : mail_core::DraftPayload,
+  now_ms : Int64,
+  delay_ms~ : Int64 = mail_core::undo_send_window_ms,
+) -> Result[String, StoreError] {
+  if draft.account_id.trim() == "" {
+    return Err(StoreError::InvalidInput("draft.account_id must not be empty"))
+  }
+  let wait = if delay_ms < 0L { 0L } else { delay_ms }
+  let send_after_ms = now_ms + wait
+  let outbox_id = if draft.draft_id.trim() != "" {
+    draft.draft_id
+  } else {
+    let seq = self.next_outbox_seq
+    self.next_outbox_seq = seq + 1L
+    "outbox-" + now_ms.to_string() + "-" + seq.to_string()
+  }
+  let draft_json = encode_draft(draft)
+  let stmt = match self.db.prepare(
+    "INSERT INTO outbox(id, account_id, draft_json, send_after_ms, state, last_error, created_at_ms) " +
+    "VALUES (?, ?, ?, ?, 'pending', NULL, ?);",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = run_enqueue_stmt(stmt, outbox_id, draft.account_id, draft_json, send_after_ms, now_ms)
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) => Ok(outbox_id)
+    Err(e) => Err(e)
+  }
+}
+
+fn run_enqueue_stmt(
+  stmt : sqlite::Stmt,
+  outbox_id : String,
+  account_id : String,
+  draft_json : String,
+  send_after_ms : Int64,
+  created_at_ms : Int64,
+) -> Result[Unit, StoreError] {
+  match stmt.bind_text(1, outbox_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(2, account_id) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(3, draft_json) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(4, send_after_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(5, created_at_ms) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.step() {
+    Ok(_) => Ok(())
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+///| Cancels a still-pending outbox item, marking it `cancelled` and returning its original draft.
+///| Returns `Ok(None)` if not found or already claimed/sent/cancelled/failed.
+pub fn MailStore::cancel_pending_send(
+  self : MailStore,
+  outbox_id : String,
+) -> Result[Option[mail_core::DraftPayload], StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Option[mail_core::DraftPayload], StoreError] {
+      let q = match tx.prepare(
+        "SELECT draft_json FROM outbox WHERE id = ? AND state = 'pending';",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let draft_opt = match q.bind_text(1, outbox_id) {
+        Ok(_) =>
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match q.column_text(0) {
+            Ok(raw) =>
+            match decode_draft(raw) {
+              Ok(d) => Ok(Some(d))
+              Err(e) => Err(e)
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Ok(sqlite::StepResult::Done) => Ok(None)
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = q.finalize()
+      let draft = match draft_opt {
+        Ok(Some(d)) => d
+        Ok(None) => return Ok(None)
+        Err(e) => return Err(e)
+      }
+      let upd = match tx.prepare(
+        "UPDATE outbox SET state = 'cancelled' WHERE id = ? AND state = 'pending';",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let u_res = match upd.bind_text(1, outbox_id) {
+        Ok(_) =>
+        match upd.step() {
+          Ok(_) => Ok(())
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = upd.finalize()
+      match u_res {
+        Ok(_) => Ok(Some(draft))
+        Err(e) => Err(e)
+      }
+    },
+    map_sql_err,
+  )
+}
+
+///| Atomically claims all `pending` outbox items with `send_after_ms <= now_ms`,
+///| transitioning them to `sending` and returning them in due order.
+pub fn MailStore::claim_due_sends(
+  self : MailStore,
+  now_ms : Int64,
+) -> Result[Array[OutboxItem], StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Array[OutboxItem], StoreError] {
+      let q = match tx.prepare(
+        "SELECT id, account_id, draft_json, send_after_ms, state, last_error, created_at_ms " +
+        "FROM outbox WHERE state = 'pending' AND send_after_ms <= ? " +
+        "ORDER BY send_after_ms ASC, created_at_ms ASC, id ASC;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      match q.bind_int64(1, now_ms) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = q.finalize()
+          return Err(map_sql_err(e))
+        }
+      }
+      let due : Array[OutboxItem] = []
+      let mut q_err : Option[StoreError] = None
+      while true {
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match decode_outbox_row(q) {
+            Ok(item) => due.push(item)
+            Err(e) => {
+              q_err = Some(e)
+              break
+            }
+          }
+          Ok(sqlite::StepResult::Done) => break
+          Err(e) => {
+            q_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = q.finalize()
+      match q_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      if due.is_empty() {
+        return Ok([])
+      }
+      let upd = match tx.prepare("UPDATE outbox SET state = 'sending' WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let claimed : Array[OutboxItem] = []
+      let mut u_err : Option[StoreError] = None
+      for item in due {
+        let _ = upd.reset()
+        let _ = upd.clear_bindings()
+        match upd.bind_text(1, item.id) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.step() {
+          Ok(_) =>
+          claimed.push(
+            OutboxItem::{
+              id: item.id,
+              account_id: item.account_id,
+              draft: item.draft,
+              send_after_ms: item.send_after_ms,
+              state: .Sending,
+              last_error: item.last_error,
+              created_at_ms: item.created_at_ms,
+            },
+          )
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+      }
+      let _ = upd.finalize()
+      match u_err {
+        Some(e) => Err(e)
+        None => Ok(claimed)
+      }
+    },
+    map_sql_err,
+  )
+}
+
+///| Marks an outbox item as `sent`.
+pub fn MailStore::mark_send_sent(self : MailStore, outbox_id : String) -> Result[Unit, StoreError] {
+  let stmt = match self.db.prepare(
+    "UPDATE outbox SET state = 'sent', last_error = NULL WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, outbox_id) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(_) => Ok(())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) =>
+    match self.db.changes() {
+      Ok(n) =>
+      if n == 0L {
+        Err(StoreError::NotFound("outbox: " + outbox_id))
+      } else {
+        Ok(())
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+///| Marks an outbox item as `failed` with `err`.
+pub fn MailStore::mark_send_failed(
+  self : MailStore,
+  outbox_id : String,
+  err : String,
+) -> Result[Unit, StoreError] {
+  let stmt = match self.db.prepare(
+    "UPDATE outbox SET state = 'failed', last_error = ? WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, err) {
+    Ok(_) =>
+    match stmt.bind_text(2, outbox_id) {
+      Ok(_) =>
+      match stmt.step() {
+        Ok(_) => Ok(())
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) =>
+    match self.db.changes() {
+      Ok(n) =>
+      if n == 0L {
+        Err(StoreError::NotFound("outbox: " + outbox_id))
+      } else {
+        Ok(())
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+pub fn MailStore::get_outbox_item(
+  self : MailStore,
+  outbox_id : String,
+) -> Result[Option[OutboxItem], StoreError] {
+  let stmt = match self.db.prepare(
+    "SELECT id, account_id, draft_json, send_after_ms, state, last_error, created_at_ms " +
+    "FROM outbox WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, outbox_id) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_outbox_row(stmt) {
+        Ok(item) => Ok(Some(item))
+        Err(e) => Err(e)
+      }
+      Ok(sqlite::StepResult::Done) => Ok(None)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+pub fn MailStore::list_outbox(self : MailStore) -> Result[Array[OutboxItem], StoreError] {
+  let stmt = match self.db.prepare(
+    "SELECT id, account_id, draft_json, send_after_ms, state, last_error, created_at_ms " +
+    "FROM outbox ORDER BY created_at_ms ASC, id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let out : Array[OutboxItem] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_outbox_row(stmt) {
+        Ok(item) => out.push(item)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}

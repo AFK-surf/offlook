@@ -1,0 +1,636 @@
+///| JSON and enum codecs for persisting `mail_core` types and undo records in SQLite.
+
+import "json"
+import "mail_core"
+
+fn provider_to_str(p : mail_core::ProviderKind) -> String {
+  match p {
+    .Gmail => "gmail"
+    .Outlook => "outlook"
+    .Imap => "imap"
+  }
+}
+
+fn provider_from_str(s : String) -> Result[mail_core::ProviderKind, StoreError] {
+  if s == "gmail" {
+    Ok(.Gmail)
+  } else if s == "outlook" {
+    Ok(.Outlook)
+  } else if s == "imap" {
+    Ok(.Imap)
+  } else {
+    Err(StoreError::Codec("unknown provider: " + s))
+  }
+}
+
+fn folder_to_str(f : mail_core::FolderKind) -> String {
+  match f {
+    .Inbox => "inbox"
+    .Sent => "sent"
+    .Drafts => "drafts"
+    .Archive => "archive"
+    .Trash => "trash"
+  }
+}
+
+fn folder_from_str(s : String) -> Result[mail_core::FolderKind, StoreError] {
+  if s == "inbox" {
+    Ok(.Inbox)
+  } else if s == "sent" {
+    Ok(.Sent)
+  } else if s == "drafts" {
+    Ok(.Drafts)
+  } else if s == "archive" {
+    Ok(.Archive)
+  } else if s == "trash" {
+    Ok(.Trash)
+  } else {
+    Err(StoreError::Codec("unknown folder: " + s))
+  }
+}
+
+fn rsvp_to_str(r : mail_core::RsvpStatus) -> String {
+  match r {
+    .NeedsAction => "needs_action"
+    .Accepted => "accepted"
+    .Tentative => "tentative"
+    .Declined => "declined"
+  }
+}
+
+fn rsvp_from_str(s : String) -> Result[mail_core::RsvpStatus, StoreError] {
+  if s == "needs_action" {
+    Ok(.NeedsAction)
+  } else if s == "accepted" {
+    Ok(.Accepted)
+  } else if s == "tentative" {
+    Ok(.Tentative)
+  } else if s == "declined" {
+    Ok(.Declined)
+  } else {
+    Err(StoreError::Codec("unknown rsvp status: " + s))
+  }
+}
+
+fn cursor_to_pair(c : Option[mail_core::SyncCursor]) -> (Option[String], Option[String]) {
+  match c {
+    None => (None, None)
+    Some(.GmailHistory(v)) => (Some("gmail_history"), Some(v))
+    Some(.GraphDelta(v)) => (Some("graph_delta"), Some(v))
+    Some(.ImapUid(v)) => (Some("imap_uid"), Some(v.to_string()))
+  }
+}
+
+fn parse_i64_decimal(s : String) -> Result[Int64, StoreError] {
+  let n = s.length()
+  if n == 0 {
+    return Err(StoreError::Codec("empty int64"))
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+    if n == 1 {
+      return Err(StoreError::Codec("invalid int64: " + s))
+    }
+  }
+  let mut acc = 0L
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return Err(StoreError::Codec("invalid int64: " + s))
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  Ok(if neg { 0L - acc } else { acc })
+}
+
+fn cursor_from_pair(
+  kind : Option[String],
+  raw_val : Option[String],
+) -> Result[Option[mail_core::SyncCursor], StoreError] {
+  match (kind, raw_val) {
+    (None, _) => Ok(None)
+    (Some(k), Some(v)) =>
+    if k == "gmail_history" {
+      Ok(Some(.GmailHistory(v)))
+    } else if k == "graph_delta" {
+      Ok(Some(.GraphDelta(v)))
+    } else if k == "imap_uid" {
+      match parse_i64_decimal(v) {
+        Ok(uid) => Ok(Some(.ImapUid(uid)))
+        Err(e) => Err(e)
+      }
+    } else {
+      Err(StoreError::Codec("unknown cursor kind: " + k))
+    }
+    (Some(k), None) => Err(StoreError::Codec("missing cursor value for kind: " + k))
+  }
+}
+
+fn status_to_pair(s : mail_core::SyncStatus) -> (String, Option[String]) {
+  match s {
+    .Idle => ("idle", None)
+    .Syncing => ("syncing", None)
+    .Error(msg) => ("error", Some(msg))
+  }
+}
+
+fn status_from_pair(
+  kind : String,
+  err : Option[String],
+) -> Result[mail_core::SyncStatus, StoreError] {
+  if kind == "idle" {
+    Ok(.Idle)
+  } else if kind == "syncing" {
+    Ok(.Syncing)
+  } else if kind == "error" {
+    Ok(.Error(err.unwrap_or("")))
+  } else {
+    Err(StoreError::Codec("unknown sync status: " + kind))
+  }
+}
+
+fn json_get(obj : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match obj {
+    json::JsonValue::JObj(fields) => {
+      for f in fields {
+        if f.key == key {
+          return Some(f.value)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn json_req_str(obj : json::JsonValue, key : String) -> Result[String, StoreError] {
+  match json_get(obj, key) {
+    Some(json::JsonValue::JStr(s)) => Ok(s)
+    _ => Err(StoreError::Codec("expected string field '" + key + "'"))
+  }
+}
+
+fn json_opt_str(obj : json::JsonValue, key : String) -> Result[Option[String], StoreError] {
+  match json_get(obj, key) {
+    None => Ok(None)
+    Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JStr(s)) => Ok(Some(s))
+    _ => Err(StoreError::Codec("expected optional string field '" + key + "'"))
+  }
+}
+
+fn json_req_i64(obj : json::JsonValue, key : String) -> Result[Int64, StoreError] {
+  match json_get(obj, key) {
+    Some(json::JsonValue::JInt(v)) => Ok(v)
+    _ => Err(StoreError::Codec("expected int64 field '" + key + "'"))
+  }
+}
+
+fn json_req_bool(obj : json::JsonValue, key : String) -> Result[Bool, StoreError] {
+  match json_get(obj, key) {
+    Some(json::JsonValue::JBool(v)) => Ok(v)
+    _ => Err(StoreError::Codec("expected bool field '" + key + "'"))
+  }
+}
+
+fn encode_string_array(items : Array[String]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for s in items {
+    arr.push(json::JsonValue::JStr(s))
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+fn decode_string_array(raw : String) -> Result[Array[String], StoreError] {
+  let jv = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err(StoreError::Codec("string array json: " + e))
+  }
+  match jv {
+    json::JsonValue::JArr(items) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) => out.push(s)
+          _ => return Err(StoreError::Codec("expected string in array"))
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(StoreError::Codec("expected JSON array"))
+  }
+}
+
+fn address_to_json(a : mail_core::Address) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("name", json::JsonValue::JStr(a.name)),
+    json::field("email", json::JsonValue::JStr(a.email)),
+  ])
+}
+
+fn address_from_json(v : json::JsonValue) -> Result[mail_core::Address, StoreError] {
+  let name = match json_req_str(v, "name") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let email = match json_req_str(v, "email") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  Ok(mail_core::Address::{ name, email })
+}
+
+fn encode_addresses(addrs : Array[mail_core::Address]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for a in addrs {
+    arr.push(address_to_json(a))
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+fn decode_addresses_val(jv : json::JsonValue) -> Result[Array[mail_core::Address], StoreError] {
+  match jv {
+    json::JsonValue::JArr(items) => {
+      let out : Array[mail_core::Address] = []
+      for item in items {
+        match address_from_json(item) {
+          Ok(a) => out.push(a)
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(StoreError::Codec("expected address array"))
+  }
+}
+
+fn decode_addresses(raw : String) -> Result[Array[mail_core::Address], StoreError] {
+  let jv = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err(StoreError::Codec("addresses json: " + e))
+  }
+  decode_addresses_val(jv)
+}
+
+fn attachment_to_json(att : mail_core::Attachment) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(att.id)),
+    json::field("filename", json::JsonValue::JStr(att.filename)),
+    json::field("content_type", json::JsonValue::JStr(att.content_type)),
+    json::field("size_bytes", json::JsonValue::JInt(att.size_bytes)),
+    json::field("inline", json::JsonValue::JBool(att.inline)),
+  ])
+}
+
+fn attachment_from_json(v : json::JsonValue) -> Result[mail_core::Attachment, StoreError] {
+  let id = match json_req_str(v, "id") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let filename = match json_req_str(v, "filename") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let content_type = match json_req_str(v, "content_type") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let size_bytes = match json_req_i64(v, "size_bytes") {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let inline = match json_req_bool(v, "inline") {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  Ok(mail_core::Attachment::{ id, filename, content_type, size_bytes, inline })
+}
+
+fn encode_attachments(atts : Array[mail_core::Attachment]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for a in atts {
+    arr.push(attachment_to_json(a))
+  }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+fn decode_attachments(raw : String) -> Result[Array[mail_core::Attachment], StoreError] {
+  let jv = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err(StoreError::Codec("attachments json: " + e))
+  }
+  match jv {
+    json::JsonValue::JArr(items) => {
+      let out : Array[mail_core::Attachment] = []
+      for item in items {
+        match attachment_from_json(item) {
+          Ok(a) => out.push(a)
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(StoreError::Codec("expected attachments array"))
+  }
+}
+
+fn encode_invite(inv : mail_core::CalendarInvite) -> String {
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("uid", json::JsonValue::JStr(inv.uid)),
+      json::field("summary", json::JsonValue::JStr(inv.summary)),
+      json::field("start_ms", json::JsonValue::JInt(inv.start_ms)),
+      json::field("end_ms", json::JsonValue::JInt(inv.end_ms)),
+      json::field("location", json::JsonValue::JStr(inv.location)),
+      json::field("organizer", address_to_json(inv.organizer)),
+      json::field("status", json::JsonValue::JStr(rsvp_to_str(inv.status))),
+    ]),
+  )
+}
+
+fn decode_invite(raw : String) -> Result[mail_core::CalendarInvite, StoreError] {
+  let v = match json::parse(raw) {
+    Ok(parsed) => parsed
+    Err(e) => return Err(StoreError::Codec("invite json: " + e))
+  }
+  let uid = match json_req_str(v, "uid") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let summary = match json_req_str(v, "summary") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let start_ms = match json_req_i64(v, "start_ms") {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let end_ms = match json_req_i64(v, "end_ms") {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let location = match json_req_str(v, "location") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let org_val = match json_get(v, "organizer") {
+    Some(o) => o
+    None => return Err(StoreError::Codec("missing organizer"))
+  }
+  let organizer = match address_from_json(org_val) {
+    Ok(a) => a
+    Err(e) => return Err(e)
+  }
+  let status_str = match json_req_str(v, "status") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let status = match rsvp_from_str(status_str) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  Ok(
+    mail_core::CalendarInvite::{
+      uid,
+      summary,
+      start_ms,
+      end_ms,
+      location,
+      organizer,
+      status,
+    },
+  )
+}
+
+fn encode_draft(d : mail_core::DraftPayload) -> String {
+  let to_arr : Array[json::JsonValue] = []
+  for a in d.to {
+    to_arr.push(address_to_json(a))
+  }
+  let cc_arr : Array[json::JsonValue] = []
+  for a in d.cc {
+    cc_arr.push(address_to_json(a))
+  }
+  let irt = match d.in_reply_to {
+    Some(s) => json::JsonValue::JStr(s)
+    None => json::JsonValue::JNull
+  }
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("draft_id", json::JsonValue::JStr(d.draft_id)),
+      json::field("account_id", json::JsonValue::JStr(d.account_id)),
+      json::field("to", json::JsonValue::JArr(to_arr)),
+      json::field("cc", json::JsonValue::JArr(cc_arr)),
+      json::field("subject", json::JsonValue::JStr(d.subject)),
+      json::field("body_text", json::JsonValue::JStr(d.body_text)),
+      json::field("in_reply_to", irt),
+    ]),
+  )
+}
+
+fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
+  let v = match json::parse(raw) {
+    Ok(parsed) => parsed
+    Err(e) => return Err(StoreError::Codec("draft json: " + e))
+  }
+  let draft_id = match json_req_str(v, "draft_id") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let account_id = match json_req_str(v, "account_id") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let to_val = match json_get(v, "to") {
+    Some(x) => x
+    None => return Err(StoreError::Codec("missing draft.to"))
+  }
+  let to = match decode_addresses_val(to_val) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let cc_val = match json_get(v, "cc") {
+    Some(x) => x
+    None => return Err(StoreError::Codec("missing draft.cc"))
+  }
+  let cc = match decode_addresses_val(cc_val) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let subject = match json_req_str(v, "subject") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let body_text = match json_req_str(v, "body_text") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let in_reply_to = match json_opt_str(v, "in_reply_to") {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  Ok(
+    mail_core::DraftPayload::{
+      draft_id,
+      account_id,
+      to,
+      cc,
+      subject,
+      body_text,
+      in_reply_to,
+    },
+  )
+}
+
+struct UndoFolderItem {
+  id : String
+  folder : String
+  unread : Bool
+}
+
+struct UndoBoolItem {
+  id : String
+  value : Bool
+}
+
+fn encode_undo_folder_payload(label : String, items : Array[UndoFolderItem]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for it in items {
+    arr.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(it.id)),
+        json::field("folder", json::JsonValue::JStr(it.folder)),
+        json::field("unread", json::JsonValue::JBool(it.unread)),
+      ]),
+    )
+  }
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("label", json::JsonValue::JStr(label)),
+      json::field("items", json::JsonValue::JArr(arr)),
+    ]),
+  )
+}
+
+fn decode_undo_folder_payload(raw : String) -> Result[(String, Array[UndoFolderItem]), StoreError] {
+  let v = match json::parse(raw) {
+    Ok(parsed) => parsed
+    Err(e) => return Err(StoreError::Codec("undo folder json: " + e))
+  }
+  let label = match json_req_str(v, "label") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let items_val = match json_get(v, "items") {
+    Some(json::JsonValue::JArr(xs)) => xs
+    _ => return Err(StoreError::Codec("missing undo items"))
+  }
+  let out : Array[UndoFolderItem] = []
+  for x in items_val {
+    let id = match json_req_str(x, "id") {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    let folder = match json_req_str(x, "folder") {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    let unread = match json_req_bool(x, "unread") {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    out.push(UndoFolderItem::{ id, folder, unread })
+  }
+  Ok((label, out))
+}
+
+fn encode_undo_bool_payload(label : String, items : Array[UndoBoolItem]) -> String {
+  let arr : Array[json::JsonValue] = []
+  for it in items {
+    arr.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(it.id)),
+        json::field("value", json::JsonValue::JBool(it.value)),
+      ]),
+    )
+  }
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("label", json::JsonValue::JStr(label)),
+      json::field("items", json::JsonValue::JArr(arr)),
+    ]),
+  )
+}
+
+fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]), StoreError] {
+  let v = match json::parse(raw) {
+    Ok(parsed) => parsed
+    Err(e) => return Err(StoreError::Codec("undo bool json: " + e))
+  }
+  let label = match json_req_str(v, "label") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let items_val = match json_get(v, "items") {
+    Some(json::JsonValue::JArr(xs)) => xs
+    _ => return Err(StoreError::Codec("missing undo items"))
+  }
+  let out : Array[UndoBoolItem] = []
+  for x in items_val {
+    let id = match json_req_str(x, "id") {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    let value = match json_req_bool(x, "value") {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    out.push(UndoBoolItem::{ id, value })
+  }
+  Ok((label, out))
+}
+
+fn encode_undo_rsvp_payload(label : String, message_id : String, prev_invite_json : String) -> String {
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("label", json::JsonValue::JStr(label)),
+      json::field("message_id", json::JsonValue::JStr(message_id)),
+      json::field("prev_invite_json", json::JsonValue::JStr(prev_invite_json)),
+    ]),
+  )
+}
+
+fn decode_undo_rsvp_payload(raw : String) -> Result[(String, String, String), StoreError] {
+  let v = match json::parse(raw) {
+    Ok(parsed) => parsed
+    Err(e) => return Err(StoreError::Codec("undo rsvp json: " + e))
+  }
+  let label = match json_req_str(v, "label") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let message_id = match json_req_str(v, "message_id") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let prev_invite_json = match json_req_str(v, "prev_invite_json") {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  Ok((label, message_id, prev_invite_json))
+}
+
+fn extract_undo_label(payload_json : String) -> Option[String] {
+  match json::parse(payload_json) {
+    Ok(v) =>
+    match json_req_str(v, "label") {
+      Ok(s) => Some(s)
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
