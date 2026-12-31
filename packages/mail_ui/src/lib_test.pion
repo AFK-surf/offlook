@@ -1039,3 +1039,69 @@ test "ManageAccounts per-account mute switch emits SetAccountMuted and updates s
   }
   t.dispose()
 }
+
+test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback with 0 desktop_audit violations" {
+  let received : Array[AddAccountRequest] = []
+  let state_box : signals::Ref[Option[MailUiState]] = ui::ref_new(None)
+  let cbs = MailAppCallbacks::{
+    on_add_account: Some(fn(req) {
+      received.push(req)
+      if req.oauth_client_id == "" {
+        match state_box.v {
+          Some(st) => st.set_add_account_step(.Failed("未配置内置 OAuth 凭据，请填写自定义 Client ID"))
+          None => ()
+        }
+      }
+    }),
+    on_cancel_add_account: None,
+    on_reauth_account: None,
+    on_remove_account: None,
+    on_save_attachment: None,
+    on_open_link: None,
+  }
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light, callbacks=cbs)
+  state_box.v = Some(state)
+  let t = ui::Tester::tree(fn(root : view::View) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  step_frames(t)
+
+  // Click Google -> synchronously fails due to missing env Client ID
+  state.open_add_account()
+  step_frames(t)
+  t.tap_text("Google")
+  step_frames(t)
+  match state.add_step.untracked() {
+    .Failed(_) => ()
+    _ => panic("expected synchronous OAuth failure to enter Failed step")
+  }
+  assert_contains_text(t, "自定义 OAuth Client ID")
+  assert_contains_text(t, "改用应用专用密码 (IMAP)")
+  desktop_audit::walk_on(t, 12)
+  desktop_audit::assert_desktop_native(t, label="offlook-oauth-failed-custom-cid")
+  assert_no_hygiene_slop(t)
+
+  // Enter custom Client ID and click 重试 -> passes new Client ID to on_add_account
+  state.oauth_client_id_field.set("custom-google-cid-987")
+  step_frames(t)
+  t.click(view::Role::Button, label="重试")
+  step_frames(t)
+  if received.length() != 2 {
+    panic("expected on_add_account to be called twice (initial + retry), got \{received.length()}")
+  }
+  if received[1].oauth_client_id != "custom-google-cid-987" {
+    panic("expected retry to forward custom oauth_client_id, got '\{received[1].oauth_client_id}'")
+  }
+  match state.add_step.untracked() {
+    .OAuthWaiting(.Google) => ()
+    _ => panic("expected retry with custom Client ID to enter OAuthWaiting(Google)")
+  }
+
+  // Trigger Failed again -> one-click switch to ImapForm
+  state.set_add_account_step(.Failed("仍然无法连接"))
+  step_frames(t)
+  t.tap_text("改用应用专用密码 (IMAP)")
+  step_frames(t)
+  if state.add_step.untracked() != AddAccountStep::ImapForm {
+    panic("expected 改用应用专用密码 (IMAP) to switch directly to ImapForm")
+  }
+  t.dispose()
+}

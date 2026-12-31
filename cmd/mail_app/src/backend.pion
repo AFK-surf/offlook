@@ -7,6 +7,7 @@
 ///| - On-demand `cid:` inline attachment loading & cookie-less `/rimg/` remote image proxy
 
 import "crypto"
+import "fs_ops"
 import "http_client"
 import "json"
 import "mail_core"
@@ -125,6 +126,141 @@ fn tls_mode_to_str(m : mail_proto::TlsMode) -> String {
     .StartTls => "starttls"
     .Plain => "plain"
   }
+}
+
+///| Infers IMAP TLS mode from the final port when no explicit override is set.
+pub fn infer_imap_tls(port : Int, fallback : mail_proto::TlsMode) -> mail_proto::TlsMode {
+  if port == 143 {
+    mail_proto::TlsMode::StartTls
+  } else if port == 993 {
+    mail_proto::TlsMode::Implicit
+  } else {
+    fallback
+  }
+}
+
+///| Infers SMTP TLS mode from the final port when no explicit override is set.
+pub fn infer_smtp_tls(port : Int, fallback : mail_proto::TlsMode) -> mail_proto::TlsMode {
+  if port == 587 || port == 25 {
+    mail_proto::TlsMode::StartTls
+  } else if port == 465 {
+    mail_proto::TlsMode::Implicit
+  } else {
+    fallback
+  }
+}
+
+///| Resolves final IMAP/SMTP endpoints from user `host:port` overrides and discovered defaults.
+pub fn resolve_imap_smtp_endpoints(
+  discovered : mail_proto::ServerEndpoints,
+  imap_host_port : String,
+  smtp_host_port : String,
+  tls_override~ : Option[mail_proto::TlsMode] = None,
+) -> mail_proto::ServerEndpoints {
+  let (imap_host, imap_port) = if imap_host_port.trim() != "" {
+    parse_host_port(imap_host_port, discovered.imap_port)
+  } else {
+    (discovered.imap_host, discovered.imap_port)
+  }
+  let (smtp_host, smtp_port) = if smtp_host_port.trim() != "" {
+    parse_host_port(smtp_host_port, discovered.smtp_port)
+  } else {
+    (discovered.smtp_host, discovered.smtp_port)
+  }
+  let imap_tls = match tls_override {
+    Some(m) => m
+    None => infer_imap_tls(imap_port, discovered.imap_tls)
+  }
+  let smtp_tls = match tls_override {
+    Some(m) => m
+    None => infer_smtp_tls(smtp_port, discovered.smtp_tls)
+  }
+  mail_proto::ServerEndpoints::{
+    imap_host,
+    imap_port,
+    imap_tls,
+    smtp_host,
+    smtp_port,
+    smtp_tls,
+  }
+}
+
+///| Sanitizes an untrusted attachment filename so it can never escape `downloads_dir`.
+///| Strips `/`, `\`, `..`, control characters, reserved Windows path chars, and leading dots.
+pub fn sanitize_attachment_filename(raw : String) -> String {
+  let sb = StringBuilder::with_capacity(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    let c = raw.code_unit_at(i)
+    let forbidden = c < 32 ||
+    c == 127 ||
+    c == 47 ||
+    c == 92 ||
+    c == 58 ||
+    c == 42 ||
+    c == 63 ||
+    c == 34 ||
+    c == 60 ||
+    c == 62 ||
+    c == 124
+    if !forbidden {
+      sb.write_byte(c.to_byte())
+    }
+    i = i + 1
+  }
+  let mut s = sb.to_string()
+  while true {
+    let idx = s.index_of("..")
+    if idx < 0 {
+      break
+    }
+    s = s.slice(0, idx) + s.slice(idx + 2, s.length())
+  }
+  s = s.trim()
+  while s.starts_with(".") {
+    s = s.slice(1, s.length()).trim()
+  }
+  while s.ends_with(".") {
+    s = s.slice(0, s.length() - 1).trim()
+  }
+  if s == "" {
+    "attachment.bin"
+  } else {
+    s
+  }
+}
+
+fn split_filename_stem_ext(name : String) -> (String, String) {
+  let mut dot_idx = -1
+  let mut i = 0
+  while i < name.length() {
+    if name.code_unit_at(i) == 46 {
+      dot_idx = i
+    }
+    i = i + 1
+  }
+  if dot_idx > 0 && dot_idx + 1 < name.length() {
+    (name.slice(0, dot_idx), name.slice(dot_idx, name.length()))
+  } else {
+    (name, "")
+  }
+}
+
+fn pick_unique_download_name(downloads_dir : String, clean_name : String) -> Result[String, String] {
+  let (stem, ext) = split_filename_stem_ext(clean_name)
+  let mut candidate = clean_name
+  let mut seq = 1
+  while seq <= 10000 {
+    match fs_ops::stat_under_nofollow(downloads_dir, candidate) {
+      Err(fs_ops::FsError::NotFound) => return Ok(candidate)
+      Ok(_) => {
+        candidate = stem + " (" + seq.to_string() + ")" + ext
+        seq = seq + 1
+      }
+      Err(e) => return Err(e.message())
+    }
+  }
+  Err("下载目录同名文件过多")
 }
 
 ///| Parses `host:port` (or bare `host`) into `(host, port)`.
@@ -394,20 +530,8 @@ pub fn AppBackend::snapshot(self : AppBackend, now_ms : Int64) -> mail_core::Mai
     }
     None => ()
   }
-  // Update OS Dock / taskbar unread badge across all accounts' Inbox.
-  let total_unread = match self.store.query_snapshot(None, .Inbox, "", None, now_ms) {
-    Ok(all_snap) => {
-      let mut n = 0
-      for pair in all_snap.unread_by_folder {
-        if pair.0 == .Inbox {
-          n = pair.1
-          break
-        }
-      }
-      n
-    }
-    Err(_) => 0
-  }
+  // Update OS Dock / taskbar unread badge across unmuted accounts' Inbox.
+  let total_unread = self.store.count_unmuted_inbox_unread().unwrap_or(0)
   self.notifier.set_badge(total_unread)
   snap
 }
@@ -545,26 +669,18 @@ pub fn AppBackend::bind_imap_account(
     Ok(ep) => ep
     Err(e) => return Err("无法推断邮箱服务器：" + e.to_string())
   }
-  let (imap_host, imap_port) = if imap_host_port.trim() != "" {
-    parse_host_port(imap_host_port, discovered.imap_port)
-  } else {
-    (discovered.imap_host, discovered.imap_port)
-  }
-  let (smtp_host, smtp_port) = if smtp_host_port.trim() != "" {
-    parse_host_port(smtp_host_port, discovered.smtp_port)
-  } else {
-    (discovered.smtp_host, discovered.smtp_port)
-  }
-  let imap_tls = tls_override.unwrap_or(discovered.imap_tls)
-  let smtp_tls = tls_override.unwrap_or(discovered.smtp_tls)
-  let ep = mail_proto::ServerEndpoints::{
-    imap_host,
-    imap_port,
-    imap_tls,
-    smtp_host,
-    smtp_port,
-    smtp_tls,
-  }
+  let ep = resolve_imap_smtp_endpoints(
+    discovered,
+    imap_host_port,
+    smtp_host_port,
+    tls_override=tls_override,
+  )
+  let imap_host = ep.imap_host
+  let imap_port = ep.imap_port
+  let imap_tls = ep.imap_tls
+  let smtp_host = ep.smtp_host
+  let smtp_port = ep.smtp_port
+  let smtp_tls = ep.smtp_tls
   let account_id = make_account_id(.Imap, clean_email)
   let display_name = match strs::split_once(clean_email, "@") {
     Some((local_part, _)) => local_part
@@ -976,7 +1092,93 @@ pub fn AppBackend::load_inline_cid(
   }
 }
 
-///| Selects the thread opened from an OS notification tap and emits a refreshed snapshot.
+///| Saves an attachment to `downloads_dir` (checking `AttachmentCache` first, fetching via
+///| `MailProvider` on miss), with filename sanitization, deduplication, and atomic write.
+pub fn AppBackend::save_attachment(
+  self : AppBackend,
+  account_id : String,
+  message_id : String,
+  attachment_id : String,
+  filename : String,
+  downloads_dir : String,
+  now_ms : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Result[String, String] {
+  let clean_dir = downloads_dir.trim()
+  if clean_dir == "" {
+    let err = "未配置下载目录"
+    emit(.ErrorRaised("保存附件失败：" + err))
+    return Err(err)
+  }
+  let ckey = safe_cache_key(message_id, attachment_id)
+  let bytes = match self.cache.get(account_id, ckey) {
+    Ok(Some(hit)) => hit
+    _ => {
+      let account = match self.store.get_account(account_id) {
+        Ok(Some(a)) => a
+        Ok(None) => {
+          let err = "账号不存在"
+          emit(.ErrorRaised("保存附件失败：" + err))
+          return Err(err)
+        }
+        Err(e) => {
+          let err = e.message()
+          emit(.ErrorRaised("保存附件失败：" + err))
+          return Err(err)
+        }
+      }
+      let provider = match self.build_provider(account, now_ms) {
+        Ok(p) => p
+        Err(e) => {
+          let err = e.to_string()
+          emit(.ErrorRaised("保存附件失败：" + err))
+          return Err(err)
+        }
+      }
+      match provider.fetch_attachment(message_id, attachment_id) {
+        Ok(fetched) => {
+          let _ = self.cache.put(account_id, ckey, fetched)
+          fetched
+        }
+        Err(e) => {
+          let err = e.to_string()
+          emit(.ErrorRaised("保存附件失败：" + err))
+          return Err(err)
+        }
+      }
+    }
+  }
+  match fs_ops::mkdir_p(clean_dir, mode=493) {
+    Ok(_) => ()
+    Err(e) => {
+      let err = e.message()
+      emit(.ErrorRaised("保存附件失败：" + err))
+      return Err(err)
+    }
+  }
+  let clean_name = sanitize_attachment_filename(filename)
+  let saved_name = match pick_unique_download_name(clean_dir, clean_name) {
+    Ok(n) => n
+    Err(err) => {
+      emit(.ErrorRaised("保存附件失败：" + err))
+      return Err(err)
+    }
+  }
+  match fs_ops::write_atomic_under_nofollow(clean_dir, saved_name, bytes, mode=0) {
+    Ok(_) => {
+      emit(.Toast("已保存至下载目录：" + saved_name))
+      Ok(saved_name)
+    }
+    Err(e) => {
+      let err = e.message()
+      emit(.ErrorRaised("保存附件失败：" + err))
+      Err(err)
+    }
+  }
+}
+
+///| Selects the thread opened from an OS notification tap, switching active account if needed,
+///| and delegates to `SelectThread` (auto mark-read, cancel notification, refreshed snapshot).
 pub fn AppBackend::open_notification_thread(
   self : AppBackend,
   thread_id : String,
@@ -987,10 +1189,19 @@ pub fn AppBackend::open_notification_thread(
   if tid == "" {
     return false
   }
+  match self.store.get_thread_message_ids(tid) {
+    Ok(pairs) if !pairs.is_empty() => {
+      let thread_aid = pairs[0].0
+      match self.active_account_id {
+        Some(cur) if cur != thread_aid => self.active_account_id = Some(thread_aid)
+        _ => ()
+      }
+    }
+    _ => ()
+  }
   self.active_folder = .Inbox
   self.search_text = ""
-  self.selected_thread_id = Some(tid)
-  emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  self.handle_command(.SelectThread(tid), now_ms, emit)
   true
 }
 
@@ -1071,19 +1282,58 @@ pub fn AppBackend::tick(
     for item in claimed {
       self.remove_pending_send_track(item.id)
       let attempts = self.store.get_outbox_attempts(item.id).unwrap_or(0)
-      let send_res : Result[mail_proto::SendResult, mail_proto::ProtoError] = match
-      self.store.get_account(item.account_id) {
-        Ok(Some(acc)) =>
+      let sender_acc = match self.store.get_account(item.account_id) {
+        Ok(Some(acc)) => Some(acc)
+        _ => None
+      }
+      let send_res : Result[mail_proto::SendResult, mail_proto::ProtoError] = match sender_acc {
+        Some(acc) =>
         match self.build_provider(acc, now_ms) {
           Ok(prov) => prov.send_message(item.draft)
           Err(e) => Err(e)
         }
-        Ok(None) => Err(mail_proto::ProtoError::InvalidConfig("发件账号不存在"))
-        Err(e) => Err(mail_proto::ProtoError::Transport(e.message()))
+        None => Err(mail_proto::ProtoError::InvalidConfig("发件账号不存在"))
       }
       match send_res {
-        Ok(_) => {
+        Ok(sent_info) => {
           let _ = self.store.mark_send_sent(item.id)
+          match sender_acc {
+            Some(acc) => {
+              let local_id = if sent_info.remote_id.trim() != "" {
+                sent_info.remote_id.trim()
+              } else {
+                "sent-" + item.draft.draft_id
+              }
+              let msg_id = if sent_info.message_id.trim() != "" {
+                sent_info.message_id.trim()
+              } else {
+                "<" + local_id + ">"
+              }
+              let sent_msg = mail_core::Message::{
+                id: local_id,
+                account_id: item.account_id,
+                folder: .Sent,
+                message_id: msg_id,
+                in_reply_to: item.draft.in_reply_to,
+                references: item.draft.references,
+                from: mail_core::Address::new(acc.display_name, acc.email),
+                to: item.draft.to,
+                cc: item.draft.cc,
+                subject: item.draft.subject,
+                body_text: item.draft.body_text,
+                body_html: None,
+                sent_at_ms: now_ms,
+                unread: false,
+                starred: false,
+                attachments: [],
+                invite: None,
+                ical_raw: item.draft.ical_reply,
+                is_bulk: false,
+              }
+              let _ = self.store.upsert_messages([sent_msg], now_ms=now_ms)
+            }
+            None => ()
+          }
           emit(.SendCommitted(item.draft.draft_id))
           changed = true
         }
@@ -1095,7 +1345,7 @@ pub fn AppBackend::tick(
         } else {
           let err_msg = e.to_string()
           let _ = self.store.mark_send_failed(item.id, err_msg)
-          emit(.SendFailed(item.draft.draft_id, "发送失败：" + err_msg))
+          emit(.SendFailed(item.draft.draft_id, err_msg))
           changed = true
         }
       }

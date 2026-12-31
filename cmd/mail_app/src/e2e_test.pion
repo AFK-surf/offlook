@@ -1463,3 +1463,267 @@ test "R2 multi-account same-ID RespondInvite isolation and single-account 401 do
     None => ()
   }
 }
+
+test "P1-2 port-based TlsMode inference for custom domains and preset overrides" {
+  let custom_disc = match mail_proto::discover_imap_smtp("user@example.org") {
+    Ok(ep) => ep
+    Err(e) => panic("discover custom failed: " + e.to_string())
+  }
+  let ep_smtp_587 = resolve_imap_smtp_endpoints(
+    custom_disc,
+    "imap.company.com:993",
+    "smtp.company.com:587",
+  )
+  assert(ep_smtp_587.smtp_port == 587 && ep_smtp_587.smtp_tls == .StartTls, "smtp.company.com:587 must infer StartTls")
+  assert(ep_smtp_587.imap_port == 993 && ep_smtp_587.imap_tls == .Implicit, "imap.company.com:993 must infer Implicit")
+
+  let ep_imap_143 = resolve_imap_smtp_endpoints(
+    custom_disc,
+    "imap.company.com:143",
+    "smtp.company.com:465",
+  )
+  assert(ep_imap_143.imap_port == 143 && ep_imap_143.imap_tls == .StartTls, "imap.company.com:143 must infer StartTls")
+  assert(ep_imap_143.smtp_port == 465 && ep_imap_143.smtp_tls == .Implicit, "smtp.company.com:465 must infer Implicit")
+
+  let icloud_email = "user@" + "icloud.com"
+  let icloud_disc = match mail_proto::discover_imap_smtp(icloud_email) {
+    Ok(ep) => ep
+    Err(e) => panic("discover icloud failed: " + e.to_string())
+  }
+  assert(icloud_disc.smtp_tls == .StartTls, "icloud default SMTP 587 should be StartTls")
+  let ep_icloud_465 = resolve_imap_smtp_endpoints(
+    icloud_disc,
+    "",
+    "smtp.icloud.com:465",
+  )
+  assert(ep_icloud_465.smtp_port == 465 && ep_icloud_465.smtp_tls == .Implicit, "smtp.icloud.com:465 must override StartTls to Implicit")
+
+  let ep_explicit_plain = resolve_imap_smtp_endpoints(
+    custom_disc,
+    "imap.company.com:993",
+    "smtp.company.com:587",
+    tls_override=Some(.Plain),
+  )
+  assert(ep_explicit_plain.imap_tls == .Plain && ep_explicit_plain.smtp_tls == .Plain, "explicit tls_override must be honored")
+}
+
+test "P1-3 + P1-4 + polish: attachment save dedup/sanitize, multi-account notification jump, muted badge, sent writeback" (w : World) {
+  let root_dir = e2e_temp_dir("final_polish")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let dl_dir = root_dir + "/downloads"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  let att_payload = "PDF-REPORT-BYTES-2027".to_bytes()
+  let att_b64 = base64::url_encode_no_pad(att_payload)
+  let att_fetches = AtomicInt::new(0)
+
+  let http_ln = tcp_listen(w, "127.0.0.1", 0)
+  let http_port = tcp_local_port(w, http_ln)
+  assert(http_ln >= 0 && http_port > 0, "http listen failed")
+  let stop_http = AtomicInt::new(0)
+  let mut test_err : Option[String] = None
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_http.load() == 0 {
+        let fd = tcp_accept(w, http_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_http.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let (method, path, _body) = e2e_read_http_req(w, fd)
+        if method == "POST" && path == "/a/token" {
+          e2e_http_reply(w, fd, 200, "{\"access_token\":\"tok-a\",\"refresh_token\":\"ref-a\",\"token_type\":\"Bearer\",\"expires_in\":360000}")
+        } else if method == "GET" && path == "/a/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"alpha@example.com\",\"name\":\"Alpha\"}")
+        } else if method == "GET" && path.starts_with("/a/gmail/v1/users/me/messages?") {
+          e2e_http_reply(w, fd, 200, "{\"messages\":[{\"id\":\"msg-a1\"}],\"historyId\":\"10\"}")
+        } else if method == "GET" && path.starts_with("/a/gmail/v1/users/me/messages/msg-a1?") {
+          let m = "{\"id\":\"msg-a1\",\"historyId\":\"10\",\"internalDate\":\"1798761600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"multipart/mixed\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Peer A <peera@example.org>\"},{\"name\":\"To\",\"value\":\"alpha@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Alpha Report\"},{\"name\":\"Message-ID\",\"value\":\"<msg-a1@example.org>\"}" +
+          "],\"parts\":[{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"" + b64url("Alpha body") + "\"}}," +
+          "{\"mimeType\":\"application/pdf\",\"filename\":\"report.pdf\",\"body\":{\"attachmentId\":\"att-pdf-1\",\"size\":21}}]}}"
+          e2e_http_reply(w, fd, 200, m)
+        } else if method == "GET" && path.starts_with("/a/gmail/v1/users/me/messages/msg-a1/attachments/att-pdf-1") {
+          let _ = att_fetches.fetch_add(1)
+          e2e_http_reply(w, fd, 200, "{\"size\":21,\"data\":\"" + att_b64 + "\"}")
+        } else if method == "POST" && path == "/a/gmail/v1/users/me/messages/send" {
+          e2e_http_reply(w, fd, 200, "{\"id\":\"gm-sent-1\"}")
+        } else if method == "POST" && path == "/b/token" {
+          e2e_http_reply(w, fd, 200, "{\"access_token\":\"tok-b\",\"refresh_token\":\"ref-b\",\"token_type\":\"Bearer\",\"expires_in\":360000}")
+        } else if method == "GET" && path == "/b/oauth2/v2/userinfo" {
+          e2e_http_reply(w, fd, 200, "{\"email\":\"beta@example.com\",\"name\":\"Beta\"}")
+        } else if method == "GET" && path.starts_with("/b/gmail/v1/users/me/messages?") {
+          e2e_http_reply(w, fd, 200, "{\"messages\":[{\"id\":\"msg-b1\"}],\"historyId\":\"20\"}")
+        } else if method == "GET" && path.starts_with("/b/gmail/v1/users/me/messages/msg-b1?") {
+          let m = "{\"id\":\"msg-b1\",\"historyId\":\"20\",\"internalDate\":\"1798761700000\",\"labelIds\":[\"INBOX\",\"UNREAD\"]," +
+          "\"payload\":{\"mimeType\":\"text/plain\",\"headers\":[" +
+          "{\"name\":\"From\",\"value\":\"Peer B <peerb@example.org>\"},{\"name\":\"To\",\"value\":\"beta@example.com\"}," +
+          "{\"name\":\"Subject\",\"value\":\"Beta Urgent\"},{\"name\":\"Message-ID\",\"value\":\"<msg-b1@example.org>\"}" +
+          "],\"body\":{\"data\":\"" + b64url("Beta urgent body content") + "\"}}}"
+          e2e_http_reply(w, fd, 200, m)
+        } else if method == "POST" && path.contains("/modify") {
+          e2e_http_reply(w, fd, 200, "{\"id\":\"ok\"}")
+        } else {
+          e2e_http_reply(w, fd, 404, "{\"error\":\"not found\"}")
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+      let base = "http://127.0.0.1:" + http_port.to_string()
+
+      let acc_a = backend.bind_oauth_account(
+        .Gmail,
+        "cid-a",
+        "http://127.0.0.1/callback",
+        "code-a",
+        "verifier-123456789012345678901234567890",
+        1000L,
+        emit,
+        token_endpoint_override=base + "/a/token",
+        profile_base_override=base + "/a",
+        api_base_override=base + "/a",
+      )?
+      let acc_b = backend.bind_oauth_account(
+        .Gmail,
+        "cid-b",
+        "http://127.0.0.1/callback",
+        "code-b",
+        "verifier-123456789012345678901234567890",
+        1100L,
+        emit,
+        token_endpoint_override=base + "/b/token",
+        profile_base_override=base + "/b",
+        api_base_override=base + "/b",
+      )?
+
+      // --- P1-3: Attachment save (fetch -> cache -> dedup -> path traversal sanitization) ---
+      let saved1 = backend.save_attachment(acc_a.id, "msg-a1", "att-pdf-1", "report.pdf", dl_dir, 2000L, emit)?
+      if saved1 != "report.pdf" {
+        return Err("expected first save to be report.pdf, got " + saved1)
+      }
+      if att_fetches.load() != 1 {
+        return Err("expected 1 provider fetch on cache miss, got " + att_fetches.load().to_string())
+      }
+      match fs_ops::read_under_nofollow(dl_dir, "report.pdf") {
+        Ok(ur) if ur.data == att_payload => ()
+        _ => return Err("saved report.pdf bytes mismatch")
+      }
+      // Second save of same filename hits cache and writes report (1).pdf without overwriting
+      let saved2 = backend.save_attachment(acc_a.id, "msg-a1", "att-pdf-1", "report.pdf", dl_dir, 2100L, emit)?
+      if saved2 != "report (1).pdf" {
+        return Err("expected duplicate save to be 'report (1).pdf', got " + saved2)
+      }
+      if att_fetches.load() != 1 {
+        return Err("expected second save to reuse AttachmentCache without refetching")
+      }
+      // Malicious traversal filename must be sanitized and never escape dl_dir
+      let saved3 = backend.save_attachment(acc_a.id, "msg-a1", "att-pdf-1", "../evil.pdf", dl_dir, 2200L, emit)?
+      if saved3 != "evil.pdf" {
+        return Err("expected '../evil.pdf' sanitized to 'evil.pdf', got " + saved3)
+      }
+      match fs_ops::stat_under_nofollow(root_dir, "evil.pdf") {
+        Err(fs_ops::FsError::NotFound) => ()
+        _ => return Err("path traversal escaped downloads_dir into parent root_dir!")
+      }
+      match fs_ops::read_under_nofollow(dl_dir, "evil.pdf") {
+        Ok(ur) if ur.data == att_payload => ()
+        _ => return Err("sanitized evil.pdf missing inside downloads_dir")
+      }
+
+      // --- P1-4b: Muted account unread messages MUST NOT count toward Dock badge ---
+      // Both acc_a (1 unread) and acc_b (1 unread) are unmuted -> badge == 2
+      let _ = backend.snapshot(2500L)
+      if notifier.badges.is_empty() || notifier.badges[notifier.badges.length() - 1] != 2 {
+        return Err("expected initial unmuted badge == 2, got " + notifier.badge.to_string())
+      }
+      // Mute acc_b -> badge drops to 1 (only acc_a counts)
+      backend.handle_command(.SetAccountMuted(acc_b.id, true), 2600L, emit)
+      if notifier.badges[notifier.badges.length() - 1] != 1 {
+        return Err("expected badge == 1 after muting acc_b, got " + notifier.badge.to_string())
+      }
+      // Unmute acc_b -> badge returns to 2
+      backend.handle_command(.SetAccountMuted(acc_b.id, false), 2700L, emit)
+      if notifier.badges[notifier.badges.length() - 1] != 2 {
+        return Err("expected badge == 2 after unmuting acc_b, got " + notifier.badge.to_string())
+      }
+
+      // --- P1-4a: Clicking acc_b notification while viewing single-account acc_a switches to acc_b ---
+      backend.handle_command(.SelectAccount(Some(acc_a.id)), 3000L, emit)
+      let tid_b = match backend.store.get_message_thread_id(acc_b.id, "msg-b1") {
+        Ok(Some(t)) => t
+        _ => return Err("missing thread_id for msg-b1")
+      }
+      let opened = backend.open_notification_thread(tid_b, 3100L, emit)
+      if !opened {
+        return Err("open_notification_thread returned false")
+      }
+      if backend.active_account_id != Some(acc_b.id) {
+        return Err("expected open_notification_thread to switch active_account_id to acc_b")
+      }
+      let snap_after_jump = backend.snapshot(3100L)
+      if snap_after_jump.active_messages.is_empty() || snap_after_jump.active_messages[0].body_text != "Beta urgent body content" {
+        return Err("expected non-empty body_text for acc_b thread after notification jump")
+      }
+      if snap_after_jump.active_messages[0].unread {
+        return Err("expected msg-b1 to be marked read after notification jump")
+      }
+      if !notifier.cancelled.contains(tid_b) {
+        return Err("expected notification for tid_b to be cancelled on open")
+      }
+
+      // --- Polish 1: Sent writeback makes newly sent message immediately visible in .Sent ---
+      let draft = mail_core::DraftPayload::{
+        draft_id: "draft-sent-check",
+        account_id: acc_a.id,
+        to: [mail_core::Address::new("Peer A", "peera@example.org")],
+        cc: [],
+        subject: "Sent Writeback Check",
+        body_text: "Immediate local Sent visibility",
+        in_reply_to: None,
+        references: [],
+        ical_reply: None,
+      }
+      backend.handle_command(.QueueSend(draft), 4000L, emit)
+      backend.tick(10000L, emit)
+      backend.handle_command(.SelectAccount(Some(acc_a.id)), 10100L, emit)
+      backend.handle_command(.SelectFolder(.Sent), 10200L, emit)
+      let sent_snap = backend.snapshot(10200L)
+      if sent_snap.threads.is_empty() || sent_snap.threads[0].subject != "Sent Writeback Check" {
+        return Err("expected sent message to appear immediately in local .Sent folder")
+      }
+
+      backend.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, http_port, stop_http)
+  })
+  let _ = tcp_close(w, http_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("final polish e2e test failed: " + e)
+    None => ()
+  }
+}

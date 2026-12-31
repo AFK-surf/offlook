@@ -52,7 +52,7 @@ pub struct MailAppCallbacks {
   pub on_cancel_add_account : Option[() -> Unit]
   pub on_reauth_account : Option[(String) -> Unit]
   pub on_remove_account : Option[(String) -> Unit]
-  pub on_save_attachment : Option[(mail_core::Attachment) -> Unit]
+  pub on_save_attachment : Option[(String, String, mail_core::Attachment) -> Unit]
   pub on_open_link : Option[(String) -> Unit]
 }
 
@@ -968,9 +968,14 @@ pub fn MailUiState::set_editing_rsvp(self : MailUiState, msg_id : String, editin
 }
 
 ///| Delegates attachment download to host callback (never fabricates "已保存" when `on_save_attachment` is `None`).
-pub fn MailUiState::save_attachment(self : MailUiState, att : mail_core::Attachment) -> Unit {
+pub fn MailUiState::save_attachment(
+  self : MailUiState,
+  account_id : String,
+  message_id : String,
+  att : mail_core::Attachment,
+) -> Unit {
   match self.callbacks.on_save_attachment {
-    Some(f) => f(att)
+    Some(f) => f(account_id, message_id, att)
     None => ()
   }
 }
