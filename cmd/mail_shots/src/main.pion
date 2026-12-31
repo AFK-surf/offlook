@@ -21,8 +21,8 @@ pub fn main(world : World) -> Int {
   let light_path = "\{out_dir}/offlook-desktop-light.png"
   let ok_light = film::picture(
     fn(root : view::View) {
-      let state = mail_ui::MailUiState::demo(dark=false)
-      mail_ui::MailAppView(root, state)
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
     },
     path=light_path,
     w=1440.0,
@@ -40,14 +40,15 @@ pub fn main(world : World) -> Int {
   let dark_path = "\{out_dir}/offlook-desktop-dark.png"
   let ok_dark = film::picture(
     fn(root : view::View) {
-      let state = mail_ui::MailUiState::demo(dark=true)
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Dark)
       let threads = state.snapshot.untracked().threads
       if threads.length() >= 3 {
         let news_tid = threads[2].thread_id
         state.select_thread(news_tid)
+        let _ = state.drain_worker()
         state.toggle_remote_images(news_tid)
       }
-      mail_ui::MailAppView(root, state)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
     },
     path=dark_path,
     w=1440.0,
@@ -61,27 +62,23 @@ pub fn main(world : World) -> Int {
   }
   io_println(world, "OK: \{dark_path}")
 
-  // 3. Bonus check: Light mode calendar invite RSVP card
-  let invite_path = "\{out_dir}/offlook-desktop-invite.png"
-  let ok_inv = film::picture(
+  // 3. Onboarding view: 0-account first-launch account binding card (light mode)
+  let onboard_path = "\{out_dir}/offlook-onboarding-light.png"
+  let ok_onboard = film::picture(
     fn(root : view::View) {
-      let state = mail_ui::MailUiState::demo(dark=false)
-      let threads = state.snapshot.untracked().threads
-      if threads.length() >= 2 {
-        state.select_thread(threads[1].thread_id)
-      }
-      mail_ui::MailAppView(root, state)
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light, empty_accounts=true)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
     },
-    path=invite_path,
+    path=onboard_path,
     w=1440.0,
     h=900.0,
     scale=2.0,
     dark=false,
   )
-  if !ok_inv {
-    io_println(world, "FAIL: failed to render \{invite_path}")
+  if !ok_onboard {
+    io_println(world, "FAIL: failed to render \{onboard_path}")
     return 1
   }
-  io_println(world, "OK: \{invite_path}")
+  io_println(world, "OK: \{onboard_path}")
   0
 }

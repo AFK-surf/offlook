@@ -1,4 +1,5 @@
-///| Floating modal overlays for Offlook: Compose Email (`C`), Add Email Account, and Toast host.
+///| Account onboarding card, full async account-binding state machine, account management modal,
+///| Compose modal (`C`), and Toast host for Offlook. Zero fake success in production paths.
 
 import "desktop_tokens"
 import "desktop_ui"
@@ -7,18 +8,45 @@ import "mail_core"
 import "ui"
 import "view"
 
-///| Wires the modal dialogs and `Sonner` toast host onto `root`.
+///| Wires all reactive modals (`compose_dialog`, `add_dialog`, `manage_dialog`, `confirm_remove_dialog`)
+///| and the `Sonner` toast host onto `root`.
 #render_thread
 pub fn mount_overlays(root : view::View, state : MailUiState) -> Unit {
-  state.open_compose_hook.v = Some(fn() { show_compose_modal(state) })
-  state.open_add_hook.v = Some(fn() { show_add_account_modal(state) })
+  root.reacts(
+    fn() { state.compose_open_req.get() },
+    fn(n : Int) -> Unit {
+      if n > 0 {
+        show_compose_modal(state)
+      }
+    },
+    at_start=false,
+  )
+  root.reacts(
+    fn() { state.add_open_req.get() },
+    fn(n : Int) -> Unit {
+      if n > 0 {
+        show_add_account_modal(state)
+      }
+    },
+    at_start=false,
+  )
+  root.reacts(
+    fn() { state.manage_open_req.get() },
+    fn(n : Int) -> Unit {
+      if n > 0 {
+        show_manage_accounts_modal(state)
+      }
+    },
+    at_start=false,
+  )
 
   let _ = desktop_ui::Dialog(
     root,
     host=state.compose_dialog,
     on_key=fn(k : view::Key) -> Bool {
-      let mod_send = (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
-      if mod_send && k.code == ui::key_code_enter {
+      let is_mac = desktop_tokens::platform_now(root) == desktop_tokens::DesktopPlatform::Mac
+      let expected = if is_mac { ui::mod_cmd } else { ui::mod_ctrl }
+      if k.mods == expected && k.code == ui::key_code_enter {
         submit_compose(state)
         true
       } else {
@@ -27,7 +55,63 @@ pub fn mount_overlays(root : view::View, state : MailUiState) -> Unit {
     },
   )
   let _ = desktop_ui::Dialog(root, host=state.add_dialog)
+  let _ = desktop_ui::Dialog(root, host=state.manage_dialog)
+  let _ = desktop_ui::AlertDialog(root, host=state.confirm_remove_dialog)
   let _ = desktop_ui::Sonner(root, host=state.notices, position=desktop_ui::SonnerPosition::BottomStart)
+}
+
+///| Centered 0-account onboarding card ("连接你的邮箱") shown when `snapshot.accounts.is_empty()`.
+///| Automatically transitions to the two-panel workspace once the first account is connected.
+#render_thread
+pub fn onboarding_view(parent : view::View, state : MailUiState) -> Unit {
+  let _ = parent.box(fn(stage : view::View) -> Unit {
+    let _ = stage.fill().center().padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24)))
+
+    let _ = desktop_ui::Surface(
+      stage,
+      kind=desktop_ui::SurfaceKind::Raised,
+      radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Lg),
+      children=fn(card : view::View) -> Unit {
+        let _ = card
+        .width(view::Live::Is(Some(460.0)))
+        .max_width(view::Live::Is(Some(460.0)))
+        .padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24)))
+        .gap(desktop_tokens::sp_16)
+
+        // Header
+        let _ = card.box(fn(head : view::View) -> Unit {
+          let _ = head.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_4)
+          let _ = desktop_ui::Label(
+            head,
+            text=fn() {
+              match state.add_step.get() {
+                .PickProvider => "连接你的邮箱"
+                .OAuthWaiting(.Google) => "用 Google 登录"
+                .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
+                .OAuthWaiting(.Imap) => "连接邮箱"
+                .ImapForm => "其他邮箱"
+                .Connecting(_) => "正在连接"
+                .Failed(_) => "连接未成功"
+                .Connected(_) => "已连接"
+              }
+            },
+            style=desktop_tokens::TextStyle::Title2,
+            weight=desktop_tokens::w_semibold,
+            ink=desktop_ui::Ink::Primary,
+          )
+          let _ = desktop_ui::Label(
+            head,
+            text=fn() { "Offlook 直接从你的邮箱服务同步到本地，无中转服务器。" },
+            style=desktop_tokens::TextStyle::Body,
+            ink=desktop_ui::Ink::Secondary,
+            lines=desktop_ui::Lines::Wrap,
+          )
+        })
+
+        account_binding_flow(card, state, embedded=true)
+      },
+    )
+  })
 }
 
 ///| Checks basic email shape (`a@b.c`).
@@ -69,27 +153,23 @@ fn email_domain_lower(raw : String) -> String {
   if at_idx < 0 || at_idx + 1 >= s.length() {
     return ""
   }
-  let sb = StringBuilder::new()
-  let mut j = at_idx + 1
-  while j < s.length() {
-    let b = s[j]
-    let low = if b >= 65 && b <= 90 { b + 32 } else { b }
-    sb.write_byte(low.to_byte())
-    j = j + 1
-  }
-  sb.to_string()
+  ascii_lower(s.slice(at_idx + 1, s.length()).to_string())
 }
 
-///| Recognizes well-known IMAP presets by domain.
-fn imap_preset_for(domain : String) -> Option[(String, String)] {
+///| Recognizes well-known IMAP presets by domain: `(name, password_kind, imap_host, smtp_host)`.
+fn imap_preset_for(domain : String) -> Option[(String, String, String, String)] {
   if domain.starts_with("icloud.") || domain == "me.com" {
-    Some(("iCloud", "应用专用密码"))
+    Some(("iCloud", "应用专用密码", "imap.mail.me.com:993", "smtp.mail.me.com:587"))
   } else if domain.starts_with("fastmail.") {
-    Some(("Fastmail", "应用专用密码"))
+    Some(("Fastmail", "应用专用密码", "imap.fastmail.com:993", "smtp.fastmail.com:465"))
   } else if domain == "qq.com" || domain == "foxmail.com" {
-    Some(("QQ 邮箱", "授权码"))
+    Some(("QQ 邮箱", "授权码", "imap.qq.com:993", "smtp.qq.com:465"))
   } else if domain == "163.com" || domain == "126.com" {
-    Some(("163 邮箱", "授权码"))
+    Some(("163 邮箱", "授权码", "imap.163.com:993", "smtp.163.com:465"))
+  } else if domain == "gmail.com" || domain == "googlemail.com" {
+    Some(("Gmail", "应用专用密码", "imap.gmail.com:993", "smtp.gmail.com:465"))
+  } else if domain == "outlook.com" || domain == "hotmail.com" || domain == "live.com" {
+    Some(("Outlook", "应用专用密码", "outlook.office365.com:993", "smtp.office365.com:587"))
   } else {
     None
   }
@@ -103,20 +183,25 @@ fn submit_compose(state : MailUiState) -> Unit {
     state.compose_to_field.focus()
     return
   }
+  let snap = state.snapshot.untracked()
+  let mut acct_id = ""
+  let cur = state.compose_account_id.untracked()
+  for a in snap.accounts {
+    if a.id == cur {
+      acct_id = a.id
+      break
+    }
+  }
+  if acct_id == "" && snap.accounts.length() > 0 {
+    acct_id = snap.accounts[0].id
+  }
+  if acct_id == "" {
+    let _ = state.notices.show(fn() { "请先添加一个发件邮箱账号" }, kind=desktop_ui::ToastKind::Danger, ms=4000.0, id="offlook-error")
+    return
+  }
   state.compose_to_error.set(false)
   let subj = state.compose_subject_field.text().trim().to_string()
   let body = state.compose_body_field.text().trim().to_string()
-  let snap = state.snapshot.untracked()
-  let acct_id = {
-    let cur = state.compose_account_id.untracked()
-    if cur != "" {
-      cur
-    } else if snap.accounts.length() > 0 {
-      snap.accounts[0].id
-    } else {
-      "acct-gmail"
-    }
-  }
   state.draft_seq.v = state.draft_seq.v + 1
   let draft = mail_core::DraftPayload::{
     draft_id: "compose-\{state.draft_seq.v}",
@@ -127,6 +212,7 @@ fn submit_compose(state : MailUiState) -> Unit {
     body_text: body,
     in_reply_to: None,
   }
+  state.record_pending_send(draft, "", false)
   state.compose_to_field.set("")
   state.compose_subject_field.set("")
   state.compose_body_field.set("")
@@ -134,10 +220,13 @@ fn submit_compose(state : MailUiState) -> Unit {
   state.emit(.QueueSend(draft))
 }
 
-///| Opens the minimalist compose dialog (`C`).
+///| Opens the minimalist compose dialog (`C`). Closing via `Esc` preserves all draft fields.
 fn show_compose_modal(state : MailUiState) -> Unit {
   let snap = state.snapshot.untracked()
-  if state.compose_account_id.untracked() == "" && snap.accounts.length() > 0 {
+  if snap.accounts.is_empty() {
+    return
+  }
+  if state.compose_account_id.untracked() == "" {
     let preferred = match snap.active_account_id {
       Some(aid) => aid
       None => snap.accounts[0].id
@@ -156,7 +245,7 @@ fn show_compose_modal(state : MailUiState) -> Unit {
         let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_12)
         let _ = row.box(fn(lbl : view::View) -> Unit {
           let _ = lbl.width(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0))
-          let _ = desktop_ui::Label(lbl, text=fn() { "发件" }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Tertiary)
+          let _ = desktop_ui::Label(lbl, text=fn() { "发件" }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Secondary)
         })
         let _ = desktop_ui::DropdownMenu(
           row,
@@ -191,7 +280,7 @@ fn show_compose_modal(state : MailUiState) -> Unit {
               style=desktop_tokens::TextStyle::Body,
               ink=desktop_ui::Ink::Primary,
             )
-            let _ = desktop_ui::Glyph(tr, name=invar_icons::chevron_down(), size=12.0, ink=desktop_ui::Ink::Tertiary)
+            let _ = desktop_ui::Glyph(tr, name=invar_icons::chevron_down(), size=12.0, ink=desktop_ui::Ink::Secondary)
           },
         )
       })
@@ -207,7 +296,7 @@ fn show_compose_modal(state : MailUiState) -> Unit {
             style=desktop_tokens::TextStyle::Footnote,
             ink_by=fn() {
               let th = desktop_tokens::theme(lbl)
-              if state.compose_to_error.get() { th.danger } else { th.ink3 }
+              if state.compose_to_error.get() { th.danger } else { th.ink2 }
             },
           )
         })
@@ -230,7 +319,7 @@ fn show_compose_modal(state : MailUiState) -> Unit {
         let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_12)
         let _ = row.box(fn(lbl : view::View) -> Unit {
           let _ = lbl.width(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0))
-          let _ = desktop_ui::Label(lbl, text=fn() { "主题" }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Tertiary)
+          let _ = desktop_ui::Label(lbl, text=fn() { "主题" }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Secondary)
         })
         let _ = row.box(fn(slot : view::View) -> Unit {
           let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -242,6 +331,14 @@ fn show_compose_modal(state : MailUiState) -> Unit {
             size=desktop_tokens::FieldSize::M,
           )
         })
+      })
+
+      let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_code_enter && k.mods == platform_cmd_mod(body) {
+          submit_compose(state)
+          return true
+        }
+        false
       })
 
       // Body editor
@@ -260,7 +357,7 @@ fn show_compose_modal(state : MailUiState) -> Unit {
         body,
         text=fn() { "关闭后保留草稿" },
         style=desktop_tokens::TextStyle::Footnote,
-        ink=desktop_ui::Ink::Tertiary,
+        ink=desktop_ui::Ink::Secondary,
       )
     },
     actions=[
@@ -279,49 +376,51 @@ fn show_compose_modal(state : MailUiState) -> Unit {
   )
 }
 
-///| Emits `on_add_account` and advances the modal to `Connected(email)`.
-fn finish_add_account(state : MailUiState, req : AddAccountRequest) -> Unit {
-  match state.on_add_account {
-    Some(f) => f(req)
-    None => ()
-  }
-  state.add_step.set(AddAccountStep::Connected(req.email))
-}
-
-///| Opens the "添加邮箱" dialog (Google / Microsoft / Other IMAP + advanced ports).
+///| Opens the "添加邮箱" modal dialog driven by the shared async `AddAccountStep` state machine.
 fn show_add_account_modal(state : MailUiState) -> Unit {
   state.add_step.set(AddAccountStep::PickProvider)
   state.imap_email_error.set(false)
   state.imap_pass_error.set(false)
   state.imap_show_advanced.set(false)
+  state.oauth_show_custom.set(false)
 
   state.add_dialog.show(
     title=fn() {
       match state.add_step.get() {
         .PickProvider => "添加邮箱"
-        .OAuthGoogle => "用 Google 登录"
-        .OAuthMicrosoft => "用 Microsoft 登录"
+        .OAuthWaiting(.Google) => "用 Google 登录"
+        .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
+        .OAuthWaiting(.Imap) => "添加邮箱"
         .ImapForm => "其他邮箱"
+        .Connecting(_) => "正在连接"
+        .Failed(_) => "连接未成功"
         .Connected(_) => "已连接"
       }
     },
     body=fn(body : view::View) -> Unit {
-      body.pick(
-        fn() { state.add_step.get() },
-        fn(slot : view::View, step : AddAccountStep) -> Unit {
-          match step {
-            .PickProvider => add_provider_picker(slot, state)
-            .OAuthGoogle => add_oauth_step(slot, state, AddAccountKind::Google, "Google", "lin.studio@example.net")
-            .OAuthMicrosoft => add_oauth_step(slot, state, AddAccountKind::Microsoft, "Microsoft", "l.chen@example.net")
-            .ImapForm => add_imap_form(slot, state)
-            .Connected(email) => add_connected_step(slot, state, email)
-          }
-        },
-        at_once=true,
-        contents=true,
-      )
+      account_binding_flow(body, state, embedded=false)
     },
     actions=[],
+  )
+}
+
+///| Shared async account-binding flow used by both the 0-account onboarding card and the "添加邮箱" modal.
+#render_thread
+fn account_binding_flow(parent : view::View, state : MailUiState, embedded~ : Bool) -> Unit {
+  parent.pick(
+    fn() { state.add_step.get() },
+    fn(slot : view::View, step : AddAccountStep) -> Unit {
+      match step {
+        .PickProvider => add_provider_picker(slot, state)
+        .OAuthWaiting(kind) => add_oauth_waiting_step(slot, state, kind)
+        .ImapForm => add_imap_form(slot, state)
+        .Connecting(email) => add_connecting_step(slot, state, email)
+        .Failed(err) => add_failed_step(slot, state, err)
+        .Connected(email) => add_connected_step(slot, state, email, embedded~)
+      }
+    },
+    at_once=true,
+    contents=true,
   )
 }
 
@@ -331,10 +430,10 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_6)
 
     provider_option_row(col, "G", "Google", "Gmail、Google Workspace", fn() {
-      state.add_step.set(AddAccountStep::OAuthGoogle)
+      state.start_oauth(AddAccountKind::Google)
     })
     provider_option_row(col, "M", "Microsoft", "Outlook、Microsoft 365", fn() {
-      state.add_step.set(AddAccountStep::OAuthMicrosoft)
+      state.start_oauth(AddAccountKind::Microsoft)
     })
     provider_option_row(col, "@", "其他邮箱", "iCloud、Fastmail、QQ、163、自建邮局", fn() {
       state.add_step.set(AddAccountStep::ImapForm)
@@ -346,12 +445,12 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(desktop_tokens::sp_6)
       .padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0)))
-      let _ = desktop_ui::Glyph(note, name=invar_icons::key(), size=14.0, ink=desktop_ui::Ink::Tertiary)
+      let _ = desktop_ui::Glyph(note, name=invar_icons::key(), size=14.0, ink=desktop_ui::Ink::Secondary)
       let _ = desktop_ui::Label(
         note,
-        text=fn() { "邮件从邮箱服务直接同步到本机，不经过中转服务器。" },
+        text=fn() { "登录令牌仅存入系统钥匙串，不上传至任何第三方服务器。" },
         style=desktop_tokens::TextStyle::Footnote,
-        ink=desktop_ui::Ink::Tertiary,
+        ink=desktop_ui::Ink::Secondary,
         lines=desktop_ui::Lines::Wrap,
       )
     })
@@ -376,7 +475,7 @@ fn provider_option_row(
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
       .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
       .gap(desktop_tokens::sp_12)
       .radius(view::Live::By(fn() { desktop_tokens::theme(row).corner(desktop_tokens::r_m) }))
@@ -397,7 +496,7 @@ fn provider_option_row(
           text=fn() { mark },
           style=desktop_tokens::TextStyle::Subheadline,
           weight=desktop_tokens::w_semibold,
-          ink=desktop_ui::Ink::Secondary,
+          ink=desktop_ui::Ink::Primary,
           centered=true,
         )
       })
@@ -405,63 +504,114 @@ fn provider_option_row(
       let _ = row.box(fn(copy : view::View) -> Unit {
         let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
         let _ = desktop_ui::Label(copy, text=fn() { title }, style=desktop_tokens::TextStyle::Body, weight=desktop_tokens::w_medium, ink=desktop_ui::Ink::Primary)
-        let _ = desktop_ui::Label(copy, text=fn() { desc }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Tertiary, lines=desktop_ui::Lines::One)
+        let _ = desktop_ui::Label(copy, text=fn() { desc }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Secondary, lines=desktop_ui::Lines::One)
       })
 
-      let _ = desktop_ui::Glyph(row, name=invar_icons::chevron_right(), size=14.0, ink=desktop_ui::Ink::Tertiary)
+      let _ = row.box(fn(chev : view::View) -> Unit {
+        let _ = chev.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, desktop_tokens::sp_2, 0.0, 0.0)))
+        let _ = desktop_ui::Glyph(chev, name=invar_icons::chevron_right(), size=14.0, ink=desktop_ui::Ink::Secondary)
+      })
     },
   )
   let _ = btn.fills_across(view::Live::Is(true))
 }
 
 #render_thread
-fn add_oauth_step(
-  parent : view::View,
-  state : MailUiState,
-  kind : AddAccountKind,
-  provider_name : String,
-  sample_email : String,
-) -> Unit {
+fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAccountKind) -> Unit {
+  let provider_name = match kind {
+    .Google => "Google"
+    .Microsoft => "Microsoft"
+    .Imap => "邮箱"
+  }
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
-    let _ = desktop_ui::Label(
-      col,
-      text=fn() { "将通过系统浏览器完成 \{provider_name} 授权，完成后自动返回 Offlook。" },
-      style=desktop_tokens::TextStyle::Body,
-      ink=desktop_ui::Ink::Secondary,
-      lines=desktop_ui::Lines::Wrap,
-    )
-    let _ = col.box(fn(note : view::View) -> Unit {
-      let _ = note.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_6)
-      let _ = desktop_ui::Glyph(note, name=invar_icons::key(), size=14.0, ink=desktop_ui::Ink::Tertiary)
+
+    let _ = col.box(fn(status_row : view::View) -> Unit {
+      let _ = status_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+      let _ = desktop_ui::Spinner(status_row, label=fn() { "等待浏览器授权" })
       let _ = desktop_ui::Label(
-        note,
-        text=fn() { "密码不经过本应用，登录令牌仅存于系统钥匙串。" },
-        style=desktop_tokens::TextStyle::Footnote,
-        ink=desktop_ui::Ink::Tertiary,
+        status_row,
+        text=fn() { "正在等待系统浏览器完成 \{provider_name} 授权…" },
+        style=desktop_tokens::TextStyle::Body,
+        ink=desktop_ui::Ink::Primary,
         lines=desktop_ui::Lines::Wrap,
       )
     })
+
+    let _ = col.box(fn(note : view::View) -> Unit {
+      let _ = note.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_6)
+      let _ = desktop_ui::Glyph(note, name=invar_icons::key(), size=14.0, ink=desktop_ui::Ink::Secondary)
+      let _ = desktop_ui::Label(
+        note,
+        text=fn() { "授权完成后会自动回到 Offlook，令牌仅存入系统钥匙串。" },
+        style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Secondary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+    })
+
+    // Collapsible custom OAuth client_id + one-click switch to IMAP app-password
+    let _ = col.box(fn(alt_row : view::View) -> Unit {
+      let _ = alt_row.row(view::Live::Is(true)).gap(desktop_tokens::sp_8)
+      let _ = desktop_ui::Button(
+        alt_row,
+        label=fn() { if state.oauth_show_custom.get() { "收起自定义凭据" } else { "自定义 Client ID" } },
+        kind=desktop_ui::ButtonKind::Ghost,
+        size=desktop_ui::ButtonSize::Xs,
+        trailing_icon=invar_icons::chevron_down(),
+        on_press=fn() { state.oauth_show_custom.set(!state.oauth_show_custom.untracked()) },
+      )
+      let _ = desktop_ui::Button(
+        alt_row,
+        label=fn() { "改用应用专用密码 (IMAP)" },
+        kind=desktop_ui::ButtonKind::Ghost,
+        size=desktop_ui::ButtonSize::Xs,
+        on_press=fn() {
+          match state.callbacks.on_cancel_add_account {
+            Some(f) => f()
+            None => ()
+          }
+          state.add_step.set(AddAccountStep::ImapForm)
+        },
+      )
+    })
+
+    col.pick(
+      fn() { state.oauth_show_custom.get() },
+      fn(slot : view::View, show : Bool) -> Unit {
+        if show {
+          let _ = slot.box(fn(g : view::View) -> Unit {
+            let _ = g.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_4)
+            let _ = desktop_ui::Label(g, text=fn() { "OAuth Client ID（可选）" }, style=desktop_tokens::TextStyle::Footnote, ink=desktop_ui::Ink::Secondary)
+            let _ = desktop_ui::Input(
+              g,
+              field=state.oauth_client_id_field,
+              placeholder=fn() { "留空则使用默认应用凭据" },
+              label=fn() { "OAuth Client ID" },
+              size=desktop_tokens::FieldSize::M,
+            )
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
     let _ = col.box(fn(foot : view::View) -> Unit {
       let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End).gap(desktop_tokens::sp_8).padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0)))
       let _ = desktop_ui::Button(
         foot,
-        label=fn() { "返回" },
+        label=fn() { "取消" },
         kind=desktop_ui::ButtonKind::Outline,
         size=desktop_ui::ButtonSize::S,
-        on_press=fn() { state.add_step.set(AddAccountStep::PickProvider) },
+        on_press=fn() { state.cancel_add_account() },
       )
       let _ = desktop_ui::Button(
         foot,
-        label=fn() { "完成授权" },
+        label=fn() { "重新打开浏览器" },
         kind=desktop_ui::ButtonKind::Ink,
         size=desktop_ui::ButtonSize::S,
-        on_press=fn() {
-          finish_add_account(
-            state,
-            AddAccountRequest::{ kind, email: sample_email, password: "", imap_host: "", smtp_host: "" },
-          )
-        },
+        on_press=fn() { state.retry_add_account() },
       )
     })
   })
@@ -485,9 +635,16 @@ fn add_imap_form(parent : view::View, state : MailUiState) -> Unit {
         on_change=fn(v : String) {
           state.imap_email_error.set(false)
           let dom = email_domain_lower(v)
-          if dom != "" && imap_preset_for(dom) is None && is_valid_email(v) {
-            state.imap_in_field.set("imap.\{dom}:993")
-            state.imap_out_field.set("smtp.\{dom}:465")
+          match imap_preset_for(dom) {
+            Some((_, _, imap_h, smtp_h)) => {
+              state.imap_in_field.set(imap_h)
+              state.imap_out_field.set(smtp_h)
+            }
+            None =>
+            if dom != "" && is_valid_email(v) {
+              state.imap_in_field.set("imap.\{dom}:993")
+              state.imap_out_field.set("smtp.\{dom}:465")
+            }
           }
         },
       )
@@ -511,12 +668,12 @@ fn add_imap_form(parent : view::View, state : MailUiState) -> Unit {
       text=fn() {
         let dom = email_domain_lower(state.imap_email_field.text())
         match imap_preset_for(dom) {
-          Some((name, secret)) => "已识别 \{name}，服务器已自动填好，请使用\{secret}登录。"
+          Some((name, secret, _, _)) => "已识别 \{name}，服务器已自动填好，请使用\{secret}登录。"
           None => "服务器地址会按邮箱域名自动推断，也可手动展开配置端口。"
         }
       },
       style=desktop_tokens::TextStyle::Footnote,
-      ink=desktop_ui::Ink::Tertiary,
+      ink=desktop_ui::Ink::Secondary,
       lines=desktop_ui::Lines::Wrap,
     )
 
@@ -569,57 +726,264 @@ fn add_imap_form(parent : view::View, state : MailUiState) -> Unit {
         label=fn() { "连接" },
         kind=desktop_ui::ButtonKind::Ink,
         size=desktop_ui::ButtonSize::S,
-        on_press=fn() {
-          let em = state.imap_email_field.text().trim().to_string()
-          let pw = state.imap_pass_field.text()
-          let ok_em = is_valid_email(em)
-          let ok_pw = pw.length() > 0
-          state.imap_email_error.set(!ok_em)
-          state.imap_pass_error.set(ok_em && !ok_pw)
-          if !ok_em {
-            state.imap_email_field.focus()
-            return
-          }
-          if !ok_pw {
-            state.imap_pass_field.focus()
-            return
-          }
-          finish_add_account(
-            state,
-            AddAccountRequest::{
-              kind: AddAccountKind::Imap,
-              email: em,
-              password: pw,
-              imap_host: state.imap_in_field.text().trim().to_string(),
-              smtp_host: state.imap_out_field.text().trim().to_string(),
-            },
-          )
-        },
+        on_press=fn() { submit_imap_form(state) },
+      )
+    })
+  })
+}
+
+///| Validates IMAP form and transitions to `Connecting(email)` before notifying host (never skips to Connected).
+fn submit_imap_form(state : MailUiState) -> Unit {
+  let em = state.imap_email_field.text().trim().to_string()
+  let pw = state.imap_pass_field.text()
+  let ok_em = is_valid_email(em)
+  let ok_pw = pw.length() > 0
+  state.imap_email_error.set(!ok_em)
+  state.imap_pass_error.set(ok_em && !ok_pw)
+  if !ok_em {
+    state.imap_email_field.focus()
+    return
+  }
+  if !ok_pw {
+    state.imap_pass_field.focus()
+    return
+  }
+  let dom = email_domain_lower(em)
+  let mut imap_h = state.imap_in_field.text().trim().to_string()
+  let mut smtp_h = state.imap_out_field.text().trim().to_string()
+  if imap_h == "" || smtp_h == "" {
+    match imap_preset_for(dom) {
+      Some((_, _, def_in, def_out)) => {
+        if imap_h == "" { imap_h = def_in }
+        if smtp_h == "" { smtp_h = def_out }
+      }
+      None => {
+        if imap_h == "" { imap_h = "imap.\{dom}:993" }
+        if smtp_h == "" { smtp_h = "smtp.\{dom}:465" }
+      }
+    }
+  }
+  let req = AddAccountRequest::{
+    kind: AddAccountKind::Imap,
+    email: em,
+    password: pw,
+    imap_host: imap_h,
+    smtp_host: smtp_h,
+    oauth_client_id: "",
+  }
+  state.last_add_request.v = Some(req)
+  state.add_step.set(AddAccountStep::Connecting(em))
+  match state.callbacks.on_add_account {
+    Some(f) => f(req)
+    None => ()
+  }
+}
+
+#render_thread
+fn add_connecting_step(parent : view::View, state : MailUiState, email : String) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
+    let _ = col.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+      let _ = desktop_ui::Spinner(row, label=fn() { "正在连接邮箱" })
+      let _ = desktop_ui::Label(
+        row,
+        text=fn() { "正在连接并验证 \{email}…" },
+        style=desktop_tokens::TextStyle::Body,
+        ink=desktop_ui::Ink::Primary,
+        lines=desktop_ui::Lines::Wrap,
+      )
+    })
+    let _ = col.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End)
+      let _ = desktop_ui::Button(
+        foot,
+        label=fn() { "取消" },
+        kind=desktop_ui::ButtonKind::Outline,
+        size=desktop_ui::ButtonSize::S,
+        on_press=fn() { state.cancel_add_account() },
       )
     })
   })
 }
 
 #render_thread
-fn add_connected_step(parent : view::View, state : MailUiState, email : String) -> Unit {
+fn add_failed_step(parent : view::View, state : MailUiState, err : String) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
     let _ = desktop_ui::Label(
       col,
-      text=fn() { "\{email} 已加入。最近 30 天的邮件正在后台同步，现在就可以开始阅读。" },
+      text=fn() { err },
+      style=desktop_tokens::TextStyle::Body,
+      ink=desktop_ui::Ink::Danger,
+      lines=desktop_ui::Lines::Wrap,
+    )
+    let _ = col.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End).gap(desktop_tokens::sp_8)
+      let _ = desktop_ui::Button(
+        foot,
+        label=fn() { "返回" },
+        kind=desktop_ui::ButtonKind::Outline,
+        size=desktop_ui::ButtonSize::S,
+        on_press=fn() { state.add_step.set(AddAccountStep::PickProvider) },
+      )
+      let _ = desktop_ui::Button(
+        foot,
+        label=fn() { "重试" },
+        kind=desktop_ui::ButtonKind::Ink,
+        size=desktop_ui::ButtonSize::S,
+        on_press=fn() { state.retry_add_account() },
+      )
+    })
+  })
+}
+
+#render_thread
+fn add_connected_step(parent : view::View, state : MailUiState, email : String, embedded~ : Bool) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
+    let _ = desktop_ui::Label(
+      col,
+      text=fn() { "\{email} 已连接，正在后台同步最近邮件。" },
       style=desktop_tokens::TextStyle::Body,
       ink=desktop_ui::Ink::Secondary,
       lines=desktop_ui::Lines::Wrap,
     )
-    let _ = col.box(fn(foot : view::View) -> Unit {
-      let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End)
-      let _ = desktop_ui::Button(
-        foot,
-        label=fn() { "完成" },
-        kind=desktop_ui::ButtonKind::Ink,
-        size=desktop_ui::ButtonSize::S,
-        on_press=fn() { state.add_dialog.close() },
-      )
-    })
+    if !embedded {
+      let _ = col.box(fn(foot : view::View) -> Unit {
+        let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).justify(view::Lies::End)
+        let _ = desktop_ui::Button(
+          foot,
+          label=fn() { "完成" },
+          kind=desktop_ui::ButtonKind::Ink,
+          size=desktop_ui::ButtonSize::S,
+          on_press=fn() { state.add_dialog.close() },
+        )
+      })
+    }
   })
+}
+
+///| Account management modal: displays sync status, re-auth action on error, and confirmed removal.
+fn show_manage_accounts_modal(state : MailUiState) -> Unit {
+  state.manage_dialog.show(
+    title=fn() { "管理账号" },
+    body=fn(body : view::View) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_8)
+      body.each(
+        fn() { state.snapshot.get().accounts },
+        fn(a : mail_core::Account) { a.id },
+        fn(slot : view::View, acct_sig) -> Unit {
+          let a0 = acct_sig.untracked()
+          let aid = a0.id
+          let a_email = a0.email
+          let _ = desktop_ui::Surface(
+            slot,
+            kind=desktop_ui::SurfaceKind::Well,
+            radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Md),
+            children=fn(row : view::View) -> Unit {
+              let _ = row
+              .fills_across(view::Live::Is(true))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10)))
+              .gap(desktop_tokens::sp_8)
+
+              let _ = row.box(fn(info : view::View) -> Unit {
+                let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
+                let _ = desktop_ui::Label(
+                  info,
+                  text=fn() { acct_sig.get().email },
+                  style=desktop_tokens::TextStyle::Body,
+                  weight=desktop_tokens::w_medium,
+                  ink=desktop_ui::Ink::Primary,
+                  lines=desktop_ui::Lines::One,
+                )
+                let _ = desktop_ui::Label(
+                  info,
+                  text=fn() {
+                    let a = acct_sig.get()
+                    match a.status {
+                      .Idle => "\{provider_label(a.provider)}  已连接"
+                      .Syncing => "\{provider_label(a.provider)}  正在同步"
+                      .Error(msg) => "连接异常：\{msg}"
+                    }
+                  },
+                  style=desktop_tokens::TextStyle::Footnote,
+                  ink_by=fn() {
+                    let th = desktop_tokens::theme(info)
+                    match acct_sig.get().status {
+                      .Error(_) => th.danger
+                      _ => th.ink2
+                    }
+                  },
+                  lines=desktop_ui::Lines::One,
+                )
+              })
+
+              row.pick(
+                fn() { acct_sig.get().status is .Error(_) },
+                fn(reauth_slot : view::View, needs_reauth : Bool) -> Unit {
+                  if needs_reauth {
+                    let _ = desktop_ui::Button(
+                      reauth_slot,
+                      label=fn() { "重新授权" },
+                      kind=desktop_ui::ButtonKind::Outline,
+                      size=desktop_ui::ButtonSize::Xs,
+                      on_press=fn() {
+                        match state.callbacks.on_reauth_account {
+                          Some(f) => f(aid)
+                          None => ()
+                        }
+                      },
+                    )
+                  }
+                },
+                at_once=true,
+                contents=true,
+              )
+
+              let _ = desktop_ui::Button(
+                row,
+                label=fn() { "移除" },
+                kind=desktop_ui::ButtonKind::Ghost,
+                size=desktop_ui::ButtonSize::Xs,
+                on_press=fn() {
+                  state.confirm_remove_dialog.show(
+                    title=fn() { "移除邮箱账号" },
+                    message=fn() { "将从 Offlook 移除 \{a_email} 及其本地缓存，不会删除邮箱服务器上的邮件。" },
+                    confirm_label=fn() { "移除账号" },
+                    destructive=true,
+                    on_confirm=fn() {
+                      match state.callbacks.on_remove_account {
+                        Some(f) => f(aid)
+                        None => ()
+                      }
+                    },
+                  )
+                },
+              )
+            },
+          )
+        },
+        at_once=true,
+        contents=true,
+      )
+    },
+    actions=[
+      desktop_ui::DialogAction::new(
+        fn() { "添加邮箱" },
+        on_press=fn() {
+          state.manage_dialog.close()
+          state.open_add_account()
+        },
+        kind=desktop_ui::DialogActionKind::Secondary,
+      ),
+      desktop_ui::DialogAction::new(
+        fn() { "完成" },
+        on_press=fn() { state.manage_dialog.close() },
+        kind=desktop_ui::DialogActionKind::Primary,
+      ),
+    ],
+  )
 }

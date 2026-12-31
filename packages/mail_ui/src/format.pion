@@ -1,0 +1,517 @@
+///| Pure display, Gregorian calendar, quoting, and attachment helpers for Offlook.
+///| Zero wall-clock IO: all timestamps take explicit `now_ms` and `tz_offset_min` from the host.
+
+import "mail_core"
+
+let ms_per_minute : Int64 = 60000L
+let ms_per_hour : Int64 = 3600000L
+let ms_per_day : Int64 = 86400000L
+
+///| Localized Chinese folder label.
+pub fn folder_label_zh(folder : mail_core::FolderKind) -> String {
+  match folder {
+    .Inbox => "收件箱"
+    .Sent => "已发送"
+    .Drafts => "草稿"
+    .Archive => "已归档"
+    .Trash => "回收站"
+  }
+}
+
+///| Clean provider display name.
+pub fn provider_label(provider : mail_core::ProviderKind) -> String {
+  match provider {
+    .Gmail => "Gmail"
+    .Outlook => "Outlook"
+    .Imap => "IMAP"
+  }
+}
+
+///| ASCII lowercase conversion without external dependencies.
+pub fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    let low = if b >= 65 && b <= 90 { b + 32 } else { b }
+    sb.write_byte(low.to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///| Short display name (first name for two-word English names, full for CJK/single).
+pub fn short_name(name : String) -> String {
+  let trimmed = name.trim().to_string()
+  if trimmed == "" {
+    return ""
+  }
+  let parts : Array[String] = []
+  for p in trimmed.split(" ") {
+    let s = p.to_string()
+    if s != "" {
+      parts.push(s)
+    }
+  }
+  if parts.length() == 2 && is_ascii_word(parts[0]) && is_ascii_word(parts[1]) {
+    parts[0]
+  } else {
+    trimmed
+  }
+}
+
+fn is_ascii_word(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Participant list label for a thread row (e.g. "Kenji、我、Maya").
+pub fn thread_who_label(t : mail_core::ThreadSummary) -> String {
+  let names : Array[String] = []
+  for p in t.participants {
+    let n = short_name(p.display())
+    if n != "" && !names.contains(n) {
+      names.push(n)
+    }
+  }
+  if names.is_empty() {
+    return "未知发件人"
+  }
+  names.join("、")
+}
+
+///| Smart account disambiguation label for the unified inbox list row:
+///| - If only 1 account uses this provider, shows the provider name (`Gmail` / `Outlook` / `IMAP`).
+///| - If 2+ accounts share the same provider, shows the email local-part prefix (or display name if distinct).
+pub fn account_badge_label(accounts : Array[mail_core::Account], account_id : String) -> String {
+  let mut target : Option[mail_core::Account] = None
+  for a in accounts {
+    if a.id == account_id {
+      target = Some(a)
+      break
+    }
+  }
+  let acct = match target {
+    Some(a) => a
+    None => return ""
+  }
+  let mut same_provider = 0
+  for a in accounts {
+    if a.provider == acct.provider {
+      same_provider = same_provider + 1
+    }
+  }
+  if same_provider <= 1 {
+    return provider_label(acct.provider)
+  }
+  let local = email_local_part(acct.email)
+  if local != "" { local } else { acct.display_name }
+}
+
+///| Extracts the local part before `@` from an email address.
+pub fn email_local_part(email : String) -> String {
+  let s = email.trim().to_string()
+  let mut i = 0
+  while i < s.length() {
+    if s[i] == 64 {
+      return s.slice(0, i).to_string()
+    }
+    i = i + 1
+  }
+  s
+}
+
+///| Joins address display names with Chinese ideographic comma.
+pub fn join_addresses(addrs : Array[mail_core::Address]) -> String {
+  let out : Array[String] = []
+  for a in addrs {
+    let d = a.display()
+    if d != "" {
+      out.push(d)
+    }
+  }
+  out.join("、")
+}
+
+///| Formats byte size cleanly in B / KB / MB.
+pub fn format_size_bytes(bytes : Int64) -> String {
+  if bytes < 1024L {
+    return "\{bytes} B"
+  }
+  if bytes < 1048576L {
+    let kb = (bytes + 512L) / 1024L
+    return "\{kb} KB"
+  }
+  let tenths = (bytes * 10L + 524288L) / 1048576L
+  let whole = tenths / 10L
+  let frac = tenths % 10L
+  "\{whole}.\{frac} MB"
+}
+
+fn pad2(n : Int64) -> String {
+  if n < 10L { "0\{n}" } else { "\{n}" }
+}
+
+fn floor_div(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  let r = a % b
+  if r != 0L && (r < 0L) != (b < 0L) { q - 1L } else { q }
+}
+
+///| Proleptic Gregorian civil calendar parts `(year, month, day, weekday_zh, hour, minute, local_day_num)`
+///| from UTC epoch milliseconds `ms` and timezone offset `tz_offset_min`.
+///| Uses Howard Hinnant's exact civil-from-days algorithm (accurate for all years and leap years).
+pub fn civil_from_ms(ms : Int64, tz_offset_min : Int) -> (Int64, Int64, Int64, String, Int64, Int64, Int64) {
+  let local_ms = ms + tz_offset_min.to_int64() * ms_per_minute
+  let days = floor_div(local_ms, ms_per_day)
+  let in_day = local_ms - days * ms_per_day
+  let hour = in_day / ms_per_hour
+  let minute = (in_day % ms_per_hour) / ms_per_minute
+
+  // 1970-01-01 was Thursday (index 4 where 0=Sun..6=Sat)
+  let wd_raw = (days + 4L) % 7L
+  let wd_idx = if wd_raw < 0L { wd_raw + 7L } else { wd_raw }
+  let wd = match wd_idx {
+    0L => "周日"
+    1L => "周一"
+    2L => "周二"
+    3L => "周三"
+    4L => "周四"
+    5L => "周五"
+    _ => "周六"
+  }
+
+  // Howard Hinnant civil_from_days
+  let z = days + 719468L
+  let era = floor_div(z, 146097L)
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y0 = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = if m <= 2L { y0 + 1L } else { y0 }
+  (y, m, d, wd, hour, minute, days)
+}
+
+///| Formats a thread timestamp for the list row (`刚刚`, `09:42`, `昨天`, `12月31日`, `2025年12月31日`).
+pub fn format_list_time(ms : Int64, now_ms : Int64, tz_offset_min : Int) -> String {
+  let delta = now_ms - ms
+  if delta >= -60000L && delta < 60000L {
+    return "刚刚"
+  }
+  let (ny, _, _, _, _, _, now_day) = civil_from_ms(now_ms, tz_offset_min)
+  let (y, m, d, _, h, min, msg_day) = civil_from_ms(ms, tz_offset_min)
+  if msg_day == now_day {
+    return "\{pad2(h)}:\{pad2(min)}"
+  }
+  if msg_day == now_day - 1L {
+    return "昨天"
+  }
+  if y == ny || (now_day - msg_day >= 0L && now_day - msg_day < 180L) {
+    return "\{m}月\{d}日"
+  }
+  "\{y}年\{m}月\{d}日"
+}
+
+///| Formats a message timestamp for the reading pane (`刚刚`, `今天 09:42`, `昨天 20:10`, `12月30日 16:20`).
+pub fn format_msg_time(ms : Int64, now_ms : Int64, tz_offset_min : Int) -> String {
+  let delta = now_ms - ms
+  if delta >= -60000L && delta < 60000L {
+    return "刚刚"
+  }
+  let (ny, _, _, _, _, _, now_day) = civil_from_ms(now_ms, tz_offset_min)
+  let (y, m, d, _, h, min, msg_day) = civil_from_ms(ms, tz_offset_min)
+  if msg_day == now_day {
+    return "今天 \{pad2(h)}:\{pad2(min)}"
+  }
+  if msg_day == now_day - 1L {
+    return "昨天 \{pad2(h)}:\{pad2(min)}"
+  }
+  if y == ny || (now_day - msg_day >= 0L && now_day - msg_day < 180L) {
+    return "\{m}月\{d}日 \{pad2(h)}:\{pad2(min)}"
+  }
+  "\{y}年\{m}月\{d}日 \{pad2(h)}:\{pad2(min)}"
+}
+
+///| Formats a calendar invite into `(month_label, day_label, weekday_label, detail_line)`.
+pub fn format_invite_display(inv : mail_core::CalendarInvite, tz_offset_min : Int) -> (String, String, String, String) {
+  let (_, mon, day, wd, sh, sm, _) = civil_from_ms(inv.start_ms, tz_offset_min)
+  let (_, _, _, _, eh, em, _) = civil_from_ms(inv.end_ms, tz_offset_min)
+  let time_range = "\{pad2(sh)}:\{pad2(sm)} – \{pad2(eh)}:\{pad2(em)}"
+  let detail = if inv.location.trim() == "" {
+    "\{mon}月\{day}日 \{wd}  \{time_range}"
+  } else {
+    "\{mon}月\{day}日 \{wd}  \{time_range}  \{inv.location}"
+  }
+  ("\{mon}月", "\{day}", wd, detail)
+}
+
+///| Computes the reply recipients for the active thread by filtering out the user's own accounts
+///| (matched case-insensitively against `snap.accounts`).
+pub fn reply_recipients(snap : mail_core::MailboxSnapshot) -> Array[mail_core::Address] {
+  let msgs = snap.active_messages
+  if msgs.is_empty() {
+    return []
+  }
+  let own_emails : Array[String] = []
+  for a in snap.accounts {
+    let low = ascii_lower(a.email.trim().to_string())
+    if low != "" && !own_emails.contains(low) {
+      own_emails.push(low)
+    }
+  }
+  let is_self = fn(addr : mail_core::Address) -> Bool {
+    let low = ascii_lower(addr.email.trim().to_string())
+    low != "" && own_emails.contains(low)
+  }
+  let mut i = msgs.length() - 1
+  while i >= 0 {
+    let m = msgs[i]
+    if !is_self(m.from) {
+      let out : Array[mail_core::Address] = [m.from]
+      for r in m.to {
+        if !is_self(r) && !out.contains(r) {
+          out.push(r)
+        }
+      }
+      return out
+    }
+    i = i - 1
+  }
+  msgs[0].to
+}
+
+///| Returns attachments excluding `.ics` / `text/calendar` invite payloads so non-invite attachments stay visible.
+pub fn non_ics_attachments(msg : mail_core::Message) -> Array[mail_core::Attachment] {
+  let out : Array[mail_core::Attachment] = []
+  for a in msg.attachments {
+    let ct = ascii_lower(a.content_type)
+    let fn_low = ascii_lower(a.filename)
+    let is_ics = ct.contains("text/calendar") || fn_low.ends_with(".ics")
+    if !(msg.invite is Some(_) && is_ics) {
+      out.push(a)
+    }
+  }
+  out
+}
+
+///| Splits a message body into `(main_body, quoted_count, quoted_text)`.
+///| Supports both standard plain-text `>` quoted blocks (with optional attribution line)
+///| and structured `\n---quote:N---\n` markers.
+pub fn split_quoted_body(body : String) -> (String, Int, String) {
+  let marker = "\n---quote:"
+  match find_substring(body, marker) {
+    Some(idx) => {
+      let main = body.slice(0, idx).to_string()
+      let rest = body.slice(idx + marker.length(), body.length()).to_string()
+      match find_substring(rest, "---\n") {
+        Some(end_idx) => {
+          let count_str = rest.slice(0, end_idx).to_string()
+          let quoted = rest.slice(end_idx + 4, rest.length()).to_string()
+          let n = parse_small_int(count_str)
+          return (main, if n > 0 { n } else { 1 }, quoted)
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  // Standard plain-text `>` quoted lines detection
+  let lines : Array[String] = []
+  for l in body.split("\n") {
+    lines.push(l.to_string())
+  }
+  let mut quote_start = -1
+  let mut i = 0
+  while i < lines.length() {
+    let trimmed = lines[i].trim().to_string()
+    if trimmed.starts_with(">") {
+      quote_start = i
+      break
+    }
+    i = i + 1
+  }
+  if quote_start < 0 {
+    return (body, 0, "")
+  }
+  // Pull an attribution line immediately before `>` if present ("On ... wrote:" / "... 写于 ...")
+  if quote_start > 0 {
+    let prev = lines[quote_start - 1].trim().to_string()
+    if prev.ends_with(":") || prev.ends_with("：") || find_substring(prev, "写于") is Some(_) || find_substring(prev, "wrote") is Some(_) {
+      quote_start = quote_start - 1
+    }
+  }
+  let main_lines : Array[String] = []
+  let quote_lines : Array[String] = []
+  let mut max_depth = 1
+  i = 0
+  while i < lines.length() {
+    if i < quote_start {
+      main_lines.push(lines[i])
+    } else {
+      let l = lines[i]
+      let depth = count_quote_depth(l)
+      if depth > max_depth {
+        max_depth = depth
+      }
+      quote_lines.push(strip_one_quote_prefix(l))
+    }
+    i = i + 1
+  }
+  (main_lines.join("\n").trim().to_string(), max_depth, quote_lines.join("\n").trim().to_string())
+}
+
+fn count_quote_depth(line : String) -> Int {
+  let mut depth = 0
+  let mut i = 0
+  while i < line.length() {
+    let b = line[i]
+    if b == 62 {
+      depth = depth + 1
+    } else if b != 32 && b != 9 {
+      break
+    }
+    i = i + 1
+  }
+  depth
+}
+
+fn strip_one_quote_prefix(line : String) -> String {
+  let trimmed = line.trim().to_string()
+  if trimmed.starts_with("> ") {
+    trimmed.slice(2, trimmed.length()).to_string()
+  } else if trimmed.starts_with(">") {
+    trimmed.slice(1, trimmed.length()).to_string()
+  } else {
+    trimmed
+  }
+}
+
+///| Counts remote images and tracking pixels from `body_html` (pure string scan, zero IO).
+pub fn remote_image_counts(msg : mail_core::Message) -> (Int, Int) {
+  match msg.body_html {
+    None => (0, 0)
+    Some(html) => {
+      let imgs = count_occurrences(html, "data-remote-img=")
+      let pixels = count_occurrences(html, "data-tracking-pixel=")
+      if imgs > 0 || pixels > 0 {
+        (imgs, pixels)
+      } else {
+        let raw_imgs = count_occurrences(html, "<img ")
+        (raw_imgs, 0)
+      }
+    }
+  }
+}
+
+///| Collapses newlines/tabs into compact single-line preview without inserting spurious spaces
+///| after full-width CJK characters/punctuation.
+pub fn collapse_whitespace(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut pending_space = false
+  let mut has_written = false
+  let mut last_byte = 0
+  let mut prev2 = 0
+  let mut prev1 = 0
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    if b == 10 || b == 13 || b == 9 || b == 32 {
+      if has_written {
+        pending_space = true
+      }
+    } else {
+      if pending_space {
+        // Avoid adding ASCII space between two CJK chars or immediately after full-width CJK punctuation
+        // (UTF-8: U+3000..U+303F = 0xE3 0x80 xx; U+FF00..U+FFEF = 0xEF 0xBC..0xBF xx)
+        let after_fullwidth_punct =
+        (prev2 == 227 && prev1 == 128) ||
+        (prev2 == 239 && prev1 >= 188 && prev1 <= 191)
+        let both_non_ascii = last_byte >= 128 && b >= 128
+        if !both_non_ascii && !after_fullwidth_punct {
+          sb.write_byte(32.to_byte())
+        }
+        pending_space = false
+      }
+      sb.write_byte(b.to_byte())
+      prev2 = prev1
+      prev1 = last_byte
+      last_byte = b
+      has_written = true
+    }
+    i = i + 1
+  }
+  sb.to_string().trim().to_string()
+}
+
+pub fn find_substring(hay : String, needle : String) -> Option[Int] {
+  let n = needle.length()
+  let h = hay.length()
+  if n == 0 {
+    return Some(0)
+  }
+  if n > h {
+    return None
+  }
+  let mut i = 0
+  while i <= h - n {
+    let mut j = 0
+    while j < n && hay[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == n {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn count_occurrences(hay : String, needle : String) -> Int {
+  let n = needle.length()
+  let h = hay.length()
+  if n == 0 || n > h {
+    return 0
+  }
+  let mut count = 0
+  let mut i = 0
+  while i <= h - n {
+    let mut j = 0
+    while j < n && hay[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == n {
+      count = count + 1
+      i = i + n
+    } else {
+      i = i + 1
+    }
+  }
+  count
+}
+
+fn parse_small_int(s : String) -> Int {
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    if b >= 48 && b <= 57 {
+      v = v * 10 + (b - 48)
+    }
+    i = i + 1
+  }
+  v
+}
