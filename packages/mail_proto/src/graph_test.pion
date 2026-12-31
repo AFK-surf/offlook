@@ -1,8 +1,36 @@
-///| Real local HTTP server E2E tests for Microsoft Graph Mail API v1.0 client.
+///| Real local HTTP server E2E tests for Microsoft Graph Mail API v1.0 client:
+///| same-origin `@odata.nextLink` enforcement, `Prefer: IdType="ImmutableId"`, `$select`,
+///| HTTP 410 `full_reset`, `@removed`, move/PATCH, and MIME `POST /me/sendMail`.
 
+import "base64"
+import "email"
 import "http"
 import "json"
 import "mail_core"
+
+test "graph_resolve_url rejects cross-host, scheme downgrade, and protocol-relative links" {
+  let base = "https://graph.microsoft.com/v1.0"
+  expect_test(
+    graph_resolve_url(base, "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=2") is Ok(_),
+    "same-origin https allowed",
+  )
+  expect_test(
+    graph_resolve_url(base, "https://evil.example.net/v1.0/steal") is Err(ProtoError::InvalidInput(_)),
+    "cross-host nextLink rejected",
+  )
+  expect_test(
+    graph_resolve_url(base, "http://graph.microsoft.com/v1.0/me/messages") is Err(ProtoError::InvalidInput(_)),
+    "https->http scheme downgrade rejected",
+  )
+  expect_test(
+    graph_resolve_url(base, "https://graph.microsoft.com:8443/v1.0/me/messages") is Err(ProtoError::InvalidInput(_)),
+    "port mismatch rejected",
+  )
+  expect_test(
+    graph_resolve_url(base, "//evil.example.net/steal") is Err(ProtoError::InvalidInput(_)),
+    "protocol-relative URL rejected",
+  )
+}
 
 fn graph_msg1_json(is_read : Bool) -> json::JsonValue {
   json::JsonValue::JObj([
@@ -118,6 +146,7 @@ fn serve_graph_stub(
   port : Int,
   stop : AtomicInt,
   log_ch : Channel[String],
+  sent_mime_ch : Channel[String],
 ) -> Unit {
   let base = "http://127.0.0.1:" + port.to_string()
   while stop.load() == 0 {
@@ -133,6 +162,7 @@ fn serve_graph_stub(
     match http::conn_read_request_timeout(w, conn, 5000) {
       Ok(Some(req)) => {
         let auth = http::header(req, "authorization").unwrap_or("")
+        let prefer = http::header(req, "prefer").unwrap_or("")
         let resp = if auth != "Bearer graph-tok-1" {
           stub_http_json(401, "{\"error\":{\"code\":\"InvalidAuthenticationToken\"}}")
         } else if req.method == "GET" && req.path == "/me/mailFolders/inbox/messages/delta" {
@@ -176,8 +206,26 @@ fn serve_graph_stub(
                 ]),
               ),
             )
+          } else if q.get("$deltatoken").unwrap_or("") == "expired-410" {
+            let _ = log_ch.send("DELTA_410")
+            stub_http_json(410, "{\"error\":{\"code\":\"SyncStateNotFound\"}}")
+          } else if q.get("$deltatoken").unwrap_or("") == "poison-nextlink" {
+            let _ = log_ch.send("DELTA_POISON")
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("value", json::JsonValue::JArr([])),
+                  json::field(
+                    "@odata.nextLink",
+                    json::JsonValue::JStr("https://evil.example.net/steal-bearer"),
+                  ),
+                ]),
+              ),
+            )
           } else {
-            let _ = log_ch.send("DELTA_PAGE1")
+            let sel = q.get("$select").unwrap_or("")
+            let _ = log_ch.send("DELTA_PAGE1:prefer=" + prefer + ":select=" + sel)
             stub_http_json(
               200,
               json::stringify(
@@ -200,7 +248,9 @@ fn serve_graph_stub(
           let _ = log_ch.send("PATCH:" + req.body)
           stub_http_json(200, "{\"id\":\"g-1\"}")
         } else if req.method == "POST" && req.path == "/me/sendMail" {
-          let _ = log_ch.send("SENDMAIL:" + req.body)
+          let ct = http::header(req, "content-type").unwrap_or("")
+          let _ = log_ch.send("SENDMAIL:ct=" + ct)
+          let _ = sent_mime_ch.send(req.body)
           http::HttpResponse::{
             status: 202,
             status_text: "Accepted",
@@ -217,39 +267,44 @@ fn serve_graph_stub(
     let _ = tcp_close(w, fd)
   }
   log_ch.close()
+  sent_mime_ch.close()
 }
 
-test "microsoft graph delta nextLink pagination, removed items, move/patch, and sendMail e2e" (w : World) {
+test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, move/patch, and MIME sendMail e2e" (w : World) {
   let listener = tcp_listen(w, "127.0.0.1", 0)
   expect_test(listener >= 0, "tcp_listen failed")
   let port = tcp_local_port(w, listener)
   let stop = AtomicInt::new(0)
   let log_ch : Channel[String] = Channel::new(32)
+  let sent_mime_ch : Channel[String] = Channel::new(4)
   let mut test_res : Result[Unit, String] = Ok(())
 
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {
-      serve_graph_stub(w, listener, port, stop, log_ch)
+      serve_graph_stub(w, listener, port, stop, log_ch, sent_mime_ch)
     })
 
+    let tls = TlsOptions::from_world(w)
     let base_url = "http://127.0.0.1:" + port.to_string()
     let cfg = GraphConfig::new(
       "acc-m365",
       "lin@example.com",
       "graph-tok-1",
+      tls,
       account_name="Lin",
       base_url=base_url,
     )
     let provider = MailProvider::Graph(GraphProvider::new(cfg))
 
     test_res = (fn() -> Result[Unit, String] {
-      // 1. Initial delta automatically follows @odata.nextLink -> gets both pages + @odata.deltaLink
+      // 1. Initial delta automatically follows same-origin @odata.nextLink -> gets both pages + @odata.deltaLink
       let b1 = match provider.sync_delta(None, 50) {
         Ok(b) => b
         Err(e) => return Err("graph initial delta failed: " + e.to_string())
       }
       check_eq_int(b1.messages.length(), 2, "graph initial 2 msgs across 2 pages")?
       check_ok(!b1.has_more, "graph reached deltaLink so has_more=false")?
+      check_ok(!b1.full_reset, "normal initial delta has full_reset=false")?
       let g1 = b1.messages[0]
       let g2 = b1.messages[1]
       check_eq_str(g1.id, "g-1", "g1 id")?
@@ -274,6 +329,7 @@ test "microsoft graph delta nextLink pagination, removed items, move/patch, and 
         Ok(b) => b
         Err(e) => return Err("graph incremental delta failed: " + e.to_string())
       }
+      check_ok(!b2.full_reset, "normal incremental delta has full_reset=false")?
       check_eq_int(b2.deleted_ids.length(), 1, "graph removed count")?
       check_eq_str(b2.deleted_ids[0], "g-2", "graph removed id")?
       check_eq_int(b2.messages.length(), 1, "graph updated msg count")?
@@ -284,7 +340,31 @@ test "microsoft graph delta nextLink pagination, removed items, move/patch, and 
         "graph deltaLink advanced to dt-201",
       )?
 
-      // 3. Move (archive + trash), PATCH (isRead + flag), POST sendMail
+      // 3. HTTP 410 Gone expired deltaLink triggers full reset with `full_reset = true`!
+      let expired_cursor = Some(
+        mail_core::SyncCursor::GraphDelta(
+          base_url + "/me/mailFolders/inbox/messages/delta?$deltatoken=expired-410",
+        ),
+      )
+      let b3 = match provider.sync_delta(expired_cursor, 50) {
+        Ok(b) => b
+        Err(e) => return Err("graph 410 reset failed: " + e.to_string())
+      }
+      check_ok(b3.full_reset, "graph 410 MUST set full_reset=true")?
+      check_eq_int(b3.messages.length(), 2, "graph 410 reset refetched full inbox")?
+
+      // 4. Cross-host poisoned @odata.nextLink from server MUST be rejected before sending Bearer token!
+      let poison_cursor = Some(
+        mail_core::SyncCursor::GraphDelta(
+          base_url + "/me/mailFolders/inbox/messages/delta?$deltatoken=poison-nextlink",
+        ),
+      )
+      check_ok(
+        provider.sync_delta(poison_cursor, 50) is Err(ProtoError::InvalidInput(_)),
+        "cross-host @odata.nextLink MUST be rejected with InvalidInput",
+      )?
+
+      // 5. Move (archive + trash), PATCH (isRead + flag), MIME POST sendMail
       match provider.archive_message("g-1") {
         Ok(_) => ()
         Err(e) => return Err("graph archive failed: " + e.to_string())
@@ -307,7 +387,7 @@ test "microsoft graph delta nextLink pagination, removed items, move/patch, and 
         account_id: "acc-m365",
         to: [mail_core::Address::new("Maya", "maya@example.org")],
         cc: [mail_core::Address::new("Alex", "alex@example.net")],
-        subject: "Re: Quarterly Planning",
+        subject: "Re: Quarterly Planning 评审",
         body_text: "Looks good — ship it!",
         in_reply_to: Some("<g1@example.org>"),
       }
@@ -325,12 +405,22 @@ test "microsoft graph delta nextLink pagination, removed items, move/patch, and 
   unwrap_test_result(test_res)
 
   let logs = drain_channel(log_ch)
+  let mut saw_prefer_select = false
+  let mut saw_410 = false
   let mut saw_archive = false
   let mut saw_trash = false
   let mut saw_is_read = false
   let mut saw_flagged = false
-  let mut saw_sendmail = false
+  let mut saw_mime_ct = false
   for entry in logs {
+    if entry.starts_with("DELTA_PAGE1:") &&
+    entry.contains("IdType=\"ImmutableId\"") &&
+    entry.contains("internetMessageHeaders") {
+      saw_prefer_select = true
+    }
+    if entry == "DELTA_410" {
+      saw_410 = true
+    }
     if entry.starts_with("MOVE:") && entry.contains("archive") {
       saw_archive = true
     }
@@ -343,15 +433,40 @@ test "microsoft graph delta nextLink pagination, removed items, move/patch, and 
     if entry.starts_with("PATCH:") && entry.contains("\"flagStatus\":\"flagged\"") {
       saw_flagged = true
     }
-    if entry.starts_with("SENDMAIL:") && entry.contains("maya@example.org") &&
-    entry.contains("alex@example.net") && entry.contains("In-Reply-To") &&
-    entry.contains("<g1@example.org>") {
-      saw_sendmail = true
+    if entry == "SENDMAIL:ct=text/plain" {
+      saw_mime_ct = true
     }
   }
+  expect_test(saw_prefer_select, "graph delta must send Prefer ImmutableId and $select")
+  expect_test(saw_410, "graph 410 hit before reset")
   expect_test(saw_archive, "graph archive move payload")
   expect_test(saw_trash, "graph deleteditems move payload")
   expect_test(saw_is_read, "graph PATCH isRead payload")
   expect_test(saw_flagged, "graph PATCH flagged payload")
-  expect_test(saw_sendmail, "graph POST sendMail payload with headers")
+  expect_test(saw_mime_ct, "graph POST /me/sendMail must use MIME Content-Type: text/plain")
+
+  // Decode base64 MIME payload sent to Graph /me/sendMail and verify RFC 5322 headers (Date + In-Reply-To)!
+  let mimes = drain_channel(sent_mime_ch)
+  expect_test(mimes.length() == 1, "expected 1 Graph MIME sendMail body")
+  let raw_mime = match base64::decode(mimes[0]) {
+    Ok(b) => b
+    Err(_) => panic("invalid base64 in Graph MIME sendMail body")
+  }
+  let parsed = match email::parse_message(raw_mime) {
+    Ok(m) => m
+    Err(e) => panic("Graph MIME sendMail failed RFC 5322 parse: " + e.to_string())
+  }
+  expect_test(
+    parsed.subject().unwrap_or("") == "Re: Quarterly Planning 评审",
+    "Graph MIME subject",
+  )
+  expect_test(
+    parsed.header("In-Reply-To").unwrap_or("") == "<g1@example.org>",
+    "Graph MIME In-Reply-To header",
+  )
+  expect_test(parsed.header("Date") is Some(_), "Graph MIME Date header required")
+  expect_test(
+    parsed.text_body().unwrap_or("").contains("Looks good — ship it!"),
+    "Graph MIME body",
+  )
 }

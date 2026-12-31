@@ -1,4 +1,6 @@
-///| Real local HTTP server E2E tests for Gmail REST API v1 client.
+///| Real local HTTP server E2E tests for Gmail REST API v1 client:
+///| multi-page history pagination, 404 full_reset fallback, remote_id validation,
+///| label actions, and RFC 5322 MIME send (with Date & In-Reply-To headers).
 
 import "base64"
 import "email"
@@ -177,26 +179,43 @@ fn serve_gmail_stub(
         let resp = if auth != "Bearer gmail-tok-1" {
           stub_http_json(401, "{\"error\":\"unauthorized\"}")
         } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages" {
-          let _ = actions_ch.send("LIST")
-          stub_http_json(
-            200,
-            "{\"messages\":[{\"id\":\"msg-1\"},{\"id\":\"msg-2\"}],\"historyId\":\"1001\"}",
-          )
+          let q = http::parse_query(req.query)
+          let pt = q.get("pageToken").unwrap_or("")
+          if pt == "list-p2" {
+            let _ = actions_ch.send("LIST:p2")
+            stub_http_json(200, "{\"messages\":[{\"id\":\"msg-2\"}],\"historyId\":\"1001\"}")
+          } else {
+            let _ = actions_ch.send("LIST:p1")
+            stub_http_json(
+              200,
+              "{\"messages\":[{\"id\":\"msg-1\"}],\"nextPageToken\":\"list-p2\",\"historyId\":\"1001\"}",
+            )
+          }
         } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-1" {
           stub_http_json(200, gmail_stub_msg1_json(msg1_unread))
         } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-2" {
           stub_http_json(200, gmail_stub_simple_msg("msg-2", "1000", "Sent note", "Already sent", "SENT"))
         } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-3" {
-          stub_http_json(200, gmail_stub_simple_msg("msg-3", "1005", "新邮件 Arrived", "Incremental body", "INBOX"))
+          stub_http_json(200, gmail_stub_simple_msg("msg-3", "1005", "新邮件 Page 1", "Incremental page 1", "INBOX"))
+        } else if req.method == "GET" && req.path == "/gmail/v1/users/me/messages/msg-4" {
+          stub_http_json(200, gmail_stub_simple_msg("msg-4", "1008", "新邮件 Page 2", "Incremental page 2", "INBOX"))
         } else if req.method == "GET" && req.path == "/gmail/v1/users/me/history" {
           let q = http::parse_query(req.query)
           let start_hid = q.get("startHistoryId").unwrap_or("")
-          if start_hid == "1001" {
+          let pt = q.get("pageToken").unwrap_or("")
+          if start_hid == "1001" && pt == "" {
             msg1_unread = false
-            let _ = actions_ch.send("HISTORY:1001")
+            let _ = actions_ch.send("HISTORY:1001:p1")
+            // Multi-page history: page 1 returns nextPageToken + latest historyId 1008; page 2 holds msg-4 + deletion!
             stub_http_json(
               200,
-              "{\"historyId\":\"1005\",\"history\":[{\"id\":\"1003\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-3\"}}],\"messagesDeleted\":[{\"message\":{\"id\":\"msg-2\"}}],\"labelsRemoved\":[{\"message\":{\"id\":\"msg-1\"},\"labelIds\":[\"UNREAD\"]}]}]}",
+              "{\"historyId\":\"1008\",\"nextPageToken\":\"hist-p2\",\"history\":[{\"id\":\"1003\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-3\"}}],\"labelsRemoved\":[{\"message\":{\"id\":\"msg-1\"},\"labelIds\":[\"UNREAD\"]}]}]}",
+            )
+          } else if start_hid == "1001" && pt == "hist-p2" {
+            let _ = actions_ch.send("HISTORY:1001:p2")
+            stub_http_json(
+              200,
+              "{\"historyId\":\"1008\",\"history\":[{\"id\":\"1007\",\"messagesAdded\":[{\"message\":{\"id\":\"msg-4\"}}],\"messagesDeleted\":[{\"message\":{\"id\":\"msg-2\"}}]}]}",
             )
           } else {
             let _ = actions_ch.send("HISTORY_404:" + start_hid)
@@ -238,7 +257,7 @@ fn serve_gmail_stub(
   sent_raw_ch.close()
 }
 
-test "gmail rest initial sync, incremental history, 404 fallback, actions, and mime send e2e" (w : World) {
+test "gmail rest multi-page list & history sync, 404 full_reset, remote_id validation, actions, and mime send e2e" (w : World) {
   let listener = tcp_listen(w, "127.0.0.1", 0)
   expect_test(listener >= 0, "tcp_listen failed")
   let port = tcp_local_port(w, listener)
@@ -252,23 +271,41 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
       serve_gmail_stub(w, listener, stop, actions_ch, sent_raw_ch)
     })
 
+    let tls = TlsOptions::from_world(w)
     let base_url = "http://127.0.0.1:" + port.to_string()
     let cfg = GmailConfig::new(
       "acc-gmail",
       "lin@example.com",
       "gmail-tok-1",
+      tls,
       account_name="Lin",
       base_url=base_url,
     )
     let provider = MailProvider::Gmail(GmailProvider::new(cfg))
 
     test_res = (fn() -> Result[Unit, String] {
-      // 1. Initial full sync (CJK multipart + attachment + labels + historyId)
+      // 0. Path-traversal remote_id injection must be rejected before hitting the wire.
+      check_ok(
+        provider.trash_message("../other") is Err(ProtoError::InvalidInput(_)),
+        "reject ../other remote_id",
+      )?
+      check_ok(
+        provider.archive_message("a/b") is Err(ProtoError::InvalidInput(_)),
+        "reject a/b remote_id",
+      )?
+      check_ok(
+        provider.set_read("", false) is Err(ProtoError::InvalidInput(_)),
+        "reject empty remote_id",
+      )?
+
+      // 1. Initial full sync follows nextPageToken across 2 list pages (msg-1 + msg-2)
       let b1 = match provider.sync_delta(None, 25) {
         Ok(b) => b
         Err(e) => return Err("initial sync failed: " + e.to_string())
       }
-      check_eq_int(b1.messages.length(), 2, "initial msg count")?
+      check_eq_int(b1.messages.length(), 2, "initial msg count across 2 list pages")?
+      check_ok(!b1.full_reset, "normal initial sync has full_reset=false")?
+      check_ok(!b1.has_more, "all list pages drained")?
       let m1 = b1.messages[0]
       check_eq_str(m1.id, "msg-1", "m1 id")?
       check_eq_str(m1.from.email, "maya@example.org", "m1 from")?
@@ -285,36 +322,44 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
         "initial cursor 1001",
       )?
 
-      // 2. Incremental history sync (added + deleted + labelsRemoved)
+      // 2. Multi-page history sync merges BOTH page 1 (msg-3, msg-1 read) AND page 2 (msg-4, msg-2 deleted)
+      //    before advancing cursor to historyId 1008!
       let b2 = match provider.sync_delta(b1.next_cursor, 25) {
         Ok(b) => b
         Err(e) => return Err("delta sync failed: " + e.to_string())
       }
-      check_eq_int(b2.deleted_ids.length(), 1, "deleted count")?
-      check_eq_str(b2.deleted_ids[0], "msg-2", "deleted id msg-2")?
-      check_eq_int(b2.messages.length(), 2, "delta fetched msg-3 and updated msg-1")?
+      check_ok(!b2.full_reset, "incremental history has full_reset=false")?
+      check_eq_int(b2.deleted_ids.length(), 1, "deleted count from page 2")?
+      check_eq_str(b2.deleted_ids[0], "msg-2", "deleted id msg-2 from page 2")?
+      check_eq_int(b2.messages.length(), 3, "delta fetched msg-3, msg-4, and updated msg-1")?
       let mut saw_m3 = false
+      let mut saw_m4 = false
       let mut saw_m1_read = false
       for m in b2.messages {
-        if m.id == "msg-3" && m.subject == "新邮件 Arrived" {
+        if m.id == "msg-3" && m.subject == "新邮件 Page 1" {
           saw_m3 = true
+        }
+        if m.id == "msg-4" && m.subject == "新邮件 Page 2" {
+          saw_m4 = true
         }
         if m.id == "msg-1" && !m.unread {
           saw_m1_read = true
         }
       }
-      check_ok(saw_m3, "delta added msg-3")?
+      check_ok(saw_m3, "delta added msg-3 from page 1")?
+      check_ok(saw_m4, "delta added msg-4 from page 2")?
       check_ok(saw_m1_read, "delta updated msg-1 unread=false")?
       check_ok(
-        b2.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1005")),
-        "delta cursor 1005",
+        b2.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1008")),
+        "delta cursor advanced to 1008 only after both pages drained",
       )?
 
-      // 3. Expired historyId (404) automatically falls back to full sync!
+      // 3. Expired historyId (404) automatically falls back to full sync and sets `full_reset = true`!
       let b3 = match provider.sync_delta(Some(mail_core::SyncCursor::GmailHistory("expired-99")), 25) {
         Ok(b) => b
         Err(e) => return Err("404 fallback failed: " + e.to_string())
       }
+      check_ok(b3.full_reset, "404 fallback MUST set full_reset=true")?
       check_eq_int(b3.messages.length(), 2, "404 fallback refetched full list")?
       check_ok(
         b3.next_cursor == Some(mail_core::SyncCursor::GmailHistory("1001")),
@@ -339,7 +384,7 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
         Err(e) => return Err("trash failed: " + e.to_string())
       }
 
-      // 5. Send RFC 5322 MIME message
+      // 5. Send RFC 5322 MIME message (must include Date + In-Reply-To)
       let draft = mail_core::DraftPayload::{
         draft_id: "draft-g1",
         account_id: "acc-gmail",
@@ -364,10 +409,18 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
   unwrap_test_result(test_res)
 
   let actions = drain_channel(actions_ch)
+  let mut saw_hist_p1 = false
+  let mut saw_hist_p2 = false
   let mut saw_404 = false
   let mut saw_archive = false
   let mut saw_trash = false
   for a in actions {
+    if a == "HISTORY:1001:p1" {
+      saw_hist_p1 = true
+    }
+    if a == "HISTORY:1001:p2" {
+      saw_hist_p2 = true
+    }
     if a == "HISTORY_404:expired-99" {
       saw_404 = true
     }
@@ -378,11 +431,12 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
       saw_trash = true
     }
   }
+  expect_test(saw_hist_p1 && saw_hist_p2, "expected both history pages fetched")
   expect_test(saw_404, "expected 404 history hit before fallback")
   expect_test(saw_archive, "expected archive removeLabelIds INBOX")
   expect_test(saw_trash, "expected trash call")
 
-  // Verify the server received valid base64url RFC 5322 MIME and decode it with pion-packages/email!
+  // Verify the server received valid base64url RFC 5322 MIME with Date & In-Reply-To headers!
   let sent_raws = drain_channel(sent_raw_ch)
   expect_test(sent_raws.length() == 1, "expected 1 sent raw MIME payload")
   let decoded_mime = match base64::url_decode_no_pad(sent_raws[0]) {
@@ -401,6 +455,7 @@ test "gmail rest initial sync, incremental history, 404 fallback, actions, and m
     parsed.header("In-Reply-To").unwrap_or("") == "<m1@example.org>",
     "sent MIME In-Reply-To mismatch",
   )
+  expect_test(parsed.header("Date") is Some(_), "sent Gmail MIME must include Date header")
   expect_test(
     parsed.text_body().unwrap_or("").contains("邮件协议层已经端到端打通"),
     "sent MIME body mismatch",

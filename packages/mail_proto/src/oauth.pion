@@ -1,5 +1,6 @@
-///| RFC 7636 OAuth2 PKCE, Google & Microsoft Entra ID presets, token exchange/refresh
-///| over `http_client`, and `CredentialStore` (`KeyringStore` + `MemoryCredentialStore`).
+///| RFC 7636 OAuth2 PKCE, Google & Microsoft Entra ID presets, callback state validation,
+///| token exchange/refresh over `http_client`, and `CredentialStore` (`KeyringStore`
+///| storing only `refresh_token` under namespaced keys + `MemoryCredentialStore`).
 
 import "base64"
 import "crypto"
@@ -16,6 +17,24 @@ pub let GOOGLE_AUTH_ENDPOINT : String = "https://accounts.google.com/o/oauth2/v2
 pub let GOOGLE_TOKEN_ENDPOINT : String = "https://oauth2.googleapis.com/token"
 pub let MICROSOFT_AUTH_ENDPOINT : String = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 pub let MICROSOFT_TOKEN_ENDPOINT : String = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+
+///| Constant-time UTF-8 string comparison (avoids timing side-channels on OAuth `state`).
+fn ct_eq_str(a : String, b : String) -> Bool {
+  let ba = a.to_bytes()
+  let bb = b.to_bytes()
+  let na = ba.length()
+  let nb = bb.length()
+  let mut diff = na ^ nb
+  let max_len = if na > nb { na } else { nb }
+  let mut i = 0
+  while i < max_len {
+    let x = if i < na { ba[i].to_int() & 0xFF } else { 0 }
+    let y = if i < nb { bb[i].to_int() & 0xFF } else { 0 }
+    diff = diff | (x ^ y)
+    i = i + 1
+  }
+  diff == 0
+}
 
 ///| RFC 7636 PKCE verifier/challenge pair and CSRF state token.
 #derive(Eq)
@@ -62,6 +81,45 @@ pub fn pkce_generate(w : World) -> Result[PkceChallenge, ProtoError] {
   pkce_from_entropy(verifier_bytes, state_bytes)
 }
 
+///| Validates an OAuth2 redirect callback URL in constant time against `expected_state`,
+///| reporting provider errors (`error` / `error_description`) and returning the authorization `code`.
+pub fn parse_authorization_response(
+  callback_url : String,
+  expected_state : String,
+) -> Result[String, ProtoError] {
+  if expected_state.trim() == "" {
+    return Err(ProtoError::InvalidInput("expected OAuth state must be non-empty"))
+  }
+  let parsed = match url::Url::parse(callback_url) {
+    Ok(u) => u
+    Err(_) => return Err(ProtoError::InvalidInput("invalid OAuth callback URL"))
+  }
+  let qp = parsed.query_params()
+  match qp.get("error") {
+    Some(err_code) => {
+      let desc = qp.get("error_description").unwrap_or("")
+      let msg = if desc != "" { err_code + ": " + desc } else { err_code }
+      return Err(ProtoError::Auth("OAuth authorization failed: " + msg))
+    }
+    None => ()
+  }
+  let got_state = match qp.get("state") {
+    Some(s) => s
+    None => return Err(ProtoError::Auth("OAuth callback missing state parameter"))
+  }
+  if !ct_eq_str(got_state, expected_state) {
+    return Err(ProtoError::Auth("OAuth callback state mismatch"))
+  }
+  let code = match qp.get("code") {
+    Some(c) => c.trim()
+    None => return Err(ProtoError::Auth("OAuth callback missing authorization code"))
+  }
+  if code == "" {
+    return Err(ProtoError::Auth("OAuth callback returned empty authorization code"))
+  }
+  Ok(code)
+}
+
 ///| OAuth2 client configuration (supports Google, Microsoft Entra ID, and custom endpoints).
 pub struct OAuthConfig {
   pub provider_id : String
@@ -75,10 +133,11 @@ pub struct OAuthConfig {
   pub tls : TlsOptions
 }
 
-///| Preset Google OAuth2 configuration for Gmail REST access.
+///| Preset Google OAuth2 configuration for Gmail REST access (explicit `TlsOptions` required).
 pub fn OAuthConfig::google(
   client_id : String,
   redirect_uri : String,
+  tls : TlsOptions,
   client_secret~ : Option[String] = None,
 ) -> OAuthConfig {
   OAuthConfig::{
@@ -93,14 +152,15 @@ pub fn OAuthConfig::google(
       "https://www.googleapis.com/auth/userinfo.email",
     ],
     timeout_ms: DEFAULT_TIMEOUT_MS,
-    tls: TlsOptions::default(),
+    tls,
   }
 }
 
-///| Preset Microsoft Entra ID multi-tenant OAuth2 configuration (Outlook.com + M365).
+///| Preset Microsoft Entra ID multi-tenant OAuth2 configuration (explicit `TlsOptions` required).
 pub fn OAuthConfig::microsoft(
   client_id : String,
   redirect_uri : String,
+  tls : TlsOptions,
   client_secret~ : Option[String] = None,
 ) -> OAuthConfig {
   OAuthConfig::{
@@ -112,7 +172,7 @@ pub fn OAuthConfig::microsoft(
     redirect_uri,
     scopes: ["Mail.ReadWrite", "Mail.Send", "offline_access", "User.Read"],
     timeout_ms: DEFAULT_TIMEOUT_MS,
-    tls: TlsOptions::default(),
+    tls,
   }
 }
 
@@ -124,7 +184,7 @@ pub fn OAuthConfig::with_token_endpoint(
   OAuthConfig::{ ..self, token_endpoint: endpoint }
 }
 
-///| Overrides TLS options (e.g., from `TlsOptions::from_world`).
+///| Overrides TLS options.
 pub fn OAuthConfig::with_tls(self : OAuthConfig, tls : TlsOptions) -> OAuthConfig {
   OAuthConfig::{ ..self, tls }
 }
@@ -160,16 +220,16 @@ pub struct OAuthToken {
   pub granted_scope : String
 }
 
-///| True if the access token is expired or within `skew_ms` (default 60s) of expiry.
+///| True if the access token is empty, has non-positive expiry, or is within `skew_ms` of expiry.
 pub fn OAuthToken::is_expired(
   self : OAuthToken,
   now_ms : Int64,
   skew_ms~ : Int64 = 60000L,
 ) -> Bool {
-  self.expires_at_ms > 0L && now_ms + skew_ms >= self.expires_at_ms
+  self.access_token == "" || self.expires_at_ms <= 0L || now_ms + skew_ms >= self.expires_at_ms
 }
 
-///| Serializes `OAuthToken` to compact JSON for credential storage.
+///| Serializes `OAuthToken` to compact JSON (for in-memory snapshots or diagnostics).
 pub fn OAuthToken::to_json_string(self : OAuthToken) -> String {
   let fields : Array[json::JsonField] = [
     json::field("access_token", json::JsonValue::JStr(self.access_token)),
@@ -221,6 +281,24 @@ pub fn OAuthToken::from_json_string(raw : String) -> Result[OAuthToken, ProtoErr
     expires_at_ms,
     granted_scope,
   })
+}
+
+fn parse_oauth_error_body(body : String) -> Option[String] {
+  match json::parse(body) {
+    Ok(doc) =>
+    match json::obj_get(doc, "error") {
+      Some(ev) => {
+        let code = json::as_str(ev).unwrap_or("oauth_error")
+        let desc = match json::obj_get(doc, "error_description") {
+          Some(dv) => json::as_str(dv).unwrap_or("")
+          None => ""
+        }
+        Some(if desc != "" { code + ": " + desc } else { code })
+      }
+      None => None
+    }
+    Err(_) => None
+  }
 }
 
 fn parse_oauth_token_response(
@@ -275,16 +353,17 @@ fn parse_oauth_token_response(
       Some(n) => n
       None =>
       match json::as_str(v) {
-        Some(s) => strs::parse_int64(s, 10).unwrap_or(3600L)
-        None => 3600L
+        Some(s) => strs::parse_int64(s, 10).unwrap_or(0L)
+        None => 0L
       }
     }
     None => 3600L
   }
+  // Never treat `expires_in <= 0` as immortal; expire immediately at `now_ms`.
   let expires_at_ms = if expires_in_secs > 0L {
     now_ms + expires_in_secs * 1000L
   } else {
-    0L
+    now_ms
   }
   let granted_scope = match json::obj_get(doc, "scope") {
     Some(v) => json::as_str(v).unwrap_or("")
@@ -305,6 +384,7 @@ fn post_token_form(
   now_ms : Int64,
   fallback_refresh : Option[String],
 ) -> Result[OAuthToken, ProtoError] {
+  let _ = validate_http_endpoint(cfg.token_endpoint)?
   let body_str = params.to_string()
   let req = http_client::ClientRequest::new(
     "POST",
@@ -318,6 +398,13 @@ fn post_token_form(
   let resp = http_execute(req, cfg.timeout_ms, cfg.tls)?
   let body = resp.body.to_string()
   if resp.status < 200 || resp.status >= 300 {
+    match parse_oauth_error_body(body) {
+      Some(msg) => return Err(ProtoError::Auth(msg))
+      None => ()
+    }
+    if resp.status == 400 || resp.status == 401 {
+      return Err(ProtoError::Auth("OAuth token endpoint rejected request (HTTP " + resp.status.to_string() + "): " + body))
+    }
     return Err(ProtoError::Http(resp.status, body))
   }
   parse_oauth_token_response(body, now_ms, fallback_refresh)
@@ -331,7 +418,7 @@ pub fn exchange_code(
   now_ms : Int64,
 ) -> Result[OAuthToken, ProtoError] {
   if code.trim() == "" || code_verifier.trim() == "" {
-    return Err(ProtoError::InvalidConfig("code and code_verifier must be non-empty"))
+    return Err(ProtoError::InvalidInput("code and code_verifier must be non-empty"))
   }
   let params = url::QueryParams::new()
   params.append("grant_type", "authorization_code")
@@ -353,7 +440,7 @@ pub fn refresh_token(
   now_ms : Int64,
 ) -> Result[OAuthToken, ProtoError] {
   if refresh_tok.trim() == "" {
-    return Err(ProtoError::InvalidConfig("refresh_token must be non-empty"))
+    return Err(ProtoError::InvalidInput("refresh_token must be non-empty"))
   }
   let params = url::QueryParams::new()
   params.append("grant_type", "refresh_token")
@@ -373,15 +460,23 @@ pub fn refresh_token(
 // CredentialStore abstraction: production KeyringStore + CI MemoryCredentialStore
 // ---------------------------------------------------------------------------
 
+///| Namespaced keyring entry key for an account's refresh token (stays well under
+///| Windows Credential Manager's 2,560-byte secret blob limit by persisting only `refresh_token`).
+pub fn keyring_refresh_key(provider : String, account_id : String) -> String {
+  "offlook:" + provider + ":" + account_id + ":refresh"
+}
+
 ///| Production OS keychain / Credential Manager / private-file store backed by `pion-native/keyring`.
+///| Only `refresh_token` is persisted to the OS keyring; short-lived `access_token` stays in RAM.
 pub struct KeyringStore {
   pub service : String
   pub ring : keyring::Keyring
+  token_cache : Map[String, OAuthToken]
 }
 
 ///| Creates a `KeyringStore` targeting the platform keychain under `"surf.afk.offlook"`.
 pub fn KeyringStore::system(service~ : String = KEYRING_SERVICE) -> KeyringStore {
-  KeyringStore::{ service, ring: keyring::Keyring::system() }
+  KeyringStore::{ service, ring: keyring::Keyring::system(), token_cache: Map::new() }
 }
 
 ///| Creates a `KeyringStore` backed by an isolated `0700` file directory (headless / tests).
@@ -389,17 +484,25 @@ pub fn KeyringStore::file(
   root : String,
   service~ : String = KEYRING_SERVICE,
 ) -> KeyringStore {
-  KeyringStore::{ service, ring: keyring::Keyring::file(root) }
+  KeyringStore::{ service, ring: keyring::Keyring::file(root), token_cache: Map::new() }
 }
 
 ///| In-memory credential store for deterministic tests (never touches OS keychain).
+///| Mirrors `KeyringStore` persistence: `entries` stores only `refresh_token`, while
+///| `token_cache` holds short-lived `access_token` + `expires_at_ms` in RAM.
 pub struct MemoryCredentialStore {
   entries : Map[String, String]
+  token_cache : Map[String, OAuthToken]
 }
 
 ///|
 pub fn MemoryCredentialStore::new() -> MemoryCredentialStore {
-  MemoryCredentialStore::{ entries: Map::new() }
+  MemoryCredentialStore::{ entries: Map::new(), token_cache: Map::new() }
+}
+
+///| Drops the in-memory access-token cache (simulating an app restart with only keyring intact).
+pub fn MemoryCredentialStore::clear_access_cache(self : MemoryCredentialStore) -> Unit {
+  self.token_cache.clear()
 }
 
 ///| Unified secret storage interface.
@@ -473,36 +576,87 @@ pub fn CredentialStore::delete_secret(
   }
 }
 
-///| Persists an `OAuthToken` bundle under `account_key`.
+///| Persists ONLY `token.refresh_token` in the keyring under `offlook:<provider>:<account_id>:refresh`,
+///| keeping short-lived `access_token` and `expires_at_ms` strictly in RAM.
 pub fn CredentialStore::save_token(
   self : CredentialStore,
-  account_key : String,
+  provider : String,
+  account_id : String,
   token : OAuthToken,
 ) -> Result[Unit, ProtoError] {
-  self.save_secret(account_key, token.to_json_string())
+  let key = keyring_refresh_key(provider, account_id)
+  match token.refresh_token {
+    Some(rt) =>
+    if rt != "" {
+      self.save_secret(key, rt)?
+    }
+    None => ()
+  }
+  match self {
+    Keyring(ks) => ks.token_cache.set(key, token)
+    Memory(ms) => ms.token_cache.set(key, token)
+  }
+  Ok(())
 }
 
-///| Loads an `OAuthToken` bundle under `account_key`.
+///| Loads an `OAuthToken` from RAM cache, or reconstructs a refresh-only token from the keyring.
 pub fn CredentialStore::load_token(
   self : CredentialStore,
-  account_key : String,
+  provider : String,
+  account_id : String,
 ) -> Result[Option[OAuthToken], ProtoError] {
-  match self.load_secret(account_key)? {
-    Some(raw) => Ok(Some(OAuthToken::from_json_string(raw)?))
+  let key = keyring_refresh_key(provider, account_id)
+  let cached = match self {
+    Keyring(ks) => ks.token_cache.get(key)
+    Memory(ms) => ms.token_cache.get(key)
+  }
+  match cached {
+    Some(tok) => return Ok(Some(tok))
+    None => ()
+  }
+  match self.load_secret(key)? {
+    Some(rt) =>
+    if rt != "" {
+      Ok(
+        Some(OAuthToken::{
+          access_token: "",
+          refresh_token: Some(rt),
+          token_type: "Bearer",
+          expires_at_ms: 0L,
+          granted_scope: "",
+        }),
+      )
+    } else {
+      Ok(None)
+    }
     None => Ok(None)
   }
+}
+
+///| Deletes both the persisted refresh token and the in-memory access token cache.
+pub fn CredentialStore::delete_token(
+  self : CredentialStore,
+  provider : String,
+  account_id : String,
+) -> Result[Bool, ProtoError] {
+  let key = keyring_refresh_key(provider, account_id)
+  match self {
+    Keyring(ks) => ks.token_cache.remove(key)
+    Memory(ms) => ms.token_cache.remove(key)
+  }
+  self.delete_secret(key)
 }
 
 ///| Returns a valid `OAuthToken` from `store`, refreshing and persisting it automatically when expired.
 pub fn ensure_valid_token(
   store : CredentialStore,
   cfg : OAuthConfig,
-  account_key : String,
+  account_id : String,
   now_ms : Int64,
 ) -> Result[OAuthToken, ProtoError] {
-  let token = match store.load_token(account_key)? {
+  let token = match store.load_token(cfg.provider_id, account_id)? {
     Some(t) => t
-    None => return Err(ProtoError::Auth("no stored OAuth token for " + account_key))
+    None => return Err(ProtoError::Auth("no stored OAuth token for " + account_id))
   }
   if !token.is_expired(now_ms) {
     return Ok(token)
@@ -512,6 +666,6 @@ pub fn ensure_valid_token(
     None => return Err(ProtoError::Auth("access token expired and no refresh_token available"))
   }
   let refreshed = refresh_token(cfg, rt, now_ms)?
-  store.save_token(account_key, refreshed)?
+  store.save_token(cfg.provider_id, account_id, refreshed)?
   Ok(refreshed)
 }

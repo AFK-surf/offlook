@@ -12,9 +12,44 @@ import "rand"
 import "strs"
 import "tcp"
 import "tls13"
+import "url"
 import "webpki_roots"
 
 pub let DEFAULT_TIMEOUT_MS : Int = 15000
+pub let MAX_LITERAL_BYTES : Int = 33554432
+
+///| Returns `true` only for loopback hosts (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+pub fn is_loopback_host(host : String) -> Bool {
+  let h = strs::to_ascii_lower(host.trim())
+  h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+///| Validates that an HTTP(S) endpoint is either `https://` or `http://` targeting a loopback host.
+pub fn validate_http_endpoint(raw_url : String) -> Result[url::Url, ProtoError] {
+  let parsed = match url::Url::parse(raw_url) {
+    Ok(u) => u
+    Err(_) => return Err(ProtoError::InvalidInput("invalid HTTP URL: " + raw_url))
+  }
+  let scheme = parsed.scheme()
+  let host = parsed.host_str().unwrap_or("")
+  if host == "" {
+    return Err(ProtoError::InvalidInput("HTTP URL missing host: " + raw_url))
+  }
+  if scheme == "https" {
+    return Ok(parsed)
+  }
+  if scheme == "http" {
+    if is_loopback_host(host) {
+      return Ok(parsed)
+    }
+    return Err(
+      ProtoError::InvalidInput(
+        "plaintext http:// is only allowed for loopback hosts (127.0.0.1/localhost/::1): " + raw_url,
+      ),
+    )
+  }
+  Err(ProtoError::InvalidInput("unsupported URL scheme `" + scheme + "`: " + raw_url))
+}
 
 ///| Counter-mode SHA-256 DRBG seeded from OS CSPRNG (`World`) or explicit test seed.
 pub struct Csprng {
@@ -74,27 +109,68 @@ pub fn Csprng::next_bytes(self : Csprng, n : Int) -> Bytes {
   out
 }
 
-///| TLS 1.3 transport options (trust store, clock, and entropy source).
-pub struct TlsOptions {
-  pub now_unix : Int64
-  pub rng : Csprng
-  pub custom_roots : Option[tls13::RootStore]
+enum TlsSource {
+  OsWorld(World)
+  LoopbackTest(Csprng, Int64)
 }
 
-///| Default TLS options (for plain HTTP tests or callers supplying explicit time later).
-pub fn TlsOptions::default() -> TlsOptions {
+///| TLS 1.3 transport options: per-handshake OS CSPRNG entropy, live wall clock, and trust roots.
+pub struct TlsOptions {
+  source : TlsSource
+  pub custom_roots : Option[tls13::RootStore]
+  pub loopback_only : Bool
+}
+
+///| Builds production TLS options that draw fresh OS CSPRNG entropy and live wall-clock Unix
+///| timestamps from `World` on every single TLS 1.3 handshake.
+pub fn TlsOptions::from_world(w : World) -> TlsOptions {
   TlsOptions::{
-    now_unix: 1798761600L,
-    rng: Csprng::from_seed("offlook-tls-fallback-seed".to_bytes()),
+    source: TlsSource::OsWorld(w),
     custom_roots: None,
+    loopback_only: false,
   }
 }
 
-///| Builds production TLS options seeded from OS CSPRNG and wall clock.
-pub fn TlsOptions::from_world(w : World) -> Result[TlsOptions, ProtoError] {
-  let rng = Csprng::from_world(w)?
-  let now_unix = clock_now_ms(w) / 1000L
-  Ok(TlsOptions::{ now_unix, rng, custom_roots: None })
+///| Builds loopback-only test TLS options. `StreamConn::connect_tls` / `upgrade_to_tls` strictly
+///| rejects using these options for any non-loopback host.
+pub fn TlsOptions::for_loopback_test(
+  custom_roots~ : Option[tls13::RootStore] = None,
+  now_unix~ : Int64 = 1798761600L,
+) -> TlsOptions {
+  let rng = Csprng::from_seed("offlook-loopback-test-seed-only".to_bytes())
+  TlsOptions::{
+    source: TlsSource::LoopbackTest(rng, now_unix),
+    custom_roots,
+    loopback_only: true,
+  }
+}
+
+///| Returns a copy of `self` trusting `roots` (for loopback TLS integration tests).
+pub fn TlsOptions::with_custom_roots(
+  self : TlsOptions,
+  roots : tls13::RootStore,
+) -> TlsOptions {
+  TlsOptions::{ ..self, custom_roots: Some(roots) }
+}
+
+///| Draws `n` fresh random bytes from this `TlsOptions`'s entropy source.
+pub fn TlsOptions::sample_entropy(self : TlsOptions, n : Int) -> Result[Bytes, ProtoError] {
+  match self.source {
+    TlsSource::OsWorld(w) =>
+    match rand::random_bytes(w, n) {
+      Ok(b) => Ok(b)
+      Err(e) => Err(ProtoError::Transport("OS CSPRNG failed: " + e.message))
+    }
+    TlsSource::LoopbackTest(rng, _) => Ok(rng.next_bytes(n))
+  }
+}
+
+///| Reads the current Unix timestamp in seconds from this `TlsOptions`'s clock source.
+pub fn TlsOptions::now_unix_secs(self : TlsOptions) -> Int64 {
+  match self.source {
+    TlsSource::OsWorld(w) => clock_now_ms(w) / 1000L
+    TlsSource::LoopbackTest(_, ts) => ts
+  }
 }
 
 ///| Constructs a `tls13::RootStore` containing Mozilla's WebPKI roots with name constraints.
@@ -109,22 +185,22 @@ pub fn build_webpki_root_store() -> Result[tls13::RootStore, ProtoError] {
   Ok(store)
 }
 
-fn make_tls_entropy(rng : Csprng) -> tls13::ClientEntropy {
-  let random = rng.next_bytes(32)
-  let session_id = rng.next_bytes(32)
-  let x25519_secret = rng.next_bytes(32)
-  let p256_secret = rng.next_bytes(32)
+fn make_tls_entropy(tls_opts : TlsOptions) -> Result[tls13::ClientEntropy, ProtoError] {
+  let random = tls_opts.sample_entropy(32)?
+  let session_id = tls_opts.sample_entropy(32)?
+  let x25519_secret = tls_opts.sample_entropy(32)?
+  let p256_secret = tls_opts.sample_entropy(32)?
   // Keep P-256 scalar strictly in [1, n - 1] by clearing MSB and ensuring non-zero LSB.
   p256_secret[0] = (p256_secret[0].to_int() & 0x7F).to_byte()
   p256_secret[31] = (p256_secret[31].to_int() | 0x01).to_byte()
-  let mlkem_seed = rng.next_bytes(64)
-  tls13::ClientEntropy::{
+  let mlkem_seed = tls_opts.sample_entropy(64)?
+  Ok(tls13::ClientEntropy::{
     random,
     session_id,
     x25519_secret,
     p256_secret,
     mlkem_seed,
-  }
+  })
 }
 
 fn monotonic_ms() -> Int64 {
@@ -156,7 +232,7 @@ fn bytes_concat(a : Bytes, b : Bytes) -> Bytes {
 pub struct StreamConn {
   stream : tcp::TcpStream
   poller : tcp::TcpPoller
-  tls : Option[tls13::TlsClient]
+  mut tls : Option[tls13::TlsClient]
   mut rbuf : Bytes
   mut rpos : Int
   mut eof : Bool
@@ -296,8 +372,7 @@ fn tcp_read_raw(
   Err(ProtoError::Transport("tcp read aborted"))
 }
 
-///| Opens a plain TCP connection using `pion-native/tcp`.
-pub fn StreamConn::connect_plain(
+fn stream_connect_raw_tcp(
   host : String,
   port : Int,
   timeout_ms : Int,
@@ -332,6 +407,31 @@ pub fn StreamConn::connect_plain(
   })
 }
 
+///| Opens a plain TCP connection using `pion-native/tcp` (strictly restricted to loopback hosts).
+pub fn StreamConn::connect_plain(
+  host : String,
+  port : Int,
+  timeout_ms : Int,
+) -> Result[StreamConn, ProtoError] {
+  if !is_loopback_host(host) {
+    return Err(
+      ProtoError::InvalidInput(
+        "plaintext TCP is only allowed for loopback hosts (127.0.0.1/localhost/::1): " + host,
+      ),
+    )
+  }
+  stream_connect_raw_tcp(host, port, timeout_ms)
+}
+
+///| Opens a raw TCP connection strictly intended for immediate `STARTTLS` upgrade.
+fn StreamConn::connect_for_starttls(
+  host : String,
+  port : Int,
+  timeout_ms : Int,
+) -> Result[StreamConn, ProtoError] {
+  stream_connect_raw_tcp(host, port, timeout_ms)
+}
+
 fn tls_error_to_string(e : tls13::TlsError) -> String {
   match e {
     tls13::TlsError::Decode(m) => "decode: " + m
@@ -355,36 +455,34 @@ fn tls_error_to_string(e : tls13::TlsError) -> String {
   }
 }
 
-///| Opens a TLS 1.3 connection verified against `webpki_roots` (or `tls_opts.custom_roots`).
-pub fn StreamConn::connect_tls(
+///| Upgrades an existing plain `StreamConn` in-place to TLS 1.3 (used by both implicit TLS and SMTP/IMAP `STARTTLS`).
+pub fn StreamConn::upgrade_to_tls(
+  self : StreamConn,
   host : String,
-  port : Int,
   alpn : Array[String],
   timeout_ms : Int,
   tls_opts : TlsOptions,
-) -> Result[StreamConn, ProtoError] {
+) -> Result[Unit, ProtoError] {
+  if self.closed {
+    return Err(ProtoError::Transport("cannot upgrade closed stream to TLS"))
+  }
+  if self.tls is Some(_) {
+    return Err(ProtoError::InvalidInput("stream is already upgraded to TLS"))
+  }
+  if tls_opts.loopback_only && !is_loopback_host(host) {
+    return Err(
+      ProtoError::InvalidInput(
+        "loopback-only TlsOptions cannot be used for non-loopback host: " + host,
+      ),
+    )
+  }
+  // Reject buffered pipelined plaintext before STARTTLS (prevents CVE-2011-0411 injection).
+  if self.rpos < self.rbuf.length() {
+    return Err(ProtoError::Protocol("unexpected buffered plaintext bytes before TLS upgrade"))
+  }
   let roots = match tls_opts.custom_roots {
     Some(r) => r
     None => build_webpki_root_store()?
-  }
-  let poller = match tcp::TcpPoller::new() {
-    Ok(p) => p
-    Err(e) => return Err(ProtoError::Transport("tcp poller init failed: " + e.message()))
-  }
-  let stream = match dial_tcp_with_poller(poller, host, port, timeout_ms) {
-    Ok(s) => s
-    Err(e) => {
-      poller.close()
-      return Err(e)
-    }
-  }
-  match poller.add(stream, 1, tcp::EVENT_READ) {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = stream.close()
-      poller.close()
-      return Err(ProtoError::Transport("tcp poller add failed: " + e.message()))
-    }
   }
   let base_cfg = tls13::ClientConfig::new(host)
   let cfg = tls13::ClientConfig::{
@@ -394,40 +492,21 @@ pub fn StreamConn::connect_tls(
       anchor: tls13::TrustAnchor::Roots(roots),
       pin_sha256: [],
     },
-    now_unix: tls_opts.now_unix,
+    now_unix: tls_opts.now_unix_secs(),
   }
-  let entropy = make_tls_entropy(tls_opts.rng)
+  let entropy = make_tls_entropy(tls_opts)?
   let client = match tls13::TlsClient::new(cfg, entropy) {
     Ok(c) => c
-    Err(e) => {
-      let _ = poller.remove(stream)
-      let _ = stream.close()
-      poller.close()
-      return Err(ProtoError::Transport("tls13 init failed: " + tls_error_to_string(e)))
-    }
+    Err(e) => return Err(ProtoError::Transport("tls13 init failed: " + tls_error_to_string(e)))
   }
   let start_out = match client.start() {
     Ok(o) => o
-    Err(f) => {
-      let _ = poller.remove(stream)
-      let _ = stream.close()
-      poller.close()
-      return Err(ProtoError::Transport("tls13 start failed: " + tls_error_to_string(f.error)))
-    }
+    Err(f) => return Err(ProtoError::Transport("tls13 start failed: " + tls_error_to_string(f.error)))
   }
   let mut early_app = Bytes::new(0)
   for item in start_out {
     match item {
-      tls13::Output::Send(bytes) =>
-      match tcp_write_raw(stream, poller, bytes, timeout_ms) {
-        Ok(_) => ()
-        Err(e) => {
-          let _ = poller.remove(stream)
-          let _ = stream.close()
-          poller.close()
-          return Err(e)
-        }
-      }
+      tls13::Output::Send(bytes) => tcp_write_raw(self.stream, self.poller, bytes, timeout_ms)?
       _ => ()
     }
   }
@@ -435,82 +514,61 @@ pub fn StreamConn::connect_tls(
   while !client.is_connected() {
     let rem = (deadline - monotonic_ms()).to_int()
     if rem <= 0 {
-      let _ = poller.remove(stream)
-      let _ = stream.close()
-      poller.close()
       return Err(ProtoError::Transport("tls13 handshake timed out"))
     }
-    let raw = match tcp_read_raw(stream, poller, rem) {
-      Ok(b) => b
-      Err(e) => {
-        let _ = poller.remove(stream)
-        let _ = stream.close()
-        poller.close()
-        return Err(e)
-      }
-    }
+    let raw = tcp_read_raw(self.stream, self.poller, rem)?
     if raw.length() == 0 {
-      let _ = poller.remove(stream)
-      let _ = stream.close()
-      poller.close()
       return Err(ProtoError::Transport("tls13 handshake unexpected EOF"))
     }
     let outputs = match client.feed(raw) {
       Ok(o) => o
       Err(f) => {
         if f.alert.length() > 0 {
-          let _ = tcp_write_raw(stream, poller, f.alert, 1000)
+          let _ = tcp_write_raw(self.stream, self.poller, f.alert, 1000)
         }
-        let _ = poller.remove(stream)
-        let _ = stream.close()
-        poller.close()
         return Err(ProtoError::Transport("tls13 handshake failed: " + tls_error_to_string(f.error)))
       }
     }
     for out in outputs {
       match out {
-        tls13::Output::Send(bytes) =>
-        match tcp_write_raw(stream, poller, bytes, rem) {
-          Ok(_) => ()
-          Err(e) => {
-            let _ = poller.remove(stream)
-            let _ = stream.close()
-            poller.close()
-            return Err(e)
-          }
-        }
+        tls13::Output::Send(bytes) => tcp_write_raw(self.stream, self.poller, bytes, rem)?
         tls13::Output::AppData(bytes) => early_app = bytes_concat(early_app, bytes)
         tls13::Output::Connected(_) => ()
-        tls13::Output::PeerClosed => {
-          let _ = poller.remove(stream)
-          let _ = stream.close()
-          poller.close()
-          return Err(ProtoError::Transport("tls13 peer closed during handshake"))
-        }
-        tls13::Output::VerifyChain(_) => {
-          let _ = poller.remove(stream)
-          let _ = stream.close()
-          poller.close()
-          return Err(ProtoError::Transport("tls13 unexpected host verify callback"))
-        }
-        tls13::Output::SignClientVerify(_) => {
-          let _ = poller.remove(stream)
-          let _ = stream.close()
-          poller.close()
-          return Err(ProtoError::Transport("tls13 client certificate signing unsupported"))
-        }
+        tls13::Output::PeerClosed => return Err(ProtoError::Transport("tls13 peer closed during handshake"))
+        tls13::Output::VerifyChain(_) => return Err(ProtoError::Transport("tls13 unexpected host verify callback"))
+        tls13::Output::SignClientVerify(_) => return Err(ProtoError::Transport("tls13 client certificate signing unsupported"))
       }
     }
   }
-  Ok(StreamConn::{
-    stream,
-    poller,
-    tls: Some(client),
-    rbuf: early_app,
-    rpos: 0,
-    eof: false,
-    closed: false,
-  })
+  self.tls = Some(client)
+  self.rbuf = early_app
+  self.rpos = 0
+  Ok(())
+}
+
+///| Opens a TLS 1.3 connection verified against `webpki_roots` (or `tls_opts.custom_roots`).
+pub fn StreamConn::connect_tls(
+  host : String,
+  port : Int,
+  alpn : Array[String],
+  timeout_ms : Int,
+  tls_opts : TlsOptions,
+) -> Result[StreamConn, ProtoError] {
+  if tls_opts.loopback_only && !is_loopback_host(host) {
+    return Err(
+      ProtoError::InvalidInput(
+        "loopback-only TlsOptions cannot be used for non-loopback host: " + host,
+      ),
+    )
+  }
+  let conn = stream_connect_raw_tcp(host, port, timeout_ms)?
+  match conn.upgrade_to_tls(host, alpn, timeout_ms, tls_opts) {
+    Ok(_) => Ok(conn)
+    Err(e) => {
+      conn.close()
+      Err(e)
+    }
+  }
 }
 
 ///| Writes all bytes to the stream (encrypting through TLS 1.3 when active).
@@ -677,7 +735,8 @@ pub fn StreamConn::read_line(
   Err(ProtoError::Transport("read_line aborted"))
 }
 
-///| Reads exactly `count` bytes from the stream (preserving any trailing bytes in buffer).
+///| Reads exactly `count` bytes in O(N) time by collecting chunks before a single final copy,
+///| enforcing `MAX_LITERAL_BYTES` (32 MiB) and preserving any trailing bytes in `self.rbuf`.
 pub fn StreamConn::read_exact(
   self : StreamConn,
   count : Int,
@@ -686,8 +745,33 @@ pub fn StreamConn::read_exact(
   if count <= 0 {
     return Ok(Bytes::new(0))
   }
+  if count > MAX_LITERAL_BYTES {
+    return Err(
+      ProtoError::Protocol(
+        "read_exact size " + count.to_string() + " exceeds 32 MiB limit",
+      ),
+    )
+  }
+  let avail = self.rbuf.length() - self.rpos
+  if avail >= count {
+    let out = self.rbuf.slice(self.rpos, self.rpos + count)
+    self.rpos = self.rpos + count
+    if self.rpos >= self.rbuf.length() {
+      self.rbuf = Bytes::new(0)
+      self.rpos = 0
+    }
+    return Ok(out)
+  }
+  let chunks : Array[Bytes] = []
+  let mut collected = 0
+  if avail > 0 {
+    chunks.push(self.rbuf.slice(self.rpos, self.rbuf.length()))
+    collected = avail
+    self.rbuf = Bytes::new(0)
+    self.rpos = 0
+  }
   let deadline = monotonic_ms() + timeout_ms.to_int64()
-  while self.rbuf.length() - self.rpos < count {
+  while collected < count {
     let rem = (deadline - monotonic_ms()).to_int()
     if rem <= 0 {
       return Err(ProtoError::Transport("read_exact timed out"))
@@ -700,12 +784,28 @@ pub fn StreamConn::read_exact(
         ),
       )
     }
+    let need = count - collected
+    let cur_avail = self.rbuf.length() - self.rpos
+    if cur_avail <= need {
+      chunks.push(self.rbuf.slice(self.rpos, self.rbuf.length()))
+      collected = collected + cur_avail
+      self.rbuf = Bytes::new(0)
+      self.rpos = 0
+    } else {
+      chunks.push(self.rbuf.slice(self.rpos, self.rpos + need))
+      collected = collected + need
+      self.rpos = self.rpos + need
+    }
   }
-  let out = self.rbuf.slice(self.rpos, self.rpos + count)
-  self.rpos = self.rpos + count
-  if self.rpos >= self.rbuf.length() {
-    self.rbuf = Bytes::new(0)
-    self.rpos = 0
+  let out = Bytes::new(count)
+  let mut off = 0
+  for chunk in chunks {
+    let mut i = 0
+    while i < chunk.length() {
+      out[off + i] = chunk[i]
+      i = i + 1
+    }
+    off = off + chunk.length()
   }
   Ok(out)
 }
@@ -731,16 +831,19 @@ pub fn StreamConn::close(self : StreamConn) -> Unit {
 }
 
 ///| Executes an HTTP/HTTPS request using `pion-packages/http_client` over `pion-native/tcp` + `tls13`.
+///| Enforces HTTPS (allowing `http://` only for loopback) and disables automatic redirects (`max_redirects: 0`).
 pub fn http_execute(
   req : http_client::ClientRequest,
   timeout_ms : Int,
   tls_opts : TlsOptions,
 ) -> Result[http_client::ClientResponse, ProtoError] {
+  let _ = validate_http_endpoint(req.url)?
   let effective_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS }
   let base_cfg = http_client::PoolConfig::default()
   let cfg = http_client::PoolConfig::{
     ..base_cfg,
     max_retries: 0,
+    max_redirects: 0,
     request_timeout_ms: effective_timeout.to_int64(),
   }
   let client = http_client::HttpClient::new(cfg)
@@ -1130,11 +1233,14 @@ pub fn generate_message_id(draft_id : String, from_email : String) -> String {
   "<" + clean_id + "." + monotonic_ms().to_string() + "@" + domain + ">"
 }
 
-///| Builds an RFC 5322 MIME byte message from a `DraftPayload` using `pion-packages/email`.
+///| Builds a standards-compliant RFC 5322 MIME byte message (with `Date`, `Message-ID`,
+///| `In-Reply-To`/`References`, and <= 76-col base64 UTF-8 body ensuring <= 998-byte lines)
+///| shared across Gmail REST, Microsoft Graph MIME `sendMail`, and SMTP submission.
 pub fn build_draft_mime(
   from : mail_core::Address,
   draft : mail_core::DraftPayload,
   message_id : String,
+  now_unix_secs : Int64,
 ) -> Result[Bytes, ProtoError] {
   let from_mb = match email::Mailbox::new(from.name, from.email) {
     Ok(m) => m
@@ -1145,6 +1251,11 @@ pub fn build_draft_mime(
   .subject(draft.subject)
   .message_id(message_id)
   .text_body(draft.body_text)
+  let ts = if now_unix_secs > 0L { now_unix_secs } else { 0L }
+  match email::EmailDate::from_timestamp(ts, 0) {
+    Ok(d) => bld = bld.date(d)
+    Err(_) => ()
+  }
   for r in draft.to {
     let mb = match email::Mailbox::new(r.name, r.email) {
       Ok(m) => m

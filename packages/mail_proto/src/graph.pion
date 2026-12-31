@@ -1,6 +1,7 @@
 ///| Microsoft Graph Mail API v1.0 client (Outlook.com personal & Microsoft 365 enterprise):
 ///| delta sync with `@odata.nextLink` / `@odata.deltaLink` / `@removed`, move, PATCH, and sendMail.
 
+import "base64"
 import "http_client"
 import "json"
 import "mail_core"
@@ -26,10 +27,10 @@ pub fn GraphConfig::new(
   account_id : String,
   account_email : String,
   access_token : String,
+  tls : TlsOptions,
   account_name~ : String = "",
   base_url~ : String = GRAPH_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
-  tls~ : TlsOptions = TlsOptions::default(),
 ) -> GraphConfig {
   GraphConfig::{
     account_id,
@@ -52,14 +53,53 @@ pub fn GraphProvider::new(config : GraphConfig) -> GraphProvider {
   GraphProvider::{ config }
 }
 
-fn graph_resolve_url(base_url : String, target : String) -> String {
-  if target.starts_with("http://") || target.starts_with("https://") {
-    target
-  } else if target.starts_with("/") {
-    base_url + target
-  } else {
-    base_url + "/" + target
+///| Resolves a Graph relative or absolute URL while strictly enforcing same-origin
+///| (`scheme`, `host`, and effective `port` must match `base_url`) to prevent Bearer token leaks.
+pub fn graph_resolve_url(base_url : String, target : String) -> Result[String, ProtoError] {
+  let base_parsed = validate_http_endpoint(base_url)?
+  let t = target.trim()
+  if t.starts_with("//") {
+    return Err(ProtoError::InvalidInput("protocol-relative Graph URL rejected: " + target))
   }
+  if t.starts_with("http://") || t.starts_with("https://") {
+    let target_parsed = validate_http_endpoint(t)?
+    let base_host = strs::to_ascii_lower(base_parsed.host_str().unwrap_or(""))
+    let target_host = strs::to_ascii_lower(target_parsed.host_str().unwrap_or(""))
+    let base_port = base_parsed.port_or_known_default().unwrap_or(0)
+    let target_port = target_parsed.port_or_known_default().unwrap_or(0)
+    if target_parsed.scheme() != base_parsed.scheme() ||
+    target_host != base_host || target_port != base_port {
+      return Err(
+        ProtoError::InvalidInput(
+          "Graph URL origin mismatch (refusing to forward Bearer token): " + target,
+        ),
+      )
+    }
+    return Ok(t)
+  }
+  let full = if t.starts_with("/") { base_url + t } else { base_url + "/" + t }
+  let _ = validate_http_endpoint(full)?
+  Ok(full)
+}
+
+fn GraphProvider::graph_request_with_ct(
+  self : GraphProvider,
+  method : String,
+  target_url : String,
+  body : Bytes,
+  content_type : String,
+) -> Result[http_client::ClientResponse, ProtoError] {
+  let full_url = graph_resolve_url(self.config.base_url, target_url)?
+  let headers : Array[http_client::Header] = [
+    http_client::Header::new("Authorization", "Bearer " + self.config.access_token),
+    http_client::Header::new("Accept", "application/json"),
+    http_client::Header::new("Prefer", "IdType=\"ImmutableId\""),
+  ]
+  if content_type != "" {
+    headers.push(http_client::Header::new("Content-Type", content_type))
+  }
+  let req = http_client::ClientRequest::new(method, full_url, headers, body)
+  http_execute(req, self.config.timeout_ms, self.config.tls)
 }
 
 fn GraphProvider::graph_request(
@@ -68,16 +108,12 @@ fn GraphProvider::graph_request(
   target_url : String,
   body : String,
 ) -> Result[http_client::ClientResponse, ProtoError] {
-  let full_url = graph_resolve_url(self.config.base_url, target_url)
-  let headers : Array[http_client::Header] = [
-    http_client::Header::new("Authorization", "Bearer " + self.config.access_token),
-    http_client::Header::new("Accept", "application/json"),
-  ]
-  if body.length() > 0 || method == "POST" || method == "PATCH" {
-    headers.push(http_client::Header::new("Content-Type", "application/json"))
+  let ct = if body.length() > 0 || method == "POST" || method == "PATCH" {
+    "application/json"
+  } else {
+    ""
   }
-  let req = http_client::ClientRequest::new(method, full_url, headers, body.to_bytes())
-  http_execute(req, self.config.timeout_ms, self.config.tls)
+  self.graph_request_with_ct(method, target_url, body.to_bytes(), ct)
 }
 
 fn graph_parse_recipient(obj : json::JsonValue) -> Option[mail_core::Address] {
@@ -312,8 +348,15 @@ fn graph_parse_message_json(
   })
 }
 
+let GRAPH_DELTA_SELECT : String = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,internetMessageHeaders"
+
+fn graph_initial_delta_path(limit : Int) -> String {
+  "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
+}
+
 ///| Syncs Microsoft Graph inbox messages via `/me/mailFolders/inbox/messages/delta`,
-///| following `@odata.nextLink` pagination until `@odata.deltaLink` or `max_results` is reached,
+///| enforcing same-origin `@odata.nextLink` pagination, handling HTTP `410 Gone` via automatic
+///| full reset (`full_reset = true`), preserving pending `@odata.nextLink` if the page cap is hit,
 ///| and recording `@removed` entries in `deleted_ids`.
 pub fn GraphProvider::sync_delta(
   self : GraphProvider,
@@ -321,24 +364,39 @@ pub fn GraphProvider::sync_delta(
   max_results : Int,
 ) -> Result[SyncBatch, ProtoError] {
   let limit = if max_results > 0 { max_results } else { 50 }
+  let initial_path = graph_initial_delta_path(limit)
   let mut next_url = match cursor {
     Some(mail_core::SyncCursor::GraphDelta(link)) =>
     if link.trim() != "" {
       link.trim()
     } else {
-      "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string()
+      initial_path
     }
-    _ => "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string()
+    _ => initial_path
   }
-  let messages : Array[mail_core::Message] = []
-  let deleted_ids : Array[String] = []
+  let mut messages : Array[mail_core::Message] = []
+  let mut deleted_ids : Array[String] = []
   let mut final_cursor : Option[mail_core::SyncCursor] = None
   let mut has_more = false
+  let mut full_reset = false
+  let mut did_reset = false
   let max_pages = 64
   let mut page = 0
   while page < max_pages {
     page = page + 1
     let resp = self.graph_request("GET", next_url, "")?
+    if resp.status == 410 && !did_reset {
+      // Delta token expired (410 Gone) -> restart full sync and signal `full_reset = true`.
+      did_reset = true
+      full_reset = true
+      messages = []
+      deleted_ids = []
+      final_cursor = None
+      has_more = false
+      next_url = initial_path
+      page = 0
+      continue
+    }
     if resp.status < 200 || resp.status >= 300 {
       return Err(ProtoError::Http(resp.status, resp.body.to_string()))
     }
@@ -380,7 +438,9 @@ pub fn GraphProvider::sync_delta(
     match odata_next {
       Some(nl) =>
       if nl != "" {
-        if messages.length() >= limit {
+        // Validate nextLink origin immediately so malicious links cannot even be saved as cursor.
+        let _ = graph_resolve_url(self.config.base_url, nl)?
+        if messages.length() >= limit || page >= max_pages {
           final_cursor = Some(mail_core::SyncCursor::GraphDelta(nl))
           has_more = true
           break
@@ -391,7 +451,11 @@ pub fn GraphProvider::sync_delta(
       None => ()
     }
     match odata_delta {
-      Some(dl) => if dl != "" { final_cursor = Some(mail_core::SyncCursor::GraphDelta(dl)) }
+      Some(dl) =>
+      if dl != "" {
+        let _ = graph_resolve_url(self.config.base_url, dl)?
+        final_cursor = Some(mail_core::SyncCursor::GraphDelta(dl))
+      }
       None => ()
     }
     has_more = false
@@ -402,6 +466,7 @@ pub fn GraphProvider::sync_delta(
     deleted_ids,
     next_cursor: final_cursor,
     has_more,
+    full_reset,
   })
 }
 
@@ -486,72 +551,18 @@ pub fn GraphProvider::set_starred(
   Ok(())
 }
 
-fn graph_recipient_json(addr : mail_core::Address) -> json::JsonValue {
-  let fields : Array[json::JsonField] = [
-    json::field("address", json::JsonValue::JStr(addr.email)),
-  ]
-  if addr.name.trim() != "" {
-    fields.push(json::field("name", json::JsonValue::JStr(addr.name)))
-  }
-  json::JsonValue::JObj([json::field("emailAddress", json::JsonValue::JObj(fields))])
-}
-
-///| Sends an outgoing draft via `POST /me/sendMail` (including recipients, Cc, and reply headers).
+///| Sends an outgoing draft via Graph's official MIME `POST /me/sendMail` (`Content-Type: text/plain`
+///| with base64-encoded RFC 5322 message), preserving standard `In-Reply-To`, `References`, `Date`,
+///| and `Message-ID` headers without hitting Graph JSON's `x-` header restriction.
 pub fn GraphProvider::send_message(
   self : GraphProvider,
   draft : mail_core::DraftPayload,
 ) -> Result[SendResult, ProtoError] {
   let message_id = generate_message_id(draft.draft_id, self.config.account_email)
-  let to_arr : Array[json::JsonValue] = []
-  for r in draft.to {
-    to_arr.push(graph_recipient_json(r))
-  }
-  let cc_arr : Array[json::JsonValue] = []
-  for r in draft.cc {
-    cc_arr.push(graph_recipient_json(r))
-  }
-  let msg_fields : Array[json::JsonField] = [
-    json::field("subject", json::JsonValue::JStr(draft.subject)),
-    json::field(
-      "body",
-      json::JsonValue::JObj([
-        json::field("contentType", json::JsonValue::JStr("Text")),
-        json::field("content", json::JsonValue::JStr(draft.body_text)),
-      ]),
-    ),
-    json::field("toRecipients", json::JsonValue::JArr(to_arr)),
-  ]
-  if !cc_arr.is_empty() {
-    msg_fields.push(json::field("ccRecipients", json::JsonValue::JArr(cc_arr)))
-  }
-  match draft.in_reply_to {
-    Some(parent) =>
-    if parent.trim() != "" {
-      msg_fields.push(
-        json::field(
-          "internetMessageHeaders",
-          json::JsonValue::JArr([
-            json::JsonValue::JObj([
-              json::field("name", json::JsonValue::JStr("In-Reply-To")),
-              json::field("value", json::JsonValue::JStr(parent.trim())),
-            ]),
-            json::JsonValue::JObj([
-              json::field("name", json::JsonValue::JStr("References")),
-              json::field("value", json::JsonValue::JStr(parent.trim())),
-            ]),
-          ]),
-        ),
-      )
-    }
-    None => ()
-  }
-  let body = json::stringify(
-    json::JsonValue::JObj([
-      json::field("message", json::JsonValue::JObj(msg_fields)),
-      json::field("saveToSentItems", json::JsonValue::JBool(true)),
-    ]),
-  )
-  let resp = self.graph_request("POST", "/me/sendMail", body)?
+  let from = mail_core::Address::new(self.config.account_name, self.config.account_email)
+  let raw_mime = build_draft_mime(from, draft, message_id, self.config.tls.now_unix_secs())?
+  let b64_mime = base64::encode(raw_mime)
+  let resp = self.graph_request_with_ct("POST", "/me/sendMail", b64_mime.to_bytes(), "text/plain")?
   if resp.status < 200 || resp.status >= 300 {
     return Err(ProtoError::Http(resp.status, resp.body.to_string()))
   }

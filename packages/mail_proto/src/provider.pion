@@ -13,6 +13,7 @@ pub enum ProtoError {
   Parse(String)
   Keyring(String)
   InvalidConfig(String)
+  InvalidInput(String)
 }
 
 ///|
@@ -27,6 +28,7 @@ pub fn ProtoError::to_string(self : ProtoError) -> String {
     Parse(msg) => "parse: " + msg
     Keyring(msg) => "keyring: " + msg
     InvalidConfig(msg) => "invalid config: " + msg
+    InvalidInput(msg) => "invalid input: " + msg
   }
 }
 
@@ -37,14 +39,16 @@ pub struct SyncBatch {
   pub deleted_ids : Array[String]
   pub next_cursor : Option[mail_core::SyncCursor]
   pub has_more : Bool
+  pub full_reset : Bool
 }
 
 ///|
 pub fn SyncBatch::empty(
   next_cursor : Option[mail_core::SyncCursor],
   has_more : Bool,
+  full_reset~ : Bool = false,
 ) -> SyncBatch {
-  SyncBatch::{ messages: [], deleted_ids: [], next_cursor, has_more }
+  SyncBatch::{ messages: [], deleted_ids: [], next_cursor, has_more, full_reset }
 }
 
 ///| Result of submitting an outgoing draft to a remote mail provider.

@@ -28,10 +28,10 @@ pub fn GmailConfig::new(
   account_id : String,
   account_email : String,
   access_token : String,
+  tls : TlsOptions,
   account_name~ : String = "",
   base_url~ : String = GMAIL_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
-  tls~ : TlsOptions = TlsOptions::default(),
 ) -> GmailConfig {
   GmailConfig::{
     account_id,
@@ -42,6 +42,22 @@ pub fn GmailConfig::new(
     timeout_ms,
     tls,
   }
+}
+
+fn validate_gmail_remote_id(remote_id : String) -> Result[String, ProtoError] {
+  let id = remote_id.trim()
+  if id == "" || id == "." || id == ".." {
+    return Err(ProtoError::InvalidInput("invalid gmail message id: " + remote_id))
+  }
+  let mut i = 0
+  while i < id.length() {
+    let c = id.code_unit_at(i)
+    if c == 47 || c == 92 || c == 13 || c == 10 || c == 0 {
+      return Err(ProtoError::InvalidInput("forbidden character in gmail message id: " + remote_id))
+    }
+    i = i + 1
+  }
+  Ok(id)
 }
 
 ///| Gmail REST API v1 client implementing the `MailProvider` contract.
@@ -61,6 +77,7 @@ fn GmailProvider::gmail_request(
   body : String,
 ) -> Result[http_client::ClientResponse, ProtoError] {
   let full_url = self.config.base_url + path
+  let _ = validate_http_endpoint(full_url)?
   let headers : Array[http_client::Header] = [
     http_client::Header::new("Authorization", "Bearer " + self.config.access_token),
     http_client::Header::new("Accept", "application/json"),
@@ -378,7 +395,8 @@ fn GmailProvider::gmail_fetch_message(
   self : GmailProvider,
   remote_id : String,
 ) -> Result[Option[(mail_core::Message, Option[String])], ProtoError] {
-  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(remote_id, url::EncodeSet::Component) + "?format=full"
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "?format=full"
   let resp = self.gmail_request("GET", path, "")?
   if resp.status == 404 {
     return Ok(None)
@@ -393,55 +411,101 @@ fn GmailProvider::gmail_fetch_message(
   Ok(Some(parse_gmail_message_json(self.config.account_id, doc)?))
 }
 
-fn GmailProvider::gmail_full_sync(self : GmailProvider, max_results : Int) -> Result[SyncBatch, ProtoError] {
+let GMAIL_MAX_PAGES : Int = 64
+
+fn GmailProvider::gmail_full_sync(
+  self : GmailProvider,
+  max_results : Int,
+  full_reset : Bool,
+) -> Result[SyncBatch, ProtoError] {
   let limit = if max_results > 0 { max_results } else { 50 }
-  let path = "/gmail/v1/users/me/messages?maxResults=" + limit.to_string()
-  let resp = self.gmail_request("GET", path, "")?
-  if resp.status < 200 || resp.status >= 300 {
-    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
-  }
-  let doc = match json::parse(resp.body.to_string()) {
-    Ok(v) => v
-    Err(e) => return Err(ProtoError::Parse("invalid gmail messages list JSON: " + e))
-  }
-  let has_more = match json::obj_get(doc, "nextPageToken") {
-    Some(v) => json::as_str(v).unwrap_or("") != ""
-    None => false
-  }
-  let mut best_hid : Option[String] = match json::obj_get(doc, "historyId") {
-    Some(v) => json::as_str(v)
-    None => None
-  }
   let messages : Array[mail_core::Message] = []
-  match json::obj_get(doc, "messages") {
-    Some(mv) =>
-    match json::as_arr(mv) {
-      Some(items) => {
-        for item in items {
-          let mid = match json::obj_get(item, "id") {
-            Some(v) => json::as_str(v).unwrap_or("")
-            None => ""
-          }
-          if mid != "" {
-            match self.gmail_fetch_message(mid)? {
-              Some((msg, hid)) => {
-                messages.push(msg)
-                best_hid = gmail_max_history_id(best_hid, hid)
+  let mut best_hid : Option[String] = None
+  let mut page_token : Option[String] = None
+  let mut has_more = false
+  let mut page = 0
+  while page < GMAIL_MAX_PAGES && messages.length() < limit {
+    page = page + 1
+    let rem = limit - messages.length()
+    let qp = url::QueryParams::new()
+    qp.append("maxResults", rem.to_string())
+    match page_token {
+      Some(tok) => qp.append("pageToken", tok)
+      None => ()
+    }
+    let path = "/gmail/v1/users/me/messages?" + qp.to_string()
+    let resp = self.gmail_request("GET", path, "")?
+    if resp.status < 200 || resp.status >= 300 {
+      return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+    }
+    let doc = match json::parse(resp.body.to_string()) {
+      Ok(v) => v
+      Err(e) => return Err(ProtoError::Parse("invalid gmail messages list JSON: " + e))
+    }
+    match json::obj_get(doc, "historyId") {
+      Some(v) => best_hid = gmail_max_history_id(best_hid, json::as_str(v))
+      None => ()
+    }
+    let mut skipped_due_to_limit = false
+    match json::obj_get(doc, "messages") {
+      Some(mv) =>
+      match json::as_arr(mv) {
+        Some(items) => {
+          for item in items {
+            if messages.length() >= limit {
+              skipped_due_to_limit = true
+              break
+            }
+            let mid = match json::obj_get(item, "id") {
+              Some(v) => json::as_str(v).unwrap_or("")
+              None => ""
+            }
+            if mid != "" {
+              match self.gmail_fetch_message(mid)? {
+                Some((msg, hid)) => {
+                  messages.push(msg)
+                  best_hid = gmail_max_history_id(best_hid, hid)
+                }
+                None => ()
               }
-              None => ()
             }
           }
         }
+        None => ()
       }
       None => ()
     }
-    None => ()
+    let next_tok = match json::obj_get(doc, "nextPageToken") {
+      Some(v) =>
+      match json::as_str(v) {
+        Some(s) => if s.trim() != "" { Some(s.trim()) } else { None }
+        None => None
+      }
+      None => None
+    }
+    if skipped_due_to_limit {
+      has_more = true
+      break
+    }
+    match next_tok {
+      Some(nt) => {
+        if messages.length() >= limit || page >= GMAIL_MAX_PAGES {
+          has_more = true
+          break
+        }
+        page_token = Some(nt)
+      }
+      None => {
+        has_more = false
+        break
+      }
+    }
   }
   let next_cursor = match best_hid {
     Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
     None => None
   }
-  Ok(SyncBatch::{ messages, deleted_ids: [], next_cursor, has_more })
+  Ok(SyncBatch::{ messages, deleted_ids: [], next_cursor, has_more, full_reset })
 }
 
 fn collect_history_msg_ids(
@@ -480,7 +544,8 @@ fn collect_history_msg_ids(
 }
 
 ///| Syncs Gmail messages from `cursor` (`None` -> full initial sync; `GmailHistory` -> incremental
-///| history sync with automatic full-sync fallback when Gmail returns `404` for an expired historyId).
+///| history sync draining all `nextPageToken` pages before advancing `historyId`, and automatically
+///| falling back to full resync with `full_reset = true` on HTTP `404` expired historyId).
 pub fn GmailProvider::sync_delta(
   self : GmailProvider,
   cursor : Option[mail_core::SyncCursor],
@@ -491,54 +556,83 @@ pub fn GmailProvider::sync_delta(
     if h.trim() != "" {
       h.trim()
     } else {
-      return self.gmail_full_sync(max_results)
+      return self.gmail_full_sync(max_results, false)
     }
-    _ => return self.gmail_full_sync(max_results)
+    _ => return self.gmail_full_sync(max_results, false)
   }
   let limit = if max_results > 0 { max_results } else { 50 }
-  let qp = url::QueryParams::new()
-  qp.append("startHistoryId", start_hid)
-  qp.append("maxResults", limit.to_string())
-  let path = "/gmail/v1/users/me/history?" + qp.to_string()
-  let resp = self.gmail_request("GET", path, "")?
-  if resp.status == 404 {
-    // Expired historyId -> safely fall back to full resync.
-    return self.gmail_full_sync(max_results)
-  }
-  if resp.status < 200 || resp.status >= 300 {
-    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
-  }
-  let doc = match json::parse(resp.body.to_string()) {
-    Ok(v) => v
-    Err(e) => return Err(ProtoError::Parse("invalid gmail history JSON: " + e))
-  }
   let mut best_hid : Option[String] = Some(start_hid)
-  match json::obj_get(doc, "historyId") {
-    Some(v) => best_hid = gmail_max_history_id(best_hid, json::as_str(v))
-    None => ()
-  }
-  let has_more = match json::obj_get(doc, "nextPageToken") {
-    Some(v) => json::as_str(v).unwrap_or("") != ""
-    None => false
-  }
   let changed_ids : Array[String] = []
   let changed_seen : Map[String, Bool] = Map::new()
   let deleted_ids : Array[String] = []
   let deleted_seen : Map[String, Bool] = Map::new()
-  match json::obj_get(doc, "history") {
-    Some(hv) =>
-    match json::as_arr(hv) {
-      Some(entries) => {
-        for entry in entries {
-          collect_history_msg_ids(entry, "messagesAdded", changed_ids, changed_seen)
-          collect_history_msg_ids(entry, "labelsAdded", changed_ids, changed_seen)
-          collect_history_msg_ids(entry, "labelsRemoved", changed_ids, changed_seen)
-          collect_history_msg_ids(entry, "messagesDeleted", deleted_ids, deleted_seen)
+  let mut page_token : Option[String] = None
+  let mut completed_all_pages = false
+  let mut page = 0
+  while page < GMAIL_MAX_PAGES {
+    page = page + 1
+    let qp = url::QueryParams::new()
+    qp.append("startHistoryId", start_hid)
+    qp.append("maxResults", limit.to_string())
+    match page_token {
+      Some(tok) => qp.append("pageToken", tok)
+      None => ()
+    }
+    let path = "/gmail/v1/users/me/history?" + qp.to_string()
+    let resp = self.gmail_request("GET", path, "")?
+    if resp.status == 404 {
+      // Expired historyId -> safely fall back to full resync and signal `full_reset = true`.
+      return self.gmail_full_sync(max_results, true)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+    }
+    let doc = match json::parse(resp.body.to_string()) {
+      Ok(v) => v
+      Err(e) => return Err(ProtoError::Parse("invalid gmail history JSON: " + e))
+    }
+    match json::obj_get(doc, "historyId") {
+      Some(v) => best_hid = gmail_max_history_id(best_hid, json::as_str(v))
+      None => ()
+    }
+    match json::obj_get(doc, "history") {
+      Some(hv) =>
+      match json::as_arr(hv) {
+        Some(entries) => {
+          for entry in entries {
+            collect_history_msg_ids(entry, "messagesAdded", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "labelsAdded", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "labelsRemoved", changed_ids, changed_seen)
+            collect_history_msg_ids(entry, "messagesDeleted", deleted_ids, deleted_seen)
+          }
         }
+        None => ()
       }
       None => ()
     }
-    None => ()
+    let next_tok = match json::obj_get(doc, "nextPageToken") {
+      Some(v) =>
+      match json::as_str(v) {
+        Some(s) => if s.trim() != "" { Some(s.trim()) } else { None }
+        None => None
+      }
+      None => None
+    }
+    match next_tok {
+      Some(nt) => page_token = Some(nt)
+      None => {
+        completed_all_pages = true
+        break
+      }
+    }
+  }
+  if !completed_all_pages {
+    return Err(
+      ProtoError::Protocol(
+        "gmail history pagination exceeded " + GMAIL_MAX_PAGES.to_string() +
+        " pages; refusing to advance historyId prematurely",
+      ),
+    )
   }
   let messages : Array[mail_core::Message] = []
   for mid in changed_ids {
@@ -557,7 +651,7 @@ pub fn GmailProvider::sync_delta(
     Some(h) => Some(mail_core::SyncCursor::GmailHistory(h))
     None => None
   }
-  Ok(SyncBatch::{ messages, deleted_ids, next_cursor, has_more })
+  Ok(SyncBatch::{ messages, deleted_ids, next_cursor, has_more: false, full_reset: false })
 }
 
 fn GmailProvider::gmail_modify_labels(
@@ -566,6 +660,7 @@ fn GmailProvider::gmail_modify_labels(
   add_labels : Array[String],
   remove_labels : Array[String],
 ) -> Result[Unit, ProtoError] {
+  let safe_id = validate_gmail_remote_id(remote_id)?
   let fields : Array[json::JsonField] = []
   if !add_labels.is_empty() {
     let arr : Array[json::JsonValue] = []
@@ -582,7 +677,7 @@ fn GmailProvider::gmail_modify_labels(
     fields.push(json::field("removeLabelIds", json::JsonValue::JArr(arr)))
   }
   let body = json::stringify(json::JsonValue::JObj(fields))
-  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(remote_id, url::EncodeSet::Component) + "/modify"
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "/modify"
   let resp = self.gmail_request("POST", path, body)?
   if resp.status == 404 {
     return Err(ProtoError::NotFound("gmail message not found: " + remote_id))
@@ -606,7 +701,8 @@ pub fn GmailProvider::trash_message(
   self : GmailProvider,
   remote_id : String,
 ) -> Result[Unit, ProtoError] {
-  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(remote_id, url::EncodeSet::Component) + "/trash"
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "/trash"
   let resp = self.gmail_request("POST", path, "{}")?
   if resp.status == 404 {
     return Err(ProtoError::NotFound("gmail message not found: " + remote_id))
@@ -651,7 +747,7 @@ pub fn GmailProvider::send_message(
 ) -> Result[SendResult, ProtoError] {
   let message_id = generate_message_id(draft.draft_id, self.config.account_email)
   let from = mail_core::Address::new(self.config.account_name, self.config.account_email)
-  let raw_mime = build_draft_mime(from, draft, message_id)?
+  let raw_mime = build_draft_mime(from, draft, message_id, self.config.tls.now_unix_secs())?
   let raw_b64 = base64::url_encode_no_pad(raw_mime)
   let payload = json::stringify(
     json::JsonValue::JObj([json::field("raw", json::JsonValue::JStr(raw_b64))]),
