@@ -1142,3 +1142,100 @@ test "multi-account isolation: identical message ids, active_messages, undo_log,
 
   let _ = store.close()
 }
+
+test "single-account view with explicit account: search loads matching cross-account active_messages and blocks third account" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-imap-1", "IMAP 1", "one@example.com", .Imap, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-imap-2", "IMAP 2", "two@example.org", .Imap, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-imap-3", "IMAP 3", "three@example.net", .Imap, None),
+  )
+  let m1 = sample_msg(
+    "m1",
+    "acc-imap-1",
+    .Inbox,
+    "<a1@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "one@example.com",
+    "First",
+    "Body 1",
+    1000L,
+    true,
+    [],
+    None,
+  )
+  let m2 = sample_msg(
+    "m2",
+    "acc-imap-2",
+    .Inbox,
+    "<a2@example.org>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "two@example.org",
+    "Second",
+    "Body 2",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let m3 = sample_msg(
+    "m3",
+    "acc-imap-3",
+    .Inbox,
+    "<a3@example.net>",
+    None,
+    [],
+    "Sam",
+    "sam@example.net",
+    "three@example.net",
+    "Third",
+    "Body 3",
+    3000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([m1, m2, m3])
+
+  let acc2_tid = "acc-imap-2:a2@example.org"
+  let acc3_tid = "acc-imap-3:a3@example.net"
+
+  // In single-account view (acc-imap-1), searching `account:acc-imap-2` and selecting acc2_tid returns acc2 messages.
+  let hit_snap = match
+  store.query_snapshot(Some("acc-imap-1"), .Inbox, "account:acc-imap-2", Some(acc2_tid), 4000L) {
+    Ok(s) => s
+    Err(e) => panic("hit_snap failed: " + e.message())
+  }
+  assert(hit_snap.threads.length() == 1)
+  assert(hit_snap.active_messages.length() == 1)
+  assert(hit_snap.active_messages[0].account_id == "acc-imap-2")
+
+  // Passing an unauthorized third account's thread_id returns empty active_messages.
+  let blocked_snap = match
+  store.query_snapshot(Some("acc-imap-1"), .Inbox, "account:acc-imap-2", Some(acc3_tid), 4000L) {
+    Ok(s) => s
+    Err(e) => panic("blocked_snap failed: " + e.message())
+  }
+  assert(blocked_snap.active_messages.is_empty())
+
+  // Duplicate IDs passed to delete_messages return deduplicated count.
+  match store.delete_messages(["m1", "m1"], account_id=Some("acc-imap-1")) {
+    Ok(n) => assert(n == 1)
+    Err(e) => panic("dedup delete_messages failed: " + e.message())
+  }
+
+  let _ = store.close()
+}

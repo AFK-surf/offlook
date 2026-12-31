@@ -1222,6 +1222,7 @@ pub fn MailStore::delete_messages(
   self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[Array[(String, String)], StoreError] {
       let removed : Array[(String, String)] = []
+      let seen_removed : Map[String, Bool] = Map::new()
       let affected_accounts : Array[String] = []
       let seen_acc : Map[String, Bool] = Map::new()
       let find_sql = match account_id {
@@ -1256,7 +1257,11 @@ pub fn MailStore::delete_messages(
             Ok(sqlite::StepResult::Row) =>
             match (q.column_text(0), q.column_text(1)) {
               (Ok(aid), Ok(found_id)) => {
-                removed.push((aid, found_id))
+                let rkey = msg_composite_key(aid, found_id)
+                if !seen_removed.contains(rkey) {
+                  seen_removed.set(rkey, true)
+                  removed.push((aid, found_id))
+                }
                 if !seen_acc.contains(aid) {
                   seen_acc.set(aid, true)
                   affected_accounts.push(aid)
@@ -2892,8 +2897,27 @@ pub fn MailStore::query_snapshot(
   }
   let active_messages = match selected_thread_id {
     Some(tid) =>
-    match load_thread_messages(self.db, tid, active_account_id) {
-      Ok(xs) => xs
+    match load_thread_messages(self.db, tid, scoped_account) {
+      Ok(xs) =>
+      if query.accounts.is_empty() {
+        xs
+      } else {
+        let acc_filter = mail_core::SearchQuery::{
+          from: [],
+          to: [],
+          accounts: query.accounts,
+          has_attachment: None,
+          is_unread: None,
+          terms: [],
+        }
+        let filtered : Array[mail_core::Message] = []
+        for m in xs {
+          if mail_core::matches_message(acc_filter, m) {
+            filtered.push(m)
+          }
+        }
+        filtered
+      }
       Err(e) => return Err(e)
     }
     None => []
