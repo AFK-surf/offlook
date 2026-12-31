@@ -1,8 +1,8 @@
-///| Quote collapsing tests for Gmail, Outlook, blockquote, English/Chinese headers.
+///| Quote collapsing tests for Gmail, Outlook, blockquote, bottom replies, and pure forwards.
 
 import "strs"
 
-test "quote collapses Gmail .gmail_quote block" {
+test "quote collapses Gmail .gmail_quote block without double-nesting" {
   let raw = "<div>Sounds good, see you tomorrow!</div>" +
   "<div class=\"gmail_quote\">" +
   "<div class=\"gmail_attr\">On Tue, Dec 30, 2026 at 9:00 AM Alex &lt;alex@example.com&gt; wrote:</div>" +
@@ -14,12 +14,9 @@ test "quote collapses Gmail .gmail_quote block" {
     strs::index_of_from(res.html, "<details class=\"offlook-quote\"><summary>显示引用内容</summary>", 0) >= 0,
     true,
   )
-  assert_eq(strs::index_of_from(res.html, "Sounds good, see you tomorrow!", 0) >= 0, true)
-  // Top-level reply stays outside `<details>`.
-  let reply_idx = strs::index_of_from(res.html, "Sounds good", 0)
+  let reply_idx = strs::index_of_from(res.html, "Sounds good, see you tomorrow!", 0)
   let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
-  assert_eq(reply_idx < details_idx, true)
-  // Should not double-nest `<details>` for inner `<blockquote>`.
+  assert_eq(reply_idx >= 0 && reply_idx < details_idx, true)
   assert_eq(strs::count(res.html, "<details class=\"offlook-quote\">"), 1)
 }
 
@@ -31,12 +28,13 @@ test "quote collapses Outlook #divRplyFwdMsg and #appendonsend with trailing sib
   let res = sanitize_email_html(raw, false)
   assert_eq(res.has_collapsed_quote, true)
   assert_eq(strs::count(res.html, "<details class=\"offlook-quote\">"), 1)
+  let reply_idx = strs::index_of_from(res.html, "Approved.", 0)
   let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
   let orig_idx = strs::index_of_from(res.html, "Original request details here.", 0)
-  assert_eq(details_idx >= 0 && orig_idx > details_idx, true)
+  assert_eq(reply_idx >= 0 && reply_idx < details_idx && details_idx < orig_idx, true)
 }
 
-test "quote collapses Chinese reply boundary header and trailing content" {
+test "quote collapses Chinese reply boundary header and keeps top reply outside" {
   let raw = "<p>收到，下午发给你。</p>" +
   "<p>在 2026年12月30日 14:20，林晨 &lt;lin@example.com&gt; 写道：</p>" +
   "<p>麻烦把季度汇总发我一份。</p>"
@@ -49,16 +47,54 @@ test "quote collapses Chinese reply boundary header and trailing content" {
   assert_eq(reply_idx >= 0 && reply_idx < details_idx && details_idx < old_idx, true)
 }
 
-test "quote collapses -----Original Message----- divider" {
+test "quote collapses -----Original Message----- divider and keeps Thanks! outside" {
   let raw = "<p>Thanks!</p><div>-----Original Message-----</div><p>Old thread body</p>"
   let res = sanitize_email_html(raw, false)
   assert_eq(res.has_collapsed_quote, true)
-  assert_eq(strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0) >= 0, true)
+  let thanks_idx = strs::index_of_from(res.html, "Thanks!", 0)
+  let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
+  let old_idx = strs::index_of_from(res.html, "Old thread body", 0)
+  assert_eq(thanks_idx >= 0 && thanks_idx < details_idx && details_idx < old_idx, true)
 }
 
-test "quote leaves emails without quotes uncollapsed" {
-  let raw = "<p>Just a short note with no history.</p>"
+test "quote preserves bottom reply after quoted blockquote" {
+  let raw = "<p>On Tue, Dec 30, 2026 Alex &lt;alex@example.com&gt; wrote:</p>" +
+  "<blockquote>Can we ship Friday?</blockquote>" +
+  "<p>Yes, Friday works great for me.</p>"
   let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, true)
+  let close_details = strs::index_of_from(res.html, "</details>", 0)
+  let bottom_reply = strs::index_of_from(res.html, "Yes, Friday works great for me.", 0)
+  assert_eq(close_details >= 0 && bottom_reply > close_details, true)
+}
+
+test "quote does not collapse pure forwarded email, editorial blockquote, or prose On ... wrote:" {
+  let pure_fwd = "<div>---------- Forwarded message ---------</div><p>Important contract attached.</p>"
+  let fwd_res = sanitize_email_html(pure_fwd, false)
+  assert_eq(fwd_res.has_collapsed_quote, false)
+  assert_eq(strs::index_of_from(fwd_res.html, "<details", 0), -1)
+  assert_eq(strs::index_of_from(fwd_res.html, "Important contract attached.", 0) >= 0, true)
+
+  let newsletter = "<p>On Friday our CEO wrote:</p><blockquote>Simplicity wins every time.</blockquote>"
+  let nl_res = sanitize_email_html(newsletter, false)
+  assert_eq(nl_res.has_collapsed_quote, false)
+  assert_eq(strs::index_of_from(nl_res.html, "<details", 0), -1)
+}
+
+test "quote boundary check stays fast on deeply nested spans" {
+  let sb = StringBuilder::with_capacity(4096)
+  let mut i = 0
+  while i < 200 {
+    sb.write_string("<span>")
+    i = i + 1
+  }
+  sb.write_string("long newsletter paragraph content that exceeds the 320 byte quote header limit quickly ")
+  sb.write_string(strs::repeat("abcde ", 80))
+  let mut j = 0
+  while j < 200 {
+    sb.write_string("</span>")
+    j = j + 1
+  }
+  let res = sanitize_email_html(sb.to_string(), false)
   assert_eq(res.has_collapsed_quote, false)
-  assert_eq(strs::index_of_from(res.html, "<details", 0), -1)
 }

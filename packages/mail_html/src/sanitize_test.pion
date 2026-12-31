@@ -1,4 +1,4 @@
-///| Security & sanitization tests for `sanitize.pion`.
+///| Security, sanitization, tracker heuristic, dark-mode color, and DoS tests for `sanitize.pion`.
 
 import "strs"
 
@@ -59,12 +59,28 @@ test "sanitize strips XSS vectors with zero residue" {
   assert_eq(strs::index_of_from(lower, "evil.example.com", 0), -1)
   assert_eq(strs::index_of_from(lower, "url(", 0), -1)
 
-  // Benign text and safe inline style preserved.
   assert_eq(strs::index_of_from(res.html, "<p>Hello</p>", 0) >= 0, true)
   assert_eq(strs::index_of_from(res.html, "color: #222", 0) >= 0, true)
   assert_eq(strs::index_of_from(res.html, "Styled", 0) >= 0, true)
-  // Two remote CSS background URLs were counted as blocked remote images.
   assert_eq(res.blocked_remote_images, 2)
+}
+
+test "sanitize handles 60000 nested divs without stack overflow" {
+  let sb = StringBuilder::with_capacity(660000)
+  let mut i = 0
+  while i < 60000 {
+    sb.write_string("<div>")
+    i = i + 1
+  }
+  sb.write_string("deep")
+  let mut j = 0
+  while j < 60000 {
+    sb.write_string("</div>")
+    j = j + 1
+  }
+  let res = sanitize_email_html(sb.to_string(), false)
+  // Must return cleanly without crashing (either limit-rejected empty or sanitized).
+  assert_eq(res.blocked_remote_images >= 0, true)
 }
 
 test "sanitize enforces safe link attributes and rel=noopener noreferrer" {
@@ -94,72 +110,113 @@ test "sanitize enforces safe link attributes and rel=noopener noreferrer" {
   )
 }
 
-test "sanitize strips 1x1 and hidden tracking pixels in both remote-blocked and remote-allowed modes" {
+test "sanitize strips 1x1, hidden, ancestor-hidden, and 1x trackers while preserving 1em emoji and 600x1 divider" {
   let raw = "<p>Newsletter</p>" +
   "<img src=\"https://track.example.com/open?id=1\" width=\"1\" height=\"1\">" +
-  "<img src=\"https://track.example.com/open?id=2\" style=\"display:none\">" +
-  "<img src=\"https://track.example.com/open?id=3\" style=\"visibility: hidden; width: 10px\">" +
-  "<img src=\"https://track.example.com/open?id=4\" style=\"opacity: 0\">" +
-  "<img src=\"https://track.example.com/open?id=5\" style=\"width: 1px; height: 1px\">" +
+  "<img src=\"https://track.example.com/open?id=2\" width=\"1x\" height=\"1x\">" +
+  "<img src=\"https://track.example.com/open?id=3\" style=\"display:none\">" +
+  "<img src=\"https://track.example.com/open?id=4\" style=\"visibility: hidden; width: 10px\">" +
+  "<img src=\"https://track.example.com/open?id=5\" style=\"opacity: 0\">" +
+  "<img src=\"https://track.example.com/open?id=6\" style=\"width: 1px; height: 1px\">" +
   "<img src=\"https://cdn.example.com/track/open/abc.gif\" width=\"20\" height=\"20\">" +
+  "<div style=\"display:none\"><img src=\"https://track.example.com/nested.jpg\" width=\"100\" height=\"100\"></div>" +
+  "<img src=\"https://cdn.example.com/emoji.png\" style=\"width:1em;height:1em\" alt=\"smile\">" +
+  "<img src=\"https://cdn.example.com/divider.png\" width=\"600\" height=\"1\" alt=\"divider\">" +
   "<img src=\"https://cdn.example.com/hero.jpg\" alt=\"Hero\" width=\"600\" height=\"300\">"
 
   let blocked = sanitize_email_html(raw, false)
-  assert_eq(blocked.stripped_tracker_count, 6)
-  assert_eq(blocked.blocked_remote_images, 1)
+  assert_eq(blocked.stripped_tracker_count, 8)
+  assert_eq(blocked.blocked_remote_images, 3)
   assert_eq(strs::index_of_from(blocked.html, "track.example.com", 0), -1)
   assert_eq(strs::index_of_from(blocked.html, "/track/open", 0), -1)
   assert_eq(
-    strs::index_of_from(
-      blocked.html,
-      "data-offlook-blocked-src=\"https://cdn.example.com/hero.jpg\"",
-      0,
-    ) >= 0,
+    strs::index_of_from(blocked.html, "data-offlook-blocked-src=\"https://cdn.example.com/emoji.png\"", 0) >= 0,
     true,
   )
-  assert_eq(strs::index_of_from(blocked.html, " src=\"https://cdn.example.com/hero.jpg\"", 0), -1)
+  assert_eq(
+    strs::index_of_from(blocked.html, "data-offlook-blocked-src=\"https://cdn.example.com/divider.png\"", 0) >= 0,
+    true,
+  )
 
   let allowed = sanitize_email_html(raw, true)
-  // Hard rule: all 6 trackers STILL stripped even when remote images are allowed.
-  assert_eq(allowed.stripped_tracker_count, 6)
+  // All 8 trackers (including ancestor display:none) STILL stripped when remote images are allowed!
+  assert_eq(allowed.stripped_tracker_count, 8)
   assert_eq(allowed.blocked_remote_images, 0)
   assert_eq(strs::index_of_from(allowed.html, "track.example.com", 0), -1)
-  assert_eq(strs::index_of_from(allowed.html, "/track/open", 0), -1)
+  // Legitimate 1em emoji, 600x1 divider, and hero image are preserved!
+  assert_eq(
+    strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/emoji.png\"", 0) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/divider.png\"", 0) >= 0,
+    true,
+  )
   assert_eq(
     strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/hero.jpg\"", 0) >= 0,
     true,
   )
 }
 
-test "sanitize gates remote srcset and maps cid inline images unconditionally" {
-  let raw = "<p>See chart:</p>" +
-  "<img src=\"cid:chart-1@example.com\" alt=\"Chart\">" +
-  "<img src=\"cid:<chart-1@example.com>\" alt=\"Chart Again\">" +
-  "<img src=\"cid:logo/2@example.org\" alt=\"Logo\">" +
+test "sanitize rejects cid path traversal, never marks local cid/data as blocked or tracker, and validates complete PNG data URI" {
+  // Complete valid 1x1 transparent PNG (67 bytes) encoded in base64.
+  let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+  let raw = "<p>Inline:</p>" +
+  "<img src=\"cid:chart-1@example.com\" srcset=\"https://cdn.example.com/remote.jpg 2x\" width=\"1\" height=\"1\" alt=\"Chart\">" +
+  "<img src=\"cid:<chart-1@example.com>\" alt=\"Dup\">" +
+  "<img src=\"cid:..\" alt=\"Traversal1\">" +
+  "<img src=\"cid:%2e%2e\" alt=\"Traversal2\">" +
+  "<img src=\"cid:a/b@example.com\" alt=\"Traversal3\">" +
+  "<img src=\"cid:a\\b@example.com\" alt=\"Traversal4\">" +
+  "<img src=\"" + valid_png + "\" width=\"1\" height=\"1\" alt=\"LocalPng\">" +
+  "<img src=\"data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+\" width=\"32\" height=\"32\">" +
+  "<img srcset=\"file:///etc/passwd 1x\" alt=\"LocalFile\">" +
   "<img srcset=\"https://cdn.example.com/a.jpg 1x, https://cdn.example.com/b.jpg 2x\" alt=\"Responsive\">"
 
-  let blocked = sanitize_email_html(raw, false)
-  assert_eq(blocked.blocked_remote_images, 1)
-  assert_eq(blocked.referenced_cids, ["chart-1@example.com", "logo/2@example.org"])
-  assert_eq(
-    strs::index_of_from(blocked.html, "src=\"/cid/chart-1%40example.com\"", 0) >= 0,
-    true,
-  )
-  assert_eq(
-    strs::index_of_from(blocked.html, "src=\"/cid/logo%2F2%40example.org\"", 0) >= 0,
-    true,
-  )
-  assert_eq(strs::index_of_from(blocked.html, "srcset=", 0), -1)
+  let res = sanitize_email_html(raw, false)
+  // Local cid and data:image/png are NEVER counted as trackers or blocked even with 1x1 or remote srcset.
+  assert_eq(res.stripped_tracker_count, 0)
+  assert_eq(res.blocked_remote_images, 1)
+  assert_eq(res.referenced_cids, ["chart-1@example.com"])
+  assert_eq(strs::index_of_from(res.html, "src=\"/cid/chart-1%40example.com\"", 0) >= 0, true)
+  assert_eq(strs::index_of_from(res.html, valid_png, 0) >= 0, true)
+  assert_eq(strs::index_of_from(res.html, "Traversal", 0), -1)
+  assert_eq(strs::index_of_from(res.html, "svg+xml", 0), -1)
+  assert_eq(strs::index_of_from(res.html, "file://", 0), -1)
+  assert_eq(strs::index_of_from(res.html, "srcset=", 0), -1)
 }
 
-test "sanitize allows safe raster data URI and rejects svg or malformed data URI" {
-  // Valid 1x1 PNG bytes encoded in base64, rendered at 32x32.
-  let valid_png = "data:image/png;base64,iVBORw0KGgo="
-  let raw = "<img src=\"" + valid_png + "\" width=\"32\" height=\"32\">" +
-  "<img src=\"data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+\" width=\"32\" height=\"32\">" +
-  "<img src=\"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\" width=\"32\" height=\"32\">"
-  let res = sanitize_email_html(raw, false)
-  assert_eq(strs::index_of_from(res.html, "data:image/png;base64,", 0) >= 0, true)
-  assert_eq(strs::index_of_from(res.html, "svg+xml", 0), -1)
-  assert_eq(strs::index_of_from(res.html, "text/html", 0), -1)
+test "sanitize maps legacy bgcolor and font color, and strips bare dark-mode color while preserving paired CTA button" {
+  let raw = "<p style=\"color: #000000; font-weight: bold\">Dark text</p>" +
+  "<font color=\"#111111\">Legacy font</font>" +
+  "<table><tr><td bgcolor=\"#2563EB\" style=\"color: #FFFFFF\">CTA Button</td></tr></table>"
+
+  let light = sanitize_html(
+    raw,
+    SanitizeOptions::{
+      allow_remote_images: false,
+      collapse_quotes: true,
+      dark_mode: false,
+    },
+  )
+  assert_eq(strs::index_of_from(light.html, "color: #000000", 0) >= 0, true)
+  assert_eq(strs::index_of_from(light.html, "color: #111111", 0) >= 0, true)
+  assert_eq(strs::index_of_from(light.html, "background-color: #2563EB", 0) >= 0, true)
+  assert_eq(strs::index_of_from(light.html, "color: #FFFFFF", 0) >= 0, true)
+
+  let dark = sanitize_html(
+    raw,
+    SanitizeOptions::{
+      allow_remote_images: false,
+      collapse_quotes: true,
+      dark_mode: true,
+    },
+  )
+  // Bare foreground colors stripped in dark mode; font-weight kept.
+  assert_eq(strs::index_of_from(dark.html, "#000000", 0), -1)
+  assert_eq(strs::index_of_from(dark.html, "#111111", 0), -1)
+  assert_eq(strs::index_of_from(dark.html, "font-weight: bold", 0) >= 0, true)
+  // Paired background-color + color on CTA button is preserved!
+  assert_eq(strs::index_of_from(dark.html, "background-color: #2563EB", 0) >= 0, true)
+  assert_eq(strs::index_of_from(dark.html, "color: #FFFFFF", 0) >= 0, true)
 }

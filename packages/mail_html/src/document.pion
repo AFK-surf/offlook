@@ -1,5 +1,5 @@
 ///| Safe self-contained HTML document builder for Invar `NativeView::site`,
-///| with strict CSP, calm grayscale light/dark themes, and plain-text rendering.
+///| with strict CSP, calm grayscale light/dark themes, and linear-time plain-text rendering.
 
 import "strs"
 
@@ -22,9 +22,10 @@ pub struct RenderedDocument {
 }
 
 ///| Build the strict Content-Security-Policy string for the document.
+///| When `allow_remote_images` is true, permits `https:` and `http:` consistent with the sanitizer.
 pub fn build_csp(allow_remote_images : Bool) -> String {
   if allow_remote_images {
-    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; font-src 'none'; script-src 'none'; form-action 'none'"
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'none'; script-src 'none'; form-action 'none'"
   } else {
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; script-src 'none'; form-action 'none'"
   }
@@ -48,13 +49,25 @@ pub fn build_document(
   }
 }
 
-///| Sanitize raw HTML email content and wrap it into a `RenderedDocument`.
+///| Sanitize raw HTML email content (applying dark-mode readability rules when `theme == .Dark`)
+///| and wrap it into a `RenderedDocument`.
 pub fn render_html_email(
   raw_html : String,
   theme : ThemeMode,
   allow_remote_images : Bool,
 ) -> RenderedDocument {
-  let sanitized = sanitize_email_html(raw_html, allow_remote_images)
+  let is_dark = match theme {
+    .Dark => true
+    .Light => false
+  }
+  let sanitized = sanitize_html(
+    raw_html,
+    SanitizeOptions::{
+      allow_remote_images,
+      collapse_quotes: true,
+      dark_mode: is_dark,
+    },
+  )
   build_document(sanitized, theme, allow_remote_images)
 }
 
@@ -74,15 +87,16 @@ pub fn render_plain_text(text : String, theme : ThemeMode) -> RenderedDocument {
   }
 }
 
-///| Wrap sanitized body HTML with doctype, CSP meta tag, and calm grayscale CSS.
+///| Wrap sanitized body HTML with doctype, CSP meta tag, DNS prefetch opt-out, and calm grayscale CSS.
 fn wrap_document_shell(body_html : String, csp : String, theme : ThemeMode) -> String {
   let theme_class = match theme {
     .Light => "offlook-light"
     .Dark => "offlook-dark"
   }
   let css = build_theme_css(theme)
-  let sb = StringBuilder::with_capacity(body_html.length() + css.length() + 256)
+  let sb = StringBuilder::with_capacity(body_html.length() + css.length() + 320)
   sb.write_string("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
+  sb.write_string("<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">")
   sb.write_string("<meta http-equiv=\"Content-Security-Policy\" content=\"")
   write_escaped_attr(sb, csp)
   sb.write_string("\">")
@@ -122,7 +136,7 @@ fn build_theme_css(theme : ThemeMode) -> String {
     "pre{background:var(--offlook-surface-2)}" +
     common
     .Dark =>
-    ":root{color-scheme:dark;--offlook-bg:#141619;--offlook-fg:#E6E8EB;--offlook-muted:#9AA1AA;--offlook-border:#2A2E35;--offlook-surface-2:#1D2026;--offlook-link:#60A5FA}" +
+    ":root{color-scheme:dark;--offlook-bg:#141619;--offlook-fg:#EAECEF;--offlook-muted:#9AA1AA;--offlook-border:#2A2E35;--offlook-surface-2:#1D2026;--offlook-link:#60A5FA}" +
     "body{background:var(--offlook-bg);color:var(--offlook-fg)}" +
     "a{color:var(--offlook-link);text-decoration:none}a:hover{text-decoration:underline}" +
     "pre{background:var(--offlook-surface-2)}" +
@@ -131,12 +145,28 @@ fn build_theme_css(theme : ThemeMode) -> String {
   }
 }
 
+///| Return true if `lines[from .. n)` contains any non-empty, non-`>` line.
+fn has_non_quote_plain_lines(lines : Array[String], from : Int) -> Bool {
+  let n = lines.length()
+  let mut i = from
+  while i < n {
+    let t = strs::trim_space(lines[i])
+    if t.length() > 0 && !is_plain_quote_line(lines[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 ///| Convert plain text into paragraph-preserving HTML with safe auto-linking and quote folding.
+///| Preserves bottom-reply text after `>` blocks and avoids collapsing pure-forward messages.
 fn plain_text_to_html(text : String) -> (String, Bool) {
   let lines = strs::lines(text)
   let n = lines.length()
   let sb = StringBuilder::with_capacity(text.length() + 64)
   let para_buf : Array[String] = []
+  let mut has_visible_before = false
   let mut has_collapsed_quote = false
   let mut i = 0
 
@@ -144,40 +174,99 @@ fn plain_text_to_html(text : String) -> (String, Bool) {
     let line = lines[i]
     let trimmed = strs::trim_space(line)
 
-    // Boundary line folds itself and the rest of the message into a single quote block.
     if is_quote_boundary_text(trimmed) {
-      flush_plain_paragraph(para_buf, sb)
-      let quote_lines : Array[String] = []
-      while i < n {
-        quote_lines.push(lines[i])
-        i = i + 1
+      if para_buf.length() > 0 {
+        flush_plain_paragraph(para_buf, sb)
+        has_visible_before = true
       }
-      has_collapsed_quote = true
-      sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
-      break
+      // Look ahead past optional blank lines for `>` quoted lines.
+      let mut j = i + 1
+      while j < n && strs::trim_space(lines[j]).length() == 0 {
+        j = j + 1
+      }
+      if j < n && is_plain_quote_line(lines[j]) {
+        // Boundary + contiguous `>` block only; keep bottom reply after it visible!
+        let mut q_end = j
+        while q_end < n &&
+        (is_plain_quote_line(lines[q_end]) ||
+          strs::trim_space(lines[q_end]).length() == 0) {
+          if strs::trim_space(lines[q_end]).length() == 0 {
+            if q_end + 1 >= n || !is_plain_quote_line(lines[q_end + 1]) {
+              break
+            }
+          }
+          q_end = q_end + 1
+        }
+        if has_visible_before || has_non_quote_plain_lines(lines, q_end) {
+          let quote_lines : Array[String] = []
+          let mut k = i
+          while k < q_end {
+            quote_lines.push(lines[k])
+            k = k + 1
+          }
+          has_collapsed_quote = true
+          sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+          i = q_end
+          continue
+        }
+      } else if has_visible_before {
+        // Trailing divider (e.g. `-----Original Message-----`) after visible reply text.
+        let quote_lines : Array[String] = []
+        while i < n {
+          quote_lines.push(lines[i])
+          i = i + 1
+        }
+        has_collapsed_quote = true
+        sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+        break
+      }
+      // Pure forward / no visible body outside quote: keep expanded!
+      para_buf.push(line)
+      has_visible_before = true
+      i = i + 1
+      continue
     }
 
-    // Contiguous `>` quoted lines fold into a collapsed quote block.
     if is_plain_quote_line(line) {
-      flush_plain_paragraph(para_buf, sb)
-      let quote_lines : Array[String] = []
-      while i < n && (is_plain_quote_line(lines[i]) || strs::trim_space(lines[i]).length() == 0) {
-        // Stop trailing blank lines outside the quote if followed by non-quote text.
-        if strs::trim_space(lines[i]).length() == 0 {
-          if i + 1 >= n || !is_plain_quote_line(lines[i + 1]) {
+      if para_buf.length() > 0 {
+        flush_plain_paragraph(para_buf, sb)
+        has_visible_before = true
+      }
+      let mut q_end = i
+      while q_end < n &&
+      (is_plain_quote_line(lines[q_end]) ||
+        strs::trim_space(lines[q_end]).length() == 0) {
+        if strs::trim_space(lines[q_end]).length() == 0 {
+          if q_end + 1 >= n || !is_plain_quote_line(lines[q_end + 1]) {
             break
           }
         }
-        quote_lines.push(lines[i])
-        i = i + 1
+        q_end = q_end + 1
       }
-      has_collapsed_quote = true
-      sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+      if has_visible_before || has_non_quote_plain_lines(lines, q_end) {
+        let quote_lines : Array[String] = []
+        let mut k = i
+        while k < q_end {
+          quote_lines.push(lines[k])
+          k = k + 1
+        }
+        has_collapsed_quote = true
+        sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+        i = q_end
+        continue
+      }
+      // Entire message is quoted with no reply text: keep expanded.
+      para_buf.push(line)
+      has_visible_before = true
+      i = i + 1
       continue
     }
 
     if trimmed.length() == 0 {
-      flush_plain_paragraph(para_buf, sb)
+      if para_buf.length() > 0 {
+        flush_plain_paragraph(para_buf, sb)
+        has_visible_before = true
+      }
     } else {
       para_buf.push(line)
     }
@@ -224,88 +313,115 @@ fn render_plain_lines_block(lines : Array[String]) -> String {
   sb.to_string()
 }
 
-///| HTML-escape a plain-text line while turning safe `http://`, `https://`, and `mailto:`
-///| tokens into anchored links with `rel="noopener noreferrer"` and `data-offlook-href`.
+///| HTML-escape a plain-text line in O(N) time while turning safe `http://`, `https://`,
+///| and `mailto:<addr>` tokens into anchored links.
+///| Lowercases the line once and advances monotonic cursors; stops URLs at non-ASCII bytes.
 fn write_autolinked_plain_line(sb : StringBuilder, line : String) -> Unit {
   let n = line.length()
+  let lower = strs::to_ascii_lower(line)
   let mut pos = 0
-  while pos < n {
-    let next_url = find_next_safe_url(line, pos)
-    match next_url {
-      None => {
-        write_escaped_text(sb, line.slice(pos, n))
+  let mut scan = 0
+  let mut c_https = strs::index_of_from(lower, "https://", 0)
+  let mut c_http = strs::index_of_from(lower, "http://", 0)
+  let mut c_mailto = strs::index_of_from(lower, "mailto:", 0)
+
+  while scan < n {
+    if c_https >= 0 && c_https < scan {
+      c_https = strs::index_of_from(lower, "https://", scan)
+    }
+    if c_http >= 0 && c_http < scan {
+      c_http = strs::index_of_from(lower, "http://", scan)
+    }
+    if c_mailto >= 0 && c_mailto < scan {
+      c_mailto = strs::index_of_from(lower, "mailto:", scan)
+    }
+
+    let mut best = -1
+    let mut is_external = true
+    let mut min_payload_offset = 0
+    if c_https >= 0 {
+      best = c_https
+      is_external = true
+      min_payload_offset = 8
+    }
+    if c_http >= 0 && (best < 0 || c_http < best) {
+      best = c_http
+      is_external = true
+      min_payload_offset = 7
+    }
+    if c_mailto >= 0 && (best < 0 || c_mailto < best) {
+      best = c_mailto
+      is_external = false
+      min_payload_offset = 7
+    }
+    if best < 0 {
+      break
+    }
+
+    // Scan ASCII URL bytes only; stop immediately at whitespace, HTML delimiters, or non-ASCII (>= 0x80).
+    let mut end = best
+    while end < n {
+      let b = line.code_unit_at(end)
+      if b <= 32 || b >= 127 || b == 60 || b == 62 || b == 34 || b == 39 {
         break
       }
-      Some((start, end, is_external)) => {
-        if start > pos {
-          write_escaped_text(sb, line.slice(pos, start))
-        }
-        let raw_url = line.slice(start, end)
-        sb.write_string("<a href=\"")
-        write_escaped_attr(sb, raw_url)
-        sb.write_string("\" data-offlook-href=\"")
-        write_escaped_attr(sb, raw_url)
-        if is_external {
-          sb.write_string("\" rel=\"noopener noreferrer\">")
-        } else {
-          sb.write_string("\">")
-        }
-        write_escaped_text(sb, raw_url)
-        sb.write_string("</a>")
-        pos = end
+      end = end + 1
+    }
+    // Trim trailing ASCII sentence punctuation (`.,;:!?)]`).
+    while end > best {
+      let last = line.code_unit_at(end - 1)
+      if last == 46 ||
+      last == 44 ||
+      last == 59 ||
+      last == 58 ||
+      last == 33 ||
+      last == 63 ||
+      last == 41 ||
+      last == 93 {
+        end = end - 1
+      } else {
+        break
       }
     }
-  }
-}
 
-///| Find the earliest `https://`, `http://`, or `mailto:` token starting at or after `from`.
-fn find_next_safe_url(line : String, from : Int) -> Option[(Int, Int, Bool)] {
-  let lower = strs::to_ascii_lower(line)
-  let i_https = strs::index_of_from(lower, "https://", from)
-  let i_http = strs::index_of_from(lower, "http://", from)
-  let i_mailto = strs::index_of_from(lower, "mailto:", from)
-
-  let mut best = -1
-  let mut is_external = true
-  if i_https >= 0 {
-    best = i_https
-    is_external = true
-  }
-  if i_http >= 0 && (best < 0 || i_http < best) {
-    best = i_http
-    is_external = true
-  }
-  if i_mailto >= 0 && (best < 0 || i_mailto < best) {
-    best = i_mailto
-    is_external = false
-  }
-  if best < 0 {
-    return None
-  }
-  let n = line.length()
-  let mut end = best
-  while end < n {
-    let b = line.code_unit_at(end)
-    if b <= 32 || b == 60 || b == 62 || b == 34 || b == 39 {
-      break
-    }
-    end = end + 1
-  }
-  // Trim trailing sentence punctuation (`.,;:!?)`).
-  while end > best {
-    let last = line.code_unit_at(end - 1)
-    if last == 46 ||
-    last == 44 ||
-    last == 59 ||
-    last == 58 ||
-    last == 33 ||
-    last == 63 ||
-    last == 41 ||
-    last == 93 {
-      end = end - 1
+    // Reject bare `mailto:` (must contain a non-empty `local@domain`) and bare `http(s)://`.
+    let valid = if !is_external {
+      let addr_start = best + 7
+      if end <= addr_start + 2 {
+        false
+      } else {
+        let at_idx = strs::index_of_from(line, "@", addr_start)
+        at_idx > addr_start && at_idx + 1 < end
+      }
     } else {
-      break
+      end > best + min_payload_offset
     }
+
+    if !valid {
+      scan = best + min_payload_offset
+      continue
+    }
+
+    if best > pos {
+      write_escaped_text(sb, line.slice(pos, best))
+    }
+    let raw_url = line.slice(best, end)
+    sb.write_string("<a href=\"")
+    write_escaped_attr(sb, raw_url)
+    sb.write_string("\" data-offlook-href=\"")
+    write_escaped_attr(sb, raw_url)
+    if is_external {
+      sb.write_string("\" rel=\"noopener noreferrer\">")
+    } else {
+      sb.write_string("\">")
+    }
+    write_escaped_text(sb, raw_url)
+    sb.write_string("</a>")
+    pos = end
+    scan = end
   }
-  Some((best, end, is_external))
+
+  if pos < n {
+    write_escaped_text(sb, line.slice(pos, n))
+  }
 }

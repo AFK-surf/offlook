@@ -11,8 +11,12 @@ pub fn parse_calendar_invite(
   parse_calendar_invite_for(ics_text, "")
 }
 
-///| Parse a `text/calendar` `.ics` payload, preferring the `PARTSTAT` matching `attendee_email`
-///| when non-empty.
+///| Parse a `text/calendar` `.ics` payload for `attendee_email`.
+///| - Rejects `METHOD:CANCEL` (cancellations are not active invitations).
+///| - When `attendee_email` is non-empty and not matched among `ATTENDEE`s,
+///|   always returns `NeedsAction` (never falls back to another attendee's status).
+///| - Resolves `VTIMEZONE` observances first, then known IANA/Windows zones (with US/EU DST),
+///|   and rejects unrecognized TZIDs with an explicit error.
 pub fn parse_calendar_invite_for(
   ics_text : String,
   attendee_email : String,
@@ -21,6 +25,14 @@ pub fn parse_calendar_invite_for(
     Ok(c) => c
     Err(e) => return Err(ical::ical_error_to_string(e))
   }
+  let method_upper = match cal.get_property("METHOD") {
+    Some(m) => strs::to_ascii_upper(strs::trim_space(m.value))
+    None => ""
+  }
+  if method_upper == "CANCEL" {
+    return Err("iCalendar METHOD:CANCEL is a cancellation, not an invitation")
+  }
+
   let events = cal.events()
   if events.length() == 0 {
     return Err("iCalendar payload contains no VEVENT")
@@ -56,10 +68,10 @@ pub fn parse_calendar_invite_for(
     None => ""
   }
 
-  let start_ms = match ev.get_property("DTSTART") {
+  let (start_ms, is_all_day) = match ev.get_property("DTSTART") {
     Some(p) =>
     match prop_to_epoch_ms(p, tz_map) {
-      Ok(ms) => ms
+      Ok(pair) => pair
       Err(e) => return Err("invalid DTSTART: " + e)
     }
     None => return Err("VEVENT missing required DTSTART")
@@ -68,13 +80,13 @@ pub fn parse_calendar_invite_for(
   let end_ms = match ev.get_property("DTEND") {
     Some(p) =>
     match prop_to_epoch_ms(p, tz_map) {
-      Ok(ms) => ms
+      Ok((ms, _)) => ms
       Err(e) => return Err("invalid DTEND: " + e)
     }
     None =>
     match ev.get_property("DURATION") {
       Some(dp) => start_ms + parse_duration_ms(dp.value)
-      None => start_ms
+      None => if is_all_day { start_ms + 86400000L } else { start_ms }
     }
   }
 
@@ -90,7 +102,7 @@ pub fn parse_calendar_invite_for(
     None => mail_core::Address::new("", "")
   }
 
-  let status = extract_rsvp_status(ev, attendee_email)
+  let status = extract_rsvp_status(ev, attendee_email, method_upper)
 
   Ok(
     mail_core::CalendarInvite::{
@@ -106,19 +118,30 @@ pub fn parse_calendar_invite_for(
 }
 
 ///| Generate a valid RFC 5545 `METHOD:REPLY` `.ics` response for an invitation.
+///| Rejects missing `UID`, missing `ORGANIZER` email, or missing `ATTENDEE` email.
 pub fn build_rsvp_reply_ics(
   invite : mail_core::CalendarInvite,
   attendee : mail_core::Address,
   status : mail_core::RsvpStatus,
   now_ms : Int64,
-) -> String {
+) -> Result[String, String] {
+  if strs::trim_space(invite.uid).length() == 0 {
+    return Err("cannot build RSVP reply: invite UID is empty")
+  }
+  if strs::trim_space(invite.organizer.email).length() == 0 {
+    return Err("cannot build RSVP reply: organizer email is required by RFC 5546")
+  }
+  if strs::trim_space(attendee.email).length() == 0 {
+    return Err("cannot build RSVP reply: attendee email is empty")
+  }
+
   let cal = ical::Calendar::new()
   cal.properties.push(ical::Property::new("VERSION", "2.0"))
   cal.properties.push(ical::Property::new("PRODID", "-//Offlook//Mail//EN"))
   cal.properties.push(ical::Property::new("METHOD", "REPLY"))
 
   let ev = ical::Component::new("VEVENT")
-  ev.properties.push(ical::Property::new("UID", invite.uid))
+  ev.properties.push(ical::Property::new("UID", strs::trim_space(invite.uid)))
   ev.properties.push(ical::Property::new("DTSTAMP", format_utc_ics(now_ms)))
   ev.properties.push(
     ical::Property::new("DTSTART", format_utc_ics(invite.start_ms)),
@@ -136,19 +159,18 @@ pub fn build_rsvp_reply_ics(
       ical::Property::new("LOCATION", ical::escape_text(invite.location)),
     )
   }
-  if invite.organizer.email.length() > 0 {
-    let org_params : Array[ical::Param] = []
-    if invite.organizer.name.length() > 0 {
-      org_params.push(ical::Param::new("CN", invite.organizer.name))
-    }
-    ev.properties.push(
-      ical::Property::with_params(
-        "ORGANIZER",
-        org_params,
-        "mailto:" + invite.organizer.email,
-      ),
-    )
+
+  let org_params : Array[ical::Param] = []
+  if invite.organizer.name.length() > 0 {
+    org_params.push(ical::Param::new("CN", invite.organizer.name))
   }
+  ev.properties.push(
+    ical::Property::with_params(
+      "ORGANIZER",
+      org_params,
+      "mailto:" + strs::trim_space(invite.organizer.email),
+    ),
+  )
 
   let att_params : Array[ical::Param] = []
   att_params.push(ical::Param::new("PARTSTAT", rsvp_status_to_partstat(status)))
@@ -159,126 +181,230 @@ pub fn build_rsvp_reply_ics(
     ical::Property::with_params(
       "ATTENDEE",
       att_params,
-      "mailto:" + attendee.email,
+      "mailto:" + strs::trim_space(attendee.email),
     ),
   )
 
   cal.components.push(ev)
-  cal.to_ical()
+  Ok(cal.to_ical())
 }
 
-///| Convert an iCalendar `DTSTART`/`DTEND` property into UTC epoch milliseconds.
+///| Convert an iCalendar `DTSTART`/`DTEND` property into `(utc_epoch_ms, is_date_only)`.
 fn prop_to_epoch_ms(
   prop : ical::Property,
   tz_map : Map[String, ical::VTimeZone],
-) -> Result[Int64, String] {
+) -> Result[(Int64, Bool), String] {
   let tzid = prop.get_param_first("TZID")
   let idt = match ical::parse_ical_datetime(strs::trim_space(prop.value), tzid) {
     Ok(v) => v
     Err(e) => return Err(ical::ical_error_to_string(e))
   }
   match idt {
-    .DateOnly(d) => Ok(d.to_epoch_days().to_int64() * 86400000L)
+    .DateOnly(d) => Ok((d.to_epoch_days().to_int64() * 86400000L, true))
     .Utc(dt) => {
       let secs = dt.date.to_epoch_days().to_int64() * 86400L +
       dt.time.to_second_of_day().to_int64()
-      Ok(secs * 1000L)
+      Ok((secs * 1000L, false))
     }
     .Floating(dt) => {
       let secs = dt.date.to_epoch_days().to_int64() * 86400L +
       dt.time.to_second_of_day().to_int64()
-      Ok(secs * 1000L)
+      Ok((secs * 1000L, false))
     }
     .Zoned(dt, tz_name) => {
       let civil_secs = dt.date.to_epoch_days().to_int64() * 86400L +
       dt.time.to_second_of_day().to_int64()
-      let offset_secs = resolve_zoned_offset_seconds(tz_name, tz_map, idt)
-      Ok((civil_secs - offset_secs.to_int64()) * 1000L)
+      let offset_secs = match resolve_zoned_offset_seconds(tz_name, tz_map, idt) {
+        Ok(off) => off
+        Err(e) => return Err(e)
+      }
+      Ok(((civil_secs - offset_secs.to_int64()) * 1000L, false))
     }
   }
 }
 
-///| Resolve UTC offset in seconds using `VTimeZone::offset_at` or common TZID fallbacks.
+///| Resolve UTC offset in seconds using embedded `VTIMEZONE` first, then known IANA/Windows zones
+///| (with US/EU DST rules). Returns `Err` for unrecognized TZIDs instead of silently assuming UTC.
 fn resolve_zoned_offset_seconds(
   tz_name : String,
   vtz_map : Map[String, ical::VTimeZone],
   idt : ical::IcalDateTime,
-) -> Int {
+) -> Result[Int, String] {
+  let civil_dt = ical::ical_datetime_to_datetime(idt)
   match vtz_map.get(tz_name) {
-    Some(vtz) => {
-      let civil_dt = ical::ical_datetime_to_datetime(idt)
-      match vtz.offset_at(civil_dt) {
-        Some(off) => return off.seconds
-        None => ()
-      }
+    Some(vtz) =>
+    match vtz.offset_at(civil_dt) {
+      Some(off) => return Ok(off.seconds)
+      None => ()
     }
     None => ()
   }
-  fallback_tz_offset_seconds(tz_name)
+  known_tz_offset_seconds(
+    tz_name,
+    civil_dt.date.year,
+    civil_dt.date.month,
+    civil_dt.date.day,
+    civil_dt.time.hour,
+  )
 }
 
-///| Common fixed-offset fallback when an `.ics` omits a `VTIMEZONE` definition.
-fn fallback_tz_offset_seconds(tz_name : String) -> Int {
+///| Compute day-of-week (0=Sunday .. 6=Saturday) from civil `(y, m, d)`.
+fn weekday_sun0(y : Int, m : Int, d : Int) -> Int {
+  let adj_y = if m <= 2 { y - 1 } else { y }
+  let era = if adj_y >= 0 { adj_y / 400 } else { (adj_y - 399) / 400 }
+  let yoe = adj_y - era * 400
+  let mp = if m > 2 { m - 3 } else { m + 9 }
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  let epoch_days = era * 146097 + doe - 719468
+  // 1970-01-01 was Thursday (4)
+  let r = (epoch_days + 4) % 7
+  if r < 0 { r + 7 } else { r }
+}
+
+///| Return day-of-month of the `nth` (1-based) Sunday in `(year, month)`.
+fn nth_sunday_day(year : Int, month : Int, nth : Int) -> Int {
+  let first_dow = weekday_sun0(year, month, 1)
+  let offset = (7 - first_dow) % 7
+  1 + offset + (nth - 1) * 7
+}
+
+///| Return day-of-month of the last Sunday in `(year, month)` (for 31-day months March/October).
+fn last_sunday_day_31(year : Int, month : Int) -> Int {
+  let dow_31 = weekday_sun0(year, month, 31)
+  31 - dow_31
+}
+
+///| Return true if civil local time falls inside modern US DST
+///| (second Sunday in March 02:00 to first Sunday in November 02:00).
+fn is_us_dst(year : Int, month : Int, day : Int, hour : Int) -> Bool {
+  if month < 3 || month > 11 {
+    return false
+  }
+  if month > 3 && month < 11 {
+    return true
+  }
+  if month == 3 {
+    let start_day = nth_sunday_day(year, 3, 2)
+    return day > start_day || (day == start_day && hour >= 2)
+  }
+  let end_day = nth_sunday_day(year, 11, 1)
+  day < end_day || (day == end_day && hour < 2)
+}
+
+///| Return true if civil local time falls inside modern EU DST
+///| (last Sunday in March 01:00/02:00 to last Sunday in October 01:00/02:00).
+fn is_eu_dst(year : Int, month : Int, day : Int, hour : Int) -> Bool {
+  if month < 3 || month > 10 {
+    return false
+  }
+  if month > 3 && month < 10 {
+    return true
+  }
+  if month == 3 {
+    let start_day = last_sunday_day_31(year, 3)
+    return day > start_day || (day == start_day && hour >= 2)
+  }
+  let end_day = last_sunday_day_31(year, 10)
+  day < end_day || (day == end_day && hour < 2)
+}
+
+///| Known IANA and Windows TZID offset lookup (returns `Err` for unrecognized TZIDs).
+fn known_tz_offset_seconds(
+  tz_name : String,
+  year : Int,
+  month : Int,
+  day : Int,
+  hour : Int,
+) -> Result[Int, String] {
   let lower = strs::to_ascii_lower(strs::trim_space(tz_name))
-  if lower == "utc" || lower == "etc/utc" || lower == "gmt" || lower == "europe/london" {
-    return 0
+  if lower == "utc" || lower == "etc/utc" || lower == "gmt" || lower == "etc/gmt" {
+    return Ok(0)
   }
   if lower == "asia/shanghai" ||
   lower == "asia/hong_kong" ||
   lower == "asia/taipei" ||
   lower == "asia/singapore" ||
   lower == "china standard time" {
-    return 28800
+    return Ok(28800)
   }
-  if lower == "asia/tokyo" || lower == "asia/seoul" {
-    return 32400
+  if lower == "asia/tokyo" ||
+  lower == "asia/seoul" ||
+  lower == "tokyo standard time" {
+    return Ok(32400)
   }
-  if lower == "europe/berlin" || lower == "europe/paris" || lower == "europe/amsterdam" {
-    return 3600
+  if lower == "asia/kolkata" || lower == "india standard time" {
+    return Ok(19800)
+  }
+  if lower == "europe/london" || lower == "gmt standard time" {
+    return Ok(if is_eu_dst(year, month, day, hour) { 3600 } else { 0 })
+  }
+  if lower == "europe/berlin" ||
+  lower == "europe/paris" ||
+  lower == "europe/amsterdam" ||
+  lower == "w. europe standard time" ||
+  lower == "romance standard time" {
+    return Ok(if is_eu_dst(year, month, day, hour) { 7200 } else { 3600 })
   }
   if lower == "america/new_york" || lower == "eastern standard time" {
-    return -18000
+    return Ok(if is_us_dst(year, month, day, hour) { -14400 } else { -18000 })
   }
   if lower == "america/chicago" || lower == "central standard time" {
-    return -21600
+    return Ok(if is_us_dst(year, month, day, hour) { -18000 } else { -21600 })
+  }
+  if lower == "america/denver" || lower == "mountain standard time" {
+    return Ok(if is_us_dst(year, month, day, hour) { -21600 } else { -25200 })
   }
   if lower == "america/los_angeles" || lower == "pacific standard time" {
-    return -28800
+    return Ok(if is_us_dst(year, month, day, hour) { -25200 } else { -28800 })
   }
-  0
+  Err("unrecognized TZID: " + tz_name)
 }
 
-///| Extract RSVP `PARTSTAT` from `ATTENDEE` properties.
+///| Extract RSVP `PARTSTAT` for `attendee_email`.
+///| When `attendee_email` is specified and not found among `ATTENDEE` properties,
+///| strictly returns `NeedsAction` (never falls back to another attendee's status).
 fn extract_rsvp_status(
   ev : ical::Component,
   attendee_email : String,
+  method_upper : String,
 ) -> mail_core::RsvpStatus {
   let attendees = ev.get_properties("ATTENDEE")
   let want = strs::to_ascii_lower(strs::trim_space(attendee_email))
-  let mut fallback : Option[mail_core::RsvpStatus] = None
-  let mut i = 0
-  while i < attendees.length() {
-    let att = attendees[i]
-    let email = strs::to_ascii_lower(strip_mailto(att.value))
-    let parsed = match att.get_param_first("PARTSTAT") {
-      Some(ps) => parse_partstat(ps)
-      None => None
+  if want.length() > 0 {
+    let mut i = 0
+    while i < attendees.length() {
+      let att = attendees[i]
+      let email = strs::to_ascii_lower(strip_mailto(att.value))
+      if email == want {
+        return match att.get_param_first("PARTSTAT") {
+          Some(ps) =>
+          match parse_partstat(ps) {
+            Some(s) => s
+            None => .NeedsAction
+          }
+          None => .NeedsAction
+        }
+      }
+      i = i + 1
     }
-    if want.length() > 0 && email == want {
-      return match parsed {
-        Some(s) => s
-        None => .NeedsAction
+    return .NeedsAction
+  }
+  // When no specific attendee email was requested, only read `PARTSTAT` from an unambiguous
+  // single-attendee event or `METHOD:REPLY`.
+  if attendees.length() == 1 || method_upper == "REPLY" {
+    if attendees.length() > 0 {
+      match attendees[0].get_param_first("PARTSTAT") {
+        Some(ps) =>
+        match parse_partstat(ps) {
+          Some(s) => return s
+          None => ()
+        }
+        None => ()
       }
     }
-    if fallback == None {
-      fallback = parsed
-    }
-    i = i + 1
   }
-  match fallback {
-    Some(s) => s
-    None => .NeedsAction
-  }
+  .NeedsAction
 }
 
 ///| Map RFC 5545 `PARTSTAT` value to `mail_core::RsvpStatus`.

@@ -10,20 +10,29 @@ pub fn wrap_collapsed_quote(inner_html : String) -> String {
   "</details>"
 }
 
-///| Return true if `node` is a known HTML quote container (Gmail, Outlook, standard blockquote).
+///| Return true if `node` is a known email quote container
+///| (Gmail `.gmail_quote`, Outlook `#appendonsend`/`#divRplyFwdMsg`, or `<blockquote type="cite">`).
+///| Plain editorial/newsletter `<blockquote>` elements without quote markers are NOT collapsed
+///| unless immediately preceded by a recognized reply boundary header.
 pub fn is_quote_container(node : html::Node) -> Bool {
   if !node.is_element() {
     return false
-  }
-  let tag = strs::to_ascii_lower(node.tag_name())
-  if tag == "blockquote" {
-    return true
   }
   if node.has_class("gmail_quote") ||
   node.has_class("gmail_extra") ||
   node.has_class("yahoo_quoted") ||
   node.has_class("moz-cite-prefix") {
     return true
+  }
+  let tag = strs::to_ascii_lower(node.tag_name())
+  if tag == "blockquote" {
+    match node.attr("type") {
+      Some(t) =>
+      if strs::to_ascii_lower(strs::trim_space(t)) == "cite" {
+        return true
+      }
+      None => ()
+    }
   }
   match node.id_attr() {
     Some(id) => {
@@ -32,6 +41,16 @@ pub fn is_quote_container(node : html::Node) -> Bool {
     }
     None => false
   }
+}
+
+///| Return true if `node` is a `<blockquote>` element or known quote container
+///| that can immediately follow a reply boundary header (e.g. `On ... wrote:`).
+pub fn is_quote_body_node(node : html::Node) -> Bool {
+  if !node.is_element() {
+    return false
+  }
+  let tag = strs::to_ascii_lower(node.tag_name())
+  tag == "blockquote" || is_quote_container(node)
 }
 
 ///| Return true if this quote container marks the start of a trailing quote tail
@@ -50,7 +69,23 @@ pub fn is_trailing_quote_marker(node : html::Node) -> Bool {
   }
 }
 
+///| Return true if `s` contains at least one ASCII digit, `@`, or angle-bracketed address.
+fn has_header_date_or_email_hint(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if (b >= 48 && b <= 57) || b == 64 || b == 60 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 ///| Return true if `text` is a recognized English, Chinese, or Outlook quote boundary line.
+///| Requires date/email markers on `On ... wrote:` and `在 ... 写道：` to avoid false positives
+///| on ordinary prose like `On Friday our CEO wrote:`.
 pub fn is_quote_boundary_text(text : String) -> Bool {
   let trimmed = strs::trim_space(text)
   let n = trimmed.length()
@@ -66,21 +101,61 @@ pub fn is_quote_boundary_text(text : String) -> Bool {
   strs::index_of_from(trimmed, "------------------ 原始邮件 ------------------", 0) >= 0 {
     return true
   }
-  // English: "On ... wrote:"
-  if lower.starts_with("on ") && lower.ends_with("wrote:") && n >= 12 {
+  // English: "On <date/email> wrote:"
+  if lower.starts_with("on ") &&
+  lower.ends_with("wrote:") &&
+  n >= 16 &&
+  has_header_date_or_email_hint(trimmed) {
     return true
   }
-  // Chinese: "在 ... 写道：" or "在 ... 写道:"
+  // Chinese: "在 <date/email> 写道：" or "在 <date/email> 写道:"
   if trimmed.starts_with("在") &&
   (trimmed.ends_with("写道：") || trimmed.ends_with("写道:")) &&
-  n >= 12 {
+  n >= 14 &&
+  has_header_date_or_email_hint(trimmed) {
     return true
   }
   false
 }
 
+///| Iteratively collect up to `limit` bytes of descendant text content without allocating
+///| the entire subtree string. Returns `None` immediately if text exceeds `limit` bytes.
+fn collect_bounded_text(node : html::Node, limit : Int) -> Option[String] {
+  let sb = StringBuilder::with_capacity(64)
+  let stack : Array[html::Node] = [node]
+  let mut total = 0
+  while stack.length() > 0 {
+    let cur = stack.pop()
+    match cur {
+      None => break
+      Some(n) =>
+      if n.is_text() {
+        match n.text() {
+          Some(t) => {
+            total = total + t.length()
+            if total > limit {
+              return None
+            }
+            sb.write_string(t)
+          }
+          None => ()
+        }
+      } else if n.is_element() || n.is_document() {
+        let children = n.children()
+        let mut i = children.length() - 1
+        while i >= 0 {
+          stack.push(children[i])
+          i = i - 1
+        }
+      }
+    }
+  }
+  Some(sb.to_string())
+}
+
 ///| Return true if `node` is a short header element marking a quote boundary
 ///| (e.g. `<div class="gmail_attr">`, `<p>On ... wrote:</p>`, `<p>在 ... 写道：</p>`).
+///| Uses bounded iterative text scanning (<= 320 bytes) to guarantee O(1) work on large subtrees.
 pub fn is_quote_boundary_element(node : html::Node) -> Bool {
   if !node.is_element() {
     return false
@@ -92,11 +167,16 @@ pub fn is_quote_boundary_element(node : html::Node) -> Bool {
   if tag != "div" && tag != "p" && tag != "span" && tag != "font" {
     return false
   }
-  let text = strs::trim_space(node.text_content())
-  if text.length() == 0 || text.length() > 320 {
-    return false
+  match collect_bounded_text(node, 320) {
+    Some(raw) => {
+      let text = strs::trim_space(raw)
+      if text.length() == 0 || text.length() > 320 {
+        return false
+      }
+      is_quote_boundary_text(text)
+    }
+    None => false
   }
-  is_quote_boundary_text(text)
 }
 
 ///| Return true if a plain-text line is a standard `>` quoted line.
