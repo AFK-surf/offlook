@@ -1,0 +1,14 @@
+[package]
+name = "mail_store"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+json = { std = true }
+mail_core = { workspace = true }
+sqlite = { workspace = true }
+fts = { workspace = true }
+fs_ops = { workspace = true }
+
+[native]
+allow_deps = ["sqlite", "fs_ops"]

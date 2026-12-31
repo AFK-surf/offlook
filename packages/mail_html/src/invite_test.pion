@@ -1,0 +1,180 @@
+///| `.ics` calendar invite parsing and RFC 5545 `METHOD:REPLY` compliance tests.
+
+import "mail_core"
+import "strs"
+
+test "parse_calendar_invite parses UTC invite and returns NeedsAction for unmatched attendee" {
+  let ics = "BEGIN:VCALENDAR\r\n" +
+  "VERSION:2.0\r\n" +
+  "PRODID:-//Example//Calendar//EN\r\n" +
+  "METHOD:REQUEST\r\n" +
+  "BEGIN:VEVENT\r\n" +
+  "UID:evt-2026-001@example.com\r\n" +
+  "DTSTAMP:20261230T080000Z\r\n" +
+  "DTSTART:20261231T100000Z\r\n" +
+  "DTEND:20261231T113000Z\r\n" +
+  "SUMMARY:Q4 Release Sync\r\n" +
+  "LOCATION:Room 4B\\, HQ\r\n" +
+  "ORGANIZER;CN=Lin Chen:mailto:lin@example.com\r\n" +
+  "ATTENDEE;PARTSTAT=ACCEPTED;CN=Alex:mailto:alex@example.com\r\n" +
+  "ATTENDEE;PARTSTAT=TENTATIVE;CN=Maya Wu:mailto:maya@example.org\r\n" +
+  "END:VEVENT\r\n" +
+  "END:VCALENDAR\r\n"
+
+  let for_maya = match parse_calendar_invite_for(ics, "maya@example.org") {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert_eq(for_maya.uid, "evt-2026-001@example.com")
+  assert_eq(for_maya.summary, "Q4 Release Sync")
+  assert_eq(for_maya.location, "Room 4B, HQ")
+  assert_eq(for_maya.organizer, mail_core::Address::new("Lin Chen", "lin@example.com"))
+  assert_eq(for_maya.status, mail_core::RsvpStatus::Tentative)
+  assert_eq(for_maya.start_ms, 1798711200000L)
+  assert_eq(for_maya.end_ms, 1798716600000L)
+
+  // Unmatched user MUST receive NeedsAction (never fall back to Alex's Accepted).
+  let for_sam = match parse_calendar_invite_for(ics, "sam@example.net") {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert_eq(for_sam.status, mail_core::RsvpStatus::NeedsAction)
+}
+
+test "parse_calendar_invite resolves VTIMEZONE, US DST, VALUE=DATE +1d, and rejects unknown TZID or METHOD:CANCEL" {
+  let ics = "BEGIN:VCALENDAR\r\n" +
+  "VERSION:2.0\r\n" +
+  "PRODID:-//Example//Calendar//ZH\r\n" +
+  "METHOD:REQUEST\r\n" +
+  "BEGIN:VTIMEZONE\r\n" +
+  "TZID:Asia/Shanghai\r\n" +
+  "BEGIN:STANDARD\r\n" +
+  "DTSTART:19700101T000000\r\n" +
+  "TZOFFSETFROM:+0800\r\n" +
+  "TZOFFSETTO:+0800\r\n" +
+  "END:STANDARD\r\n" +
+  "END:VTIMEZONE\r\n" +
+  "BEGIN:VEVENT\r\n" +
+  "UID:cn-review-42@example.net\r\n" +
+  "DTSTART;TZID=Asia/Shanghai:20261231T180000\r\n" +
+  "DTEND;TZID=Asia/Shanghai:20261231T190000\r\n" +
+  "SUMMARY:Offlook 产品评审会\r\n" +
+  "LOCATION:3F 会议室\r\n" +
+  "ORGANIZER;CN=Alex:mailto:alex@example.net\r\n" +
+  "ATTENDEE;PARTSTAT=TENTATIVE:mailto:maya@example.org\r\n" +
+  "END:VEVENT\r\n" +
+  "END:VCALENDAR\r\n"
+
+  let invite = match parse_calendar_invite(ics) {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert_eq(invite.summary, "Offlook 产品评审会")
+  assert_eq(invite.location, "3F 会议室")
+  assert_eq(invite.start_ms, 1798711200000L)
+  assert_eq(invite.end_ms, 1798714800000L)
+
+  // US summer DST (America/New_York in July is UTC-4, not UTC-5).
+  let dst_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+  "UID:dst-1@example.com\r\n" +
+  "DTSTART;TZID=America/New_York:20260715T100000\r\n" +
+  "DTEND;TZID=America/New_York:20260715T110000\r\n" +
+  "END:VEVENT\r\nEND:VCALENDAR\r\n"
+  let dst_inv = match parse_calendar_invite(dst_ics) {
+    Ok(v) => v
+    Err(e) => panic("dst parse failed: " + e)
+  }
+  // 2026-07-15T10:00:00-04:00 == 2026-07-15T14:00:00Z
+  assert_eq(format_utc_ics(dst_inv.start_ms), "20260715T140000Z")
+  assert_eq(format_utc_ics(dst_inv.end_ms), "20260715T150000Z")
+
+  // All-day VALUE=DATE without DTEND defaults to +1 day (+86400000 ms).
+  let allday_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+  "UID:allday-1@example.com\r\n" +
+  "DTSTART;VALUE=DATE:20261231\r\n" +
+  "SUMMARY:Year End Holiday\r\n" +
+  "END:VEVENT\r\nEND:VCALENDAR\r\n"
+  let allday = match parse_calendar_invite(allday_ics) {
+    Ok(v) => v
+    Err(e) => panic("allday parse failed: " + e)
+  }
+  assert_eq(allday.end_ms - allday.start_ms, 86400000L)
+
+  // Unrecognized TZID must return Err rather than silently assuming UTC.
+  let bad_tz = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+  "UID:badtz@example.com\r\n" +
+  "DTSTART;TZID=Mars/Olympus_Mons:20261231T100000\r\n" +
+  "END:VEVENT\r\nEND:VCALENDAR\r\n"
+  match parse_calendar_invite(bad_tz) {
+    Ok(_) => panic("expected Err for unrecognized TZID")
+    Err(_) => ()
+  }
+
+  // METHOD:CANCEL must not be parsed as an active invitation.
+  let cancel_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:CANCEL\r\nBEGIN:VEVENT\r\n" +
+  "UID:cancel-1@example.com\r\nDTSTART:20261231T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+  match parse_calendar_invite(cancel_ics) {
+    Ok(_) => panic("expected Err for METHOD:CANCEL")
+    Err(_) => ()
+  }
+}
+
+test "build_rsvp_reply_ics enforces ORGANIZER, CRLF, DTSTAMP, and round-trips cleanly" {
+  let invite = mail_core::CalendarInvite::{
+    uid: "evt-roundtrip-99@example.com",
+    summary: "架构同步, 含日程确认",
+    start_ms: 1798711200000L,
+    end_ms: 1798714800000L,
+    location: "Room A, Floor 2",
+    organizer: mail_core::Address::new("Lin Chen", "lin@example.com"),
+    status: .NeedsAction,
+  }
+  let attendee = mail_core::Address::new("Maya Wu", "maya@example.org")
+  let reply_ics = match build_rsvp_reply_ics(invite, attendee, .Accepted, 1798700000000L) {
+    Ok(s) => s
+    Err(e) => panic("unexpected reply error: " + e)
+  }
+
+  assert_eq(strs::index_of_from(reply_ics, "\r\n", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "METHOD:REPLY\r\n", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "DTSTAMP:", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "ORGANIZER", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "mailto:lin@example.com", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "PARTSTAT=ACCEPTED", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "mailto:maya@example.org", 0) >= 0, true)
+
+  let parsed = match parse_calendar_invite_for(reply_ics, "maya@example.org") {
+    Ok(v) => v
+    Err(e) => panic("roundtrip parse failed: " + e)
+  }
+  assert_eq(parsed.uid, invite.uid)
+  assert_eq(parsed.summary, invite.summary)
+  assert_eq(parsed.start_ms, invite.start_ms)
+  assert_eq(parsed.end_ms, invite.end_ms)
+  assert_eq(parsed.location, invite.location)
+  assert_eq(parsed.organizer, invite.organizer)
+  assert_eq(parsed.status, mail_core::RsvpStatus::Accepted)
+
+  // Missing organizer email must be rejected instead of emitting invalid RFC 5546 reply.
+  let no_org = mail_core::CalendarInvite::{
+    uid: "evt-no-org@example.com",
+    summary: "No Org",
+    start_ms: 1798711200000L,
+    end_ms: 1798714800000L,
+    location: "",
+    organizer: mail_core::Address::new("", ""),
+    status: .NeedsAction,
+  }
+  match build_rsvp_reply_ics(no_org, attendee, .Accepted, 1798700000000L) {
+    Ok(_) => panic("expected Err when organizer email is empty")
+    Err(_) => ()
+  }
+}
+
+test "parse_calendar_invite rejects calendar without VEVENT" {
+  let empty = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+  match parse_calendar_invite(empty) {
+    Ok(_) => panic("expected Err for calendar without VEVENT")
+    Err(_) => ()
+  }
+}

@@ -1,13 +1,17 @@
 [workspace]
 members = [
   "packages/mail_core",
+  "packages/mail_html",
   "packages/mail_proto",
+  "packages/mail_store",
   "packages/mail_ui",
 ]
 
 [workspace.dependencies]
 mail_core = { path = "packages/mail_core" }
+mail_html = { path = "packages/mail_html" }
 mail_proto = { path = "packages/mail_proto" }
+mail_store = { path = "packages/mail_store" }
 mail_ui = { path = "packages/mail_ui" }
 
 # Invar (pinned to invar-ui main compatible rev)
@@ -68,4 +72,4 @@ sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0
 tcp = { git = "https://github.com/AFK-surf/pion-native.git", tag = "tcp-v0.1.6", subdir = "packages/tcp" }
 
 [native]
-allow_deps = ["crypto_accel", "halt", "hostapi", "keyring", "tcp", "udp"]
+allow_deps = ["crypto_accel", "fs_ops", "halt", "hostapi", "keyring", "sqlite", "tcp", "udp"]

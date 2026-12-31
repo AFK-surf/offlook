@@ -1,0 +1,94 @@
+///| Tests for SQLite WAL pragmas and idempotent versioned schema migrations.
+
+import "fs_ops"
+import "sqlite"
+
+fn bytes_to_hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    let hi = (v >> 4) & 0x0F
+    let lo = v & 0x0F
+    sb.write_string(digits.slice(hi, hi + 1))
+    sb.write_string(digits.slice(lo, lo + 1))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn make_temp_dir(prefix : String) -> String {
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => bytes_to_hex(b)
+    Err(e) => panic("random_bytes failed: " + e.message())
+  }
+  let dir = ".mail_store_test_" + prefix + "_" + rnd
+  match fs_ops::mkdir_p(dir, mode=0) {
+    Ok(_) => dir
+    Err(e) => panic("mkdir_p failed: " + e.message())
+  }
+}
+
+fn cleanup_temp_dir(dir : String) -> Unit {
+  let _ = fs_ops::remove(dir, recursive=true)
+}
+
+test "migrate is idempotent on in-memory sqlite" {
+  let db = match sqlite::Db::open_in_memory(busy_timeout_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("open_in_memory failed: " + e.message)
+  }
+  match apply_pragmas(db) {
+    Ok(_) => ()
+    Err(e) => panic("apply_pragmas failed: " + e.message())
+  }
+  let v1 = match migrate(db, now_ms=1000L) {
+    Ok(v) => v
+    Err(e) => panic("migrate v1 failed: " + e.message())
+  }
+  assert(v1 == current_schema_version)
+  let v2 = match migrate(db, now_ms=2000L) {
+    Ok(v) => v
+    Err(e) => panic("second migrate failed: " + e.message())
+  }
+  assert(v2 == current_schema_version)
+  let ver = match schema_version(db) {
+    Ok(v) => v
+    Err(e) => panic("schema_version failed: " + e.message())
+  }
+  assert(ver == 1L)
+  let _ = db.close()
+}
+
+test "file-backed MailStore enables WAL journal mode" {
+  let dir = make_temp_dir("wal")
+  let db_path = dir + "/mail.db"
+  let store = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("MailStore::open failed: " + e.message())
+    }
+  }
+  let mode = match store.journal_mode() {
+    Ok(m) => m
+    Err(e) => {
+      let _ = store.close()
+      cleanup_temp_dir(dir)
+      panic("journal_mode failed: " + e.message())
+    }
+  }
+  assert(mode == "wal")
+  let ver = match store.schema_version() {
+    Ok(v) => v
+    Err(e) => {
+      let _ = store.close()
+      cleanup_temp_dir(dir)
+      panic("schema_version failed: " + e.message())
+    }
+  }
+  assert(ver == current_schema_version)
+  let _ = store.close()
+  cleanup_temp_dir(dir)
+}
