@@ -1,0 +1,199 @@
+///| SQLite WAL setup and versioned idempotent schema migrations for Offlook.
+
+import "sqlite"
+
+pub let current_schema_version : Int64 = 1L
+
+#derive(Eq)
+pub enum StoreError {
+  Sqlite(Int, String)
+  Codec(String)
+  InvalidInput(String)
+  NotFound(String)
+  Io(String)
+}
+
+pub fn StoreError::message(self : StoreError) -> String {
+  match self {
+    .Sqlite(code, msg) => "sqlite(" + code.to_string() + "): " + msg
+    .Codec(msg) => "codec: " + msg
+    .InvalidInput(msg) => "invalid input: " + msg
+    .NotFound(msg) => "not found: " + msg
+    .Io(msg) => "io: " + msg
+  }
+}
+
+fn map_sql_err(e : sqlite::SqliteError) -> StoreError {
+  StoreError::Sqlite(e.code, e.message)
+}
+
+///| Applies WAL, foreign-key enforcement, and busy timeout pragmas.
+///| Compatible with both file-backed and `:memory:` databases.
+pub fn apply_pragmas(db : sqlite::Db) -> Result[Unit, StoreError] {
+  let pragmas = [
+    "PRAGMA journal_mode=WAL;",
+    "PRAGMA foreign_keys=ON;",
+    "PRAGMA busy_timeout=5000;",
+  ]
+  for sql in pragmas {
+    match db.exec(sql) {
+      Ok(_) => ()
+      Err(e) => return Err(map_sql_err(e))
+    }
+  }
+  Ok(())
+}
+
+///| Reads the current `PRAGMA journal_mode;` string (lowercased by SQLite, e.g. `"wal"` or `"memory"`).
+pub fn query_journal_mode(db : sqlite::Db) -> Result[String, StoreError] {
+  let stmt = match db.prepare("PRAGMA journal_mode;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_text(0) {
+      Ok(mode) => Ok(mode)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok("")
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+///| Returns the highest applied schema version, or `0` if none applied yet.
+pub fn schema_version(db : sqlite::Db) -> Result[Int64, StoreError] {
+  match
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let stmt = match db.prepare("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0L)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+fn apply_migration_v1(db : sqlite::Db, now_ms : Int64) -> Result[Unit, StoreError] {
+  let ddls = [
+    "CREATE TABLE IF NOT EXISTS accounts (" +
+    "id TEXT PRIMARY KEY, " +
+    "display_name TEXT NOT NULL, " +
+    "email TEXT NOT NULL, " +
+    "provider TEXT NOT NULL, " +
+    "cursor_kind TEXT, " +
+    "cursor_value TEXT, " +
+    "status_kind TEXT NOT NULL, " +
+    "status_error TEXT, " +
+    "updated_at_ms INTEGER NOT NULL" +
+    ");",
+    "CREATE TABLE IF NOT EXISTS messages (" +
+    "id TEXT NOT NULL, " +
+    "account_id TEXT NOT NULL, " +
+    "thread_id TEXT NOT NULL, " +
+    "folder TEXT NOT NULL, " +
+    "message_id TEXT NOT NULL, " +
+    "in_reply_to TEXT, " +
+    "references_json TEXT NOT NULL, " +
+    "from_name TEXT NOT NULL, " +
+    "from_email TEXT NOT NULL, " +
+    "to_json TEXT NOT NULL, " +
+    "cc_json TEXT NOT NULL, " +
+    "subject TEXT NOT NULL, " +
+    "body_text TEXT NOT NULL, " +
+    "body_html TEXT, " +
+    "sent_at_ms INTEGER NOT NULL, " +
+    "unread INTEGER NOT NULL, " +
+    "starred INTEGER NOT NULL, " +
+    "attachments_json TEXT NOT NULL, " +
+    "invite_json TEXT, " +
+    "updated_at_ms INTEGER NOT NULL, " +
+    "PRIMARY KEY (account_id, id)" +
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_sent ON messages(account_id, folder, sent_at_ms DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_messages_thread_sent ON messages(thread_id, sent_at_ms ASC);",
+    "CREATE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id);",
+    "CREATE TABLE IF NOT EXISTS outbox (" +
+    "seq INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "id TEXT NOT NULL UNIQUE, " +
+    "account_id TEXT NOT NULL, " +
+    "draft_id TEXT NOT NULL, " +
+    "draft_json TEXT NOT NULL, " +
+    "send_after_ms INTEGER NOT NULL, " +
+    "state TEXT NOT NULL, " +
+    "last_error TEXT, " +
+    "created_at_ms INTEGER NOT NULL" +
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_outbox_state_send_after ON outbox(state, send_after_ms ASC);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_draft ON outbox(account_id, draft_id) WHERE draft_id != '' AND state IN ('pending', 'sending');",
+    "CREATE TABLE IF NOT EXISTS undo_log (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "account_id TEXT NOT NULL DEFAULT '', " +
+    "action_kind TEXT NOT NULL, " +
+    "payload_json TEXT NOT NULL, " +
+    "created_at_ms INTEGER NOT NULL, " +
+    "expires_at_ms INTEGER NOT NULL" +
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_undo_log_created ON undo_log(id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_undo_log_account_id ON undo_log(account_id, id DESC);",
+  ]
+  for ddl in ddls {
+    match db.exec(ddl) {
+      Ok(_) => ()
+      Err(e) => return Err(map_sql_err(e))
+    }
+  }
+  let stmt = match
+  db.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, ?);") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_int64(1, now_ms) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(_) => Ok(())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+///| Runs all pending migrations idempotently inside a transaction.
+pub fn migrate(db : sqlite::Db, now_ms~ : Int64 = 0L) -> Result[Int64, StoreError] {
+  let ver = match schema_version(db) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if ver >= current_schema_version {
+    return Ok(ver)
+  }
+  db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+      if ver < 1L {
+        match apply_migration_v1(tx, now_ms) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(current_schema_version)
+    },
+    map_sql_err,
+  )
+}

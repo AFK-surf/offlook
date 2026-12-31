@@ -1,0 +1,1241 @@
+///| End-to-end tests for MailStore: WAL disk persistence, CJK BM25 search,
+///| undoable actions, 5-second undo-send outbox state machine, and CRUD.
+
+import "mail_core"
+
+fn sample_account(
+  id : String,
+  name : String,
+  email : String,
+  provider : mail_core::ProviderKind,
+  cursor : Option[mail_core::SyncCursor],
+) -> mail_core::Account {
+  mail_core::Account::{
+    id,
+    display_name: name,
+    email,
+    provider,
+    cursor,
+    status: .Idle,
+  }
+}
+
+fn sample_msg(
+  id : String,
+  account_id : String,
+  folder : mail_core::FolderKind,
+  message_id : String,
+  in_reply_to : Option[String],
+  references : Array[String],
+  from_name : String,
+  from_email : String,
+  to_email : String,
+  subject : String,
+  body_text : String,
+  sent_at_ms : Int64,
+  unread : Bool,
+  attachments : Array[mail_core::Attachment],
+  invite : Option[mail_core::CalendarInvite],
+) -> mail_core::Message {
+  mail_core::Message::{
+    id,
+    account_id,
+    folder,
+    message_id,
+    in_reply_to,
+    references,
+    from: mail_core::Address::new(from_name, from_email),
+    to: [mail_core::Address::new("Alex", to_email)],
+    cc: [],
+    subject,
+    body_text,
+    body_html: None,
+    sent_at_ms,
+    unread,
+    starred: false,
+    attachments,
+    invite,
+  }
+}
+
+fn folder_unread_count(
+  counts : Array[(mail_core::FolderKind, Int)],
+  target : mail_core::FolderKind,
+) -> Int {
+  for pair in counts {
+    if pair.0 == target {
+      return pair.1
+    }
+  }
+  -1
+}
+
+test "disk SQLite WAL persistence across close and reopen with FTS hydration" {
+  let dir = make_temp_dir("persist")
+  let db_path = dir + "/offlook.db"
+
+  // Phase 1: open, populate accounts, bilingual messages, RFC 5322 chain, and outbox.
+  let store1 = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("open phase 1 failed: " + e.message())
+    }
+  }
+  match store1.journal_mode() {
+    Ok(m) => assert(m == "wal")
+    Err(e) => {
+      let _ = store1.close()
+      cleanup_temp_dir(dir)
+      panic("journal_mode failed: " + e.message())
+    }
+  }
+  let acc1 = sample_account(
+    "acc-work",
+    "Work Mail",
+    "alex@example.com",
+    .Gmail,
+    Some(.GmailHistory("hist-1001")),
+  )
+  let acc2 = sample_account(
+    "acc-personal",
+    "Personal Mail",
+    "alex.home@example.org",
+    .Imap,
+    Some(.ImapUid(55L)),
+  )
+  match store1.upsert_account(acc1, now_ms=100L) {
+    Ok(_) => ()
+    Err(e) => panic("upsert acc1 failed: " + e.message())
+  }
+  match store1.upsert_account(acc2, now_ms=100L) {
+    Ok(_) => ()
+    Err(e) => panic("upsert acc2 failed: " + e.message())
+  }
+  match store1.update_cursor("acc-work", Some(.GmailHistory("hist-2048")), now_ms=200L) {
+    Ok(_) => ()
+    Err(e) => panic("update_cursor failed: " + e.message())
+  }
+  match store1.update_sync_status("acc-personal", .Error("temporary timeout"), now_ms=210L) {
+    Ok(_) => ()
+    Err(e) => panic("update_sync_status failed: " + e.message())
+  }
+
+  let att = mail_core::Attachment::{
+    id: "att-q4",
+    filename: "Q4-budget-plan.pdf",
+    content_type: "application/pdf",
+    size_bytes: 4096L,
+    inline: false,
+  }
+  // Insert reply BEFORE root to verify RFC 5322 thread reconciliation on disk.
+  let m_reply = sample_msg(
+    "m2",
+    "acc-work",
+    .Inbox,
+    "<reply-1@example.com>",
+    Some("<root-1@example.com>"),
+    ["<root-1@example.com>"],
+    "Maya",
+    "maya@example.org",
+    "alex@example.com",
+    "Re: 季度预算复核",
+    "已经更新季度预算表格，请查看附件。",
+    2000L,
+    true,
+    [att],
+    None,
+  )
+  let m_root = sample_msg(
+    "m1",
+    "acc-work",
+    .Inbox,
+    "<root-1@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "季度预算复核",
+    "请在本周五前确认第四季度预算方案。",
+    1000L,
+    false,
+    [],
+    None,
+  )
+  let m_en = sample_msg(
+    "m3",
+    "acc-personal",
+    .Inbox,
+    "<arch-1@example.net>",
+    None,
+    [],
+    "Sam",
+    "sam@example.net",
+    "alex.home@example.org",
+    "Offlook SQLite Architecture",
+    "WAL mode keeps reads fast while background sync commits batches.",
+    3000L,
+    true,
+    [],
+    None,
+  )
+  match store1.upsert_messages([m_reply, m_root, m_en], now_ms=300L) {
+    Ok(n) => assert(n == 3)
+    Err(e) => panic("upsert_messages failed: " + e.message())
+  }
+
+  let draft = mail_core::DraftPayload::{
+    draft_id: "draft-persist-1",
+    account_id: "acc-work",
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Re: 季度预算复核",
+    body_text: "收到，明早确认。",
+    in_reply_to: Some("<reply-1@example.com>"),
+  }
+  let persisted_outbox_id = match store1.enqueue_send(draft, 4000L, delay_ms=5000L) {
+    Ok(id) => {
+      assert(id != "")
+      id
+    }
+    Err(e) => panic("enqueue_send failed: " + e.message())
+  }
+  match store1.close() {
+    Ok(_) => ()
+    Err(e) => panic("close phase 1 failed: " + e.message())
+  }
+
+  // Phase 2: reopen the exact same file and verify everything persisted + FTS hydrated.
+  let store2 = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("open phase 2 failed: " + e.message())
+    }
+  }
+  assert(store2.fts_doc_count() == 3)
+
+  let reloaded_acc1 = match store2.get_account("acc-work") {
+    Ok(Some(a)) => a
+    _ => panic("expected acc-work after reopen")
+  }
+  assert(reloaded_acc1.cursor == Some(.GmailHistory("hist-2048")))
+  let reloaded_acc2 = match store2.get_account("acc-personal") {
+    Ok(Some(a)) => a
+    _ => panic("expected acc-personal after reopen")
+  }
+  assert(reloaded_acc2.status == .Error("temporary timeout"))
+
+  let snap_cjk = match store2.query_snapshot(None, .Inbox, "季度预算", None, 4500L) {
+    Ok(s) => s
+    Err(e) => panic("query_snapshot cjk failed: " + e.message())
+  }
+  assert(snap_cjk.threads.length() == 1)
+  assert(snap_cjk.threads[0].message_count == 2)
+  assert(snap_cjk.threads[0].has_attachment)
+
+  let tid = snap_cjk.threads[0].thread_id
+  let snap_sel = match store2.query_snapshot(None, .Inbox, "", Some(tid), 4500L) {
+    Ok(s) => s
+    Err(e) => panic("query_snapshot selected failed: " + e.message())
+  }
+  assert(snap_sel.active_messages.length() == 2)
+  assert(snap_sel.active_messages[0].id == "m1")
+  assert(snap_sel.active_messages[1].id == "m2")
+
+  let snap_en = match store2.query_snapshot(None, .Inbox, "Architecture", None, 4500L) {
+    Ok(s) => s
+    Err(e) => panic("query_snapshot en failed: " + e.message())
+  }
+  assert(snap_en.threads.length() == 1)
+  assert(snap_en.threads[0].subject == "Offlook SQLite Architecture")
+
+  let persisted_outbox = match store2.get_outbox_item(persisted_outbox_id) {
+    Ok(Some(item)) => item
+    _ => panic("expected persisted outbox item")
+  }
+  assert(persisted_outbox.state == .Pending)
+  assert(persisted_outbox.send_after_ms == 9000L)
+  assert(persisted_outbox.draft.draft_id == "draft-persist-1")
+  assert(persisted_outbox.draft.body_text == "收到，明早确认。")
+
+  let _ = store2.close()
+  cleanup_temp_dir(dir)
+}
+
+test "CJK and English BM25 ranking combined with structured search operators" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-work", "Work", "alex@example.com", .Gmail, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-side", "Side", "side@example.org", .Outlook, None),
+  )
+
+  let pdf = mail_core::Attachment::{
+    id: "att-1",
+    filename: "design-spec.pdf",
+    content_type: "application/pdf",
+    size_bytes: 2048L,
+    inline: false,
+  }
+  // Older message with high term frequency for "架构评审" should outrank newer 1-mention msg.
+  let m_high_cjk = sample_msg(
+    "m-cjk-high",
+    "acc-work",
+    .Inbox,
+    "<cjk-high@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "架构评审：存储引擎架构评审结论",
+    "本次架构评审聚焦 SQLite WAL，架构评审通过并附带详细文档。",
+    1000L,
+    true,
+    [pdf],
+    None,
+  )
+  let m_low_cjk = sample_msg(
+    "m-cjk-low",
+    "acc-work",
+    .Inbox,
+    "<cjk-low@example.com>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "alex@example.com",
+    "周会纪要",
+    "下周安排一次简单的架构评审，另外还有其他事项需要逐项同步，包含发布排期、文档整理、测试覆盖率、性能监控和客户端打包流程。",
+    5000L,
+    false,
+    [],
+    None,
+  )
+  let m_en_high = sample_msg(
+    "m-en-high",
+    "acc-side",
+    .Inbox,
+    "<en-high@example.org>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "side@example.org",
+    "Invoice payment invoice reminder",
+    "Please review the attached invoice before Friday.",
+    2000L,
+    true,
+    [pdf],
+    None,
+  )
+  let m_en_low = sample_msg(
+    "m-en-low",
+    "acc-side",
+    .Inbox,
+    "<en-low@example.org>",
+    None,
+    [],
+    "Sam",
+    "sam@example.net",
+    "side@example.org",
+    "Quarterly sync notes",
+    "We briefly mentioned one invoice at the end of the long quarterly planning meeting covering roadmap, hiring, and release milestones.",
+    6000L,
+    false,
+    [],
+    None,
+  )
+  let m_trash = sample_msg(
+    "m-trash",
+    "acc-work",
+    .Trash,
+    "<trash@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "Deleted 架构评审",
+    "架构评审草稿已删除。",
+    9000L,
+    true,
+    [],
+    None,
+  )
+  match store.upsert_messages([m_high_cjk, m_low_cjk, m_en_high, m_en_low, m_trash]) {
+    Ok(n) => assert(n == 5)
+    Err(e) => panic("upsert_messages failed: " + e.message())
+  }
+
+  // CJK BM25 ranking: m-cjk-high ranks ahead of newer m-cjk-low; Trash excluded.
+  let cjk_snap = match store.query_snapshot(None, .Inbox, "架构评审", None, 10000L) {
+    Ok(s) => s
+    Err(e) => panic("cjk search failed: " + e.message())
+  }
+  assert(cjk_snap.threads.length() == 2)
+  assert(cjk_snap.threads[0].message_ids[0] == "m-cjk-high")
+  assert(cjk_snap.threads[1].message_ids[0] == "m-cjk-low")
+
+  // English BM25 ranking: m-en-high ranks ahead of newer m-en-low.
+  let en_snap = match store.query_snapshot(None, .Inbox, "invoice", None, 10000L) {
+    Ok(s) => s
+    Err(e) => panic("en search failed: " + e.message())
+  }
+  assert(en_snap.threads.length() == 2)
+  assert(en_snap.threads[0].message_ids[0] == "m-en-high")
+  assert(en_snap.threads[1].message_ids[0] == "m-en-low")
+
+  // Combined structured operators + CJK free term.
+  let combo = match store.query_snapshot(
+    None,
+    .Inbox,
+    "from:lin@example.com has:attachment is:unread account:acc-work 架构评审",
+    None,
+    10000L,
+  ) {
+    Ok(s) => s
+    Err(e) => panic("combo search failed: " + e.message())
+  }
+  assert(combo.threads.length() == 1)
+  assert(combo.threads[0].message_ids[0] == "m-cjk-high")
+
+  // Account filter alone isolates acc-side.
+  let side_only = match store.query_snapshot(
+    None,
+    .Inbox,
+    "from:lin@example.com has:attachment account:acc-side",
+    None,
+    10000L,
+  ) {
+    Ok(s) => s
+    Err(e) => panic("account filter failed: " + e.message())
+  }
+  assert(side_only.threads.length() == 1)
+  assert(side_only.threads[0].message_ids[0] == "m-en-high")
+
+  // Trash folder search finds trashed message.
+  let trash_snap = match store.query_snapshot(None, .Trash, "架构评审", None, 10000L) {
+    Ok(s) => s
+    Err(e) => panic("trash search failed: " + e.message())
+  }
+  assert(trash_snap.threads.length() == 1)
+  assert(trash_snap.threads[0].message_ids[0] == "m-trash")
+
+  let _ = store.close()
+}
+
+test "archive, trash, set_read, set_starred, respond_invite and undo restore exact state" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-1", "Main", "alex@example.com", .Gmail, None),
+  )
+  let invite = mail_core::CalendarInvite::{
+    uid: "evt-design-sync",
+    summary: "Offlook Design Sync",
+    start_ms: 50000L,
+    end_ms: 53600L,
+    location: "Room A",
+    organizer: mail_core::Address::new("Lin", "lin@example.com"),
+    status: .NeedsAction,
+  }
+  let m1 = sample_msg(
+    "m1",
+    "acc-1",
+    .Inbox,
+    "<t1@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "Thread One",
+    "First unread thread",
+    1000L,
+    true,
+    [],
+    None,
+  )
+  let m2 = sample_msg(
+    "m2",
+    "acc-1",
+    .Inbox,
+    "<t2@example.com>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "alex@example.com",
+    "Thread Two",
+    "Second unread thread",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let m3 = sample_msg(
+    "m3",
+    "acc-1",
+    .Inbox,
+    "<t3@example.com>",
+    None,
+    [],
+    "Sam",
+    "sam@example.net",
+    "alex@example.com",
+    "Thread Three Invite",
+    "Please RSVP for design sync",
+    3000L,
+    true,
+    [],
+    Some(invite),
+  )
+  let _ = store.upsert_messages([m1, m2, m3])
+
+  let init_snap = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 100L) {
+    Ok(s) => s
+    Err(e) => panic("init snapshot failed: " + e.message())
+  }
+  assert(folder_unread_count(init_snap.unread_by_folder, .Inbox) == 3)
+  assert(folder_unread_count(init_snap.unread_by_folder, .Archive) == 0)
+  assert(folder_unread_count(init_snap.unread_by_folder, .Trash) == 0)
+
+  let t1 = "acc-1:t1@example.com"
+  let t2 = "acc-1:t2@example.com"
+  let t3 = "acc-1:t3@example.com"
+
+  // 1) Archive t1
+  let undo_arch = match store.archive_threads([t1], now_ms=1000L) {
+    Ok(id) => id
+    Err(e) => panic("archive_threads failed: " + e.message())
+  }
+  assert(undo_arch > 0L)
+  let snap1 = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 1010L) {
+    Ok(s) => s
+    Err(e) => panic("snap1 failed: " + e.message())
+  }
+  assert(folder_unread_count(snap1.unread_by_folder, .Inbox) == 2)
+  assert(folder_unread_count(snap1.unread_by_folder, .Archive) == 1)
+  assert(snap1.pending_undo_id == Some(undo_arch))
+  assert(snap1.pending_undo_label is Some(_))
+
+  // 2) Trash t2
+  let undo_trash = match store.trash_threads([t2], now_ms=1100L) {
+    Ok(id) => id
+    Err(e) => panic("trash_threads failed: " + e.message())
+  }
+  assert(undo_trash > undo_arch)
+  let snap2 = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 1110L) {
+    Ok(s) => s
+    Err(e) => panic("snap2 failed: " + e.message())
+  }
+  assert(folder_unread_count(snap2.unread_by_folder, .Inbox) == 1)
+  assert(folder_unread_count(snap2.unread_by_folder, .Trash) == 1)
+
+  // 3) Mark t3 as read, star t3, and accept invite on m3
+  let _ = store.set_read([t3], true, now_ms=1200L)
+  let snap3 = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 1210L) {
+    Ok(s) => s
+    Err(e) => panic("snap3 failed: " + e.message())
+  }
+  assert(folder_unread_count(snap3.unread_by_folder, .Inbox) == 0)
+
+  let _ = store.set_starred(t3, true, now_ms=1300L)
+  let _ = store.respond_invite("m3", "evt-design-sync", .Accepted, now_ms=1400L)
+  let m3_after = match store.get_message("m3") {
+    Ok(Some(m)) => m
+    _ => panic("expected m3")
+  }
+  assert(m3_after.starred)
+  match m3_after.invite {
+    Some(inv) => assert(inv.status == .Accepted)
+    None => panic("expected invite on m3")
+  }
+
+  // Undo in reverse: RSVP -> Star -> MarkRead -> Trash -> Archive (by id)
+  assert(store.undo_last(1500L) == Ok(true))
+  let m3_rsvp_undone = match store.get_message("m3") {
+    Ok(Some(m)) => m
+    _ => panic("expected m3")
+  }
+  match m3_rsvp_undone.invite {
+    Some(inv) => assert(inv.status == .NeedsAction)
+    None => panic("expected invite after undo")
+  }
+
+  assert(store.undo_last(1510L) == Ok(true))
+  let m3_star_undone = match store.get_message("m3") {
+    Ok(Some(m)) => m
+    _ => panic("expected m3")
+  }
+  assert(!m3_star_undone.starred)
+
+  assert(store.undo_last(1520L) == Ok(true))
+  assert(store.undo_last(1530L) == Ok(true))
+  assert(store.undo_by_id(undo_arch, 1540L) == Ok(true))
+
+  // Everything is 100% restored to original folders and unread counts.
+  let final_snap = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 1550L) {
+    Ok(s) => s
+    Err(e) => panic("final_snap failed: " + e.message())
+  }
+  assert(folder_unread_count(final_snap.unread_by_folder, .Inbox) == 3)
+  assert(folder_unread_count(final_snap.unread_by_folder, .Archive) == 0)
+  assert(folder_unread_count(final_snap.unread_by_folder, .Trash) == 0)
+  assert(final_snap.threads.length() == 3)
+  assert(final_snap.pending_undo_id is None)
+
+  let _ = store.close()
+}
+
+test "outbox 5-second undo-send state machine" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let draft_a = mail_core::DraftPayload::{
+    draft_id: "draft-a",
+    account_id: "acc-1",
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Cancel me",
+    body_text: "Oops forgot attachment",
+    in_reply_to: None,
+  }
+  let draft_b = mail_core::DraftPayload::{
+    draft_id: "draft-b",
+    account_id: "acc-1",
+    to: [mail_core::Address::new("Maya", "maya@example.org")],
+    cc: [],
+    subject: "Send me",
+    body_text: "All good to go",
+    in_reply_to: None,
+  }
+  let draft_c = mail_core::DraftPayload::{
+    draft_id: "draft-c",
+    account_id: "acc-1",
+    to: [mail_core::Address::new("Sam", "sam@example.net")],
+    cc: [],
+    subject: "Fail me",
+    body_text: "Will hit SMTP error",
+    in_reply_to: None,
+  }
+
+  let id_a = match store.enqueue_send(draft_a, 1000L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("enqueue A failed: " + e.message())
+  }
+  let id_b = match store.enqueue_send(draft_b, 1500L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("enqueue B failed: " + e.message())
+  }
+  let id_c = match store.enqueue_send(draft_c, 2000L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("enqueue C failed: " + e.message())
+  }
+
+  // Before deadline (5999 < 6000): nothing is due.
+  let early = match store.claim_due_sends(5999L) {
+    Ok(xs) => xs
+    Err(e) => panic("claim early failed: " + e.message())
+  }
+  assert(early.is_empty())
+
+  // Cancel draft A before deadline -> returns original draft and marks cancelled.
+  let cancelled = match store.cancel_pending_send(id_a) {
+    Ok(opt) => opt
+    Err(e) => panic("cancel A failed: " + e.message())
+  }
+  assert(cancelled == Some(draft_a))
+  let item_a = match store.get_outbox_item(id_a) {
+    Ok(Some(it)) => it
+    _ => panic("expected outbox A")
+  }
+  assert(item_a.state == .Cancelled)
+  // Second cancel is a no-op.
+  assert(store.cancel_pending_send(id_a) == Ok(None))
+
+  // At 6500ms: only draft B is due (A is cancelled, C is due at 7000ms).
+  let due1 = match store.claim_due_sends(6500L) {
+    Ok(xs) => xs
+    Err(e) => panic("claim due1 failed: " + e.message())
+  }
+  assert(due1.length() == 1)
+  assert(due1[0].id == id_b)
+  assert(due1[0].state == .Sending)
+  // Cannot cancel once claimed as sending.
+  assert(store.cancel_pending_send(id_b) == Ok(None))
+
+  // Mark B sent.
+  match store.mark_send_sent(id_b) {
+    Ok(_) => ()
+    Err(e) => panic("mark_send_sent failed: " + e.message())
+  }
+  let item_b = match store.get_outbox_item(id_b) {
+    Ok(Some(it)) => it
+    _ => panic("expected outbox B")
+  }
+  assert(item_b.state == .Sent)
+  assert(item_b.last_error is None)
+
+  // At 7000ms: draft C is claimed and marked failed.
+  let due2 = match store.claim_due_sends(7000L) {
+    Ok(xs) => xs
+    Err(e) => panic("claim due2 failed: " + e.message())
+  }
+  assert(due2.length() == 1)
+  assert(due2[0].id == id_c)
+  match store.mark_send_failed(id_c, "smtp 421 try again later") {
+    Ok(_) => ()
+    Err(e) => panic("mark_send_failed failed: " + e.message())
+  }
+  let item_c = match store.get_outbox_item(id_c) {
+    Ok(Some(it)) => it
+    _ => panic("expected outbox C")
+  }
+  assert(item_c.state == .Failed)
+  assert(item_c.last_error == Some("smtp 421 try again later"))
+
+  let _ = store.close()
+}
+
+test "delete_messages and delete_account keep SQLite and FTS synchronized" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-a", "A", "a@example.com", .Gmail, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-b", "B", "b@example.org", .Imap, None),
+  )
+  let m1 = sample_msg(
+    "m1",
+    "acc-a",
+    .Inbox,
+    "<m1@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "a@example.com",
+    "Alpha Token",
+    "UniqueKeywordAlpha",
+    1000L,
+    true,
+    [],
+    None,
+  )
+  let m2 = sample_msg(
+    "m2",
+    "acc-b",
+    .Inbox,
+    "<m2@example.org>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "b@example.org",
+    "Beta Token",
+    "UniqueKeywordBeta",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([m1, m2])
+  assert(store.fts_doc_count() == 2)
+
+  match store.delete_messages(["m1"]) {
+    Ok(n) => assert(n == 1)
+    Err(e) => panic("delete_messages failed: " + e.message())
+  }
+  assert(store.fts_doc_count() == 1)
+  assert(store.get_message("m1") == Ok(None))
+  let snap_alpha = match store.query_snapshot(None, .Inbox, "UniqueKeywordAlpha", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic("query alpha failed: " + e.message())
+  }
+  assert(snap_alpha.threads.is_empty())
+
+  match store.delete_account("acc-b") {
+    Ok(_) => ()
+    Err(e) => panic("delete_account failed: " + e.message())
+  }
+  assert(store.fts_doc_count() == 0)
+  assert(store.get_account("acc-b") == Ok(None))
+  let snap_beta = match store.query_snapshot(None, .Inbox, "UniqueKeywordBeta", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic("query beta failed: " + e.message())
+  }
+  assert(snap_beta.threads.is_empty())
+
+  let _ = store.close()
+}
+
+test "cross-folder thread and search subset preserve persisted thread_id for select and actions" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-work", "Work", "alex@example.com", .Gmail, None),
+  )
+  // Root message is in Sent; reply is in Inbox.
+  let root = sample_msg(
+    "m-root",
+    "acc-work",
+    .Sent,
+    "<root-cf@example.com>",
+    None,
+    [],
+    "Alex",
+    "alex@example.com",
+    "lin@example.com",
+    "Launch Checklist",
+    "Sharing the initial checklist.",
+    1000L,
+    false,
+    [],
+    None,
+  )
+  let reply = sample_msg(
+    "m-reply",
+    "acc-work",
+    .Inbox,
+    "<reply-cf@example.com>",
+    Some("<root-cf@example.com>"),
+    ["<root-cf@example.com>"],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "Re: Launch Checklist",
+    "Approved with exact_unique_token_cf99.",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([root, reply])
+
+  // Inbox view only sees the reply, yet thread_id MUST equal persisted root thread_id.
+  let inbox_snap = match store.query_snapshot(Some("acc-work"), .Inbox, "", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic("inbox_snap failed: " + e.message())
+  }
+  assert(inbox_snap.threads.length() == 1)
+  let tid = inbox_snap.threads[0].thread_id
+  assert(tid == "acc-work:root-cf@example.com")
+
+  // Search subset matching only the reply ALSO preserves the persisted thread_id.
+  let search_snap = match
+  store.query_snapshot(Some("acc-work"), .Inbox, "exact_unique_token_cf99", Some(tid), 3000L) {
+    Ok(s) => s
+    Err(e) => panic("search_snap failed: " + e.message())
+  }
+  assert(search_snap.threads.length() == 1)
+  assert(search_snap.threads[0].thread_id == tid)
+  // Selecting `tid` returns the full conversation (both Sent root and Inbox reply).
+  assert(search_snap.active_messages.length() == 2)
+  assert(search_snap.active_messages[0].id == "m-root")
+  assert(search_snap.active_messages[1].id == "m-reply")
+
+  // Actions using `tid` match and update the persisted rows (never 0 rows).
+  let read_undo = match store.set_read([tid], true, now_ms=3100L) {
+    Ok(id) => id
+    Err(e) => panic("set_read failed: " + e.message())
+  }
+  assert(read_undo > 0L)
+  let after_read = match store.get_message("m-reply", account_id=Some("acc-work")) {
+    Ok(Some(m)) => m
+    _ => panic("expected m-reply")
+  }
+  assert(!after_read.unread)
+
+  let arch_undo = match store.archive_threads([tid], now_ms=3200L) {
+    Ok(id) => id
+    Err(e) => panic("archive_threads failed: " + e.message())
+  }
+  assert(arch_undo > read_undo)
+  // Independently mark unread while archived, then undo archive -> folder restores to Inbox
+  // while independent unread state is preserved (P2).
+  let _ = store.set_read([tid], false, now_ms=3300L)
+  assert(store.undo_by_id(arch_undo, 3400L) == Ok(true))
+  let after_undo = match store.get_message("m-reply", account_id=Some("acc-work")) {
+    Ok(Some(m)) => m
+    _ => panic("expected m-reply after undo")
+  }
+  assert(after_undo.folder == .Inbox)
+  assert(after_undo.unread)
+
+  let _ = store.close()
+}
+
+test "delete_messages reconciles thread_id after deleting root message" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let root = sample_msg(
+    "m-root",
+    "acc-1",
+    .Inbox,
+    "<root-del@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "alex@example.com",
+    "Root subject",
+    "Root body",
+    1000L,
+    false,
+    [],
+    None,
+  )
+  let child = sample_msg(
+    "m-child",
+    "acc-1",
+    .Inbox,
+    "<child-del@example.com>",
+    Some("<root-del@example.com>"),
+    ["<root-del@example.com>"],
+    "Maya",
+    "maya@example.org",
+    "alex@example.com",
+    "Re: Root subject",
+    "Child body",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([root, child])
+  let before = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic("before failed: " + e.message())
+  }
+  assert(before.threads[0].thread_id == "acc-1:root-del@example.com")
+
+  match store.delete_messages(["m-root"], account_id=Some("acc-1")) {
+    Ok(n) => assert(n == 1)
+    Err(e) => panic("delete_messages failed: " + e.message())
+  }
+  let after = match store.query_snapshot(Some("acc-1"), .Inbox, "", None, 3100L) {
+    Ok(s) => s
+    Err(e) => panic("after failed: " + e.message())
+  }
+  assert(after.threads.length() == 1)
+  assert(after.threads[0].thread_id == "acc-1:child-del@example.com")
+  let _ = store.close()
+}
+
+test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash recovery on reopen" {
+  let dir = make_temp_dir("outbox_recover")
+  let db_path = dir + "/outbox.db"
+  let store1 = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("open failed: " + e.message())
+    }
+  }
+  let draft = mail_core::DraftPayload::{
+    draft_id: "draft-reusable",
+    account_id: "acc-1",
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "First try",
+    body_text: "Initial draft body",
+    in_reply_to: None,
+  }
+  let id1 = match store1.enqueue_send(draft, 1000L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("enqueue 1 failed: " + e.message())
+  }
+  // Duplicate active enqueue of same (account_id, draft_id) is rejected.
+  match store1.enqueue_send(draft, 1100L, delay_ms=5000L) {
+    Err(StoreError::InvalidInput(_)) => ()
+    _ => panic("expected InvalidInput for duplicate active draft")
+  }
+  // Cancel id1, verify terminal state guard refuses mark_send_sent/failed.
+  assert(store1.cancel_pending_send(id1) == Ok(Some(draft)))
+  match store1.mark_send_sent(id1) {
+    Err(StoreError::InvalidInput(_)) => ()
+    _ => panic("expected mark_send_sent to reject cancelled outbox item")
+  }
+  match store1.mark_send_failed(id1, "err") {
+    Err(StoreError::InvalidInput(_)) => ()
+    _ => panic("expected mark_send_failed to reject cancelled outbox item")
+  }
+  // Re-enqueue the exact same draft_id after editing succeeds with a fresh outbox_id.
+  let edited = mail_core::DraftPayload::{
+    draft_id: "draft-reusable",
+    account_id: "acc-1",
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Second try",
+    body_text: "Edited draft body with attachment",
+    in_reply_to: None,
+  }
+  let id2 = match store1.enqueue_send(edited, 2000L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("re-enqueue after cancel failed: " + e.message())
+  }
+  assert(id2 != id1)
+
+  // Claim id2 into `sending`, then close without marking sent/failed (simulates crash).
+  let claimed = match store1.claim_due_sends(7000L) {
+    Ok(xs) => xs
+    Err(e) => panic("claim_due_sends failed: " + e.message())
+  }
+  assert(claimed.length() == 1)
+  assert(claimed[0].id == id2)
+  assert(claimed[0].state == .Sending)
+  let _ = store1.close()
+
+  // Reopen: stale `sending` row is automatically marked `failed` (never silently resent).
+  let store2 = match MailStore::open(db_path) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic("reopen failed: " + e.message())
+    }
+  }
+  let recovered = match store2.get_outbox_item(id2) {
+    Ok(Some(it)) => it
+    _ => panic("expected recovered outbox item")
+  }
+  assert(recovered.state == .Failed)
+  assert(recovered.last_error == Some("interrupted while sending"))
+  // Claiming again returns empty (not silently re-queued).
+  assert(store2.claim_due_sends(99999L) == Ok([]))
+  // Explicit user retry with same draft_id succeeds.
+  let id3 = match store2.enqueue_send(edited, 8000L, delay_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic("re-enqueue after failed failed: " + e.message())
+  }
+  assert(id3 != id2)
+
+  let _ = store2.close()
+  cleanup_temp_dir(dir)
+}
+
+test "multi-account isolation: identical message ids, active_messages, undo_log, and delete_account" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-imap-1", "IMAP 1", "one@example.com", .Imap, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-imap-2", "IMAP 2", "two@example.org", .Imap, None),
+  )
+  // Both IMAP accounts have message id "uid-42".
+  let m_acc1 = sample_msg(
+    "uid-42",
+    "acc-imap-1",
+    .Inbox,
+    "<m42@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "one@example.com",
+    "Account One Alpha",
+    "First account secret phrase sqlite wal engine",
+    1000L,
+    true,
+    [],
+    None,
+  )
+  let m_acc2 = sample_msg(
+    "uid-42",
+    "acc-imap-2",
+    .Inbox,
+    "<m42@example.org>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "two@example.org",
+    "Account Two Beta",
+    "Second account sqlite separated words wal engine",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([m_acc1, m_acc2])
+  assert(store.fts_doc_count() == 2)
+
+  let got1 = match store.get_message("uid-42", account_id=Some("acc-imap-1")) {
+    Ok(Some(m)) => m
+    _ => panic("expected acc-imap-1 uid-42")
+  }
+  let got2 = match store.get_message("uid-42", account_id=Some("acc-imap-2")) {
+    Ok(Some(m)) => m
+    _ => panic("expected acc-imap-2 uid-42")
+  }
+  assert(got1.subject == "Account One Alpha")
+  assert(got2.subject == "Account Two Beta")
+
+  // Quoted phrase search matches exact contiguous "sqlite wal" only in acc-imap-1.
+  let phrase_snap = match store.query_snapshot(None, .Inbox, "\"sqlite wal\"", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic("phrase_snap failed: " + e.message())
+  }
+  assert(phrase_snap.threads.length() == 1)
+  assert(phrase_snap.threads[0].account_id == "acc-imap-1")
+
+  // Cross-account selected_thread_id isolation: selecting acc2 thread under acc1 returns empty.
+  let acc2_tid = "acc-imap-2:m42@example.org"
+  let iso_snap = match
+  store.query_snapshot(Some("acc-imap-1"), .Inbox, "", Some(acc2_tid), 3000L) {
+    Ok(s) => s
+    Err(e) => panic("iso_snap failed: " + e.message())
+  }
+  assert(iso_snap.active_messages.is_empty())
+
+  // Account-scoped undo_log: archiving in acc-imap-1 is invisible to acc-imap-2.
+  let acc1_tid = "acc-imap-1:m42@example.com"
+  let _ = store.archive_threads([acc1_tid], now_ms=3100L)
+  let acc2_snap = match store.query_snapshot(Some("acc-imap-2"), .Inbox, "", None, 3200L) {
+    Ok(s) => s
+    Err(e) => panic("acc2_snap failed: " + e.message())
+  }
+  assert(acc2_snap.pending_undo_id is None)
+  assert(store.undo_last(3200L, account_id=Some("acc-imap-2")) == Ok(false))
+
+  // Enqueue outbox item for acc-imap-1, then delete acc-imap-1 -> clears messages, outbox, undo_log.
+  let d1 = mail_core::DraftPayload::{
+    draft_id: "d-acc1",
+    account_id: "acc-imap-1",
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Bye",
+    body_text: "Body",
+    in_reply_to: None,
+  }
+  let _ = store.enqueue_send(d1, 3300L, delay_ms=5000L)
+  match store.delete_account("acc-imap-1") {
+    Ok(_) => ()
+    Err(e) => panic("delete_account failed: " + e.message())
+  }
+  assert(store.fts_doc_count() == 1)
+  assert(store.list_outbox() == Ok([]))
+  // Undo log for acc-imap-1 was cleared too.
+  assert(store.undo_last(3400L) == Ok(false))
+  // acc-imap-2 remains completely intact.
+  assert(store.get_message("uid-42", account_id=Some("acc-imap-2")) == Ok(Some(m_acc2)))
+
+  let _ = store.close()
+}
+
+test "single-account view with explicit account: search loads matching cross-account active_messages and blocks third account" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic("open_in_memory failed: " + e.message())
+  }
+  let _ = store.upsert_account(
+    sample_account("acc-imap-1", "IMAP 1", "one@example.com", .Imap, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-imap-2", "IMAP 2", "two@example.org", .Imap, None),
+  )
+  let _ = store.upsert_account(
+    sample_account("acc-imap-3", "IMAP 3", "three@example.net", .Imap, None),
+  )
+  let m1 = sample_msg(
+    "m1",
+    "acc-imap-1",
+    .Inbox,
+    "<a1@example.com>",
+    None,
+    [],
+    "Lin",
+    "lin@example.com",
+    "one@example.com",
+    "First",
+    "Body 1",
+    1000L,
+    true,
+    [],
+    None,
+  )
+  let m2 = sample_msg(
+    "m2",
+    "acc-imap-2",
+    .Inbox,
+    "<a2@example.org>",
+    None,
+    [],
+    "Maya",
+    "maya@example.org",
+    "two@example.org",
+    "Second",
+    "Body 2",
+    2000L,
+    true,
+    [],
+    None,
+  )
+  let m3 = sample_msg(
+    "m3",
+    "acc-imap-3",
+    .Inbox,
+    "<a3@example.net>",
+    None,
+    [],
+    "Sam",
+    "sam@example.net",
+    "three@example.net",
+    "Third",
+    "Body 3",
+    3000L,
+    true,
+    [],
+    None,
+  )
+  let _ = store.upsert_messages([m1, m2, m3])
+
+  let acc2_tid = "acc-imap-2:a2@example.org"
+  let acc3_tid = "acc-imap-3:a3@example.net"
+
+  // In single-account view (acc-imap-1), searching `account:acc-imap-2` and selecting acc2_tid returns acc2 messages.
+  let hit_snap = match
+  store.query_snapshot(Some("acc-imap-1"), .Inbox, "account:acc-imap-2", Some(acc2_tid), 4000L) {
+    Ok(s) => s
+    Err(e) => panic("hit_snap failed: " + e.message())
+  }
+  assert(hit_snap.threads.length() == 1)
+  assert(hit_snap.active_messages.length() == 1)
+  assert(hit_snap.active_messages[0].account_id == "acc-imap-2")
+
+  // Passing an unauthorized third account's thread_id returns empty active_messages.
+  let blocked_snap = match
+  store.query_snapshot(Some("acc-imap-1"), .Inbox, "account:acc-imap-2", Some(acc3_tid), 4000L) {
+    Ok(s) => s
+    Err(e) => panic("blocked_snap failed: " + e.message())
+  }
+  assert(blocked_snap.active_messages.is_empty())
+
+  // Duplicate IDs passed to delete_messages return deduplicated count.
+  match store.delete_messages(["m1", "m1"], account_id=Some("acc-imap-1")) {
+    Ok(n) => assert(n == 1)
+    Err(e) => panic("dedup delete_messages failed: " + e.message())
+  }
+
+  let _ = store.close()
+}
