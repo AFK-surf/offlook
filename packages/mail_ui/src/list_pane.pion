@@ -1,0 +1,571 @@
+///| Left floating panel: scope/account dropdown, instant search bar, and quiet 3-tier thread list.
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "mail_core"
+import "signals"
+import "view"
+
+///| Width of the left floating list panel in desktop points.
+let list_panel_w : Double = 340.0
+
+///| Unread count for a given folder from `MailboxSnapshot.unread_by_folder`.
+fn folder_unread(snap : mail_core::MailboxSnapshot, folder : mail_core::FolderKind) -> Int {
+  for pair in snap.unread_by_folder {
+    if pair.0 == folder {
+      return pair.1
+    }
+  }
+  0
+}
+
+///| Builds the scope dropdown menu entries (folders + account filter + "添加邮箱…").
+fn scope_menu_entries(state : MailUiState) -> Array[desktop_ui::MenuEntry] {
+  let snap = state.snapshot.get()
+  let entries : Array[desktop_ui::MenuEntry] = []
+  let folders : Array[mail_core::FolderKind] = [.Inbox, .Sent, .Drafts, .Archive, .Trash]
+  for folder in folders {
+    let f = folder
+    let unread = folder_unread(snap, f)
+    let note = if f == .Inbox && unread > 0 { "\{unread} 封未读" } else { "" }
+    entries.push(
+      desktop_ui::MenuEntry::radio(
+        folder_label_zh(f),
+        chosen=fn() { state.snapshot.get().active_folder == f },
+        on_choose=fn() { state.emit(.SelectFolder(f)) },
+        note~,
+      ),
+    )
+  }
+  entries.push(desktop_ui::MenuEntry::rule())
+  entries.push(
+    desktop_ui::MenuEntry::radio(
+      "全部账号",
+      chosen=fn() { state.snapshot.get().active_account_id is None },
+      on_choose=fn() { state.emit(.SelectAccount(None)) },
+    ),
+  )
+  for acct in snap.accounts {
+    let aid = acct.id
+    entries.push(
+      desktop_ui::MenuEntry::radio(
+        acct.email,
+        chosen=fn() { state.snapshot.get().active_account_id == Some(aid) },
+        on_choose=fn() { state.emit(.SelectAccount(Some(aid))) },
+        note=provider_label(acct.provider),
+      ),
+    )
+  }
+  entries.push(desktop_ui::MenuEntry::rule())
+  entries.push(
+    desktop_ui::MenuEntry::item(
+      "添加邮箱…",
+      icon=invar_icons::plus(),
+      on_press=fn() { state.open_add_account_dialog() },
+    ),
+  )
+  entries
+}
+
+///| Renders the left floating panel into `parent`.
+#render_thread
+pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
+  let _ = desktop_ui::Surface(
+    parent,
+    kind=desktop_ui::SurfaceKind::Raised,
+    radius=desktop_ui::SurfaceRadius::Step(desktop_tokens::Radius::Lg),
+    children=fn(panel : view::View) -> Unit {
+      let _ = panel
+      .width(view::Live::Is(Some(list_panel_w)))
+      .shrink(view::Live::Is(0.0))
+      .min_height(view::Live::Is(Some(0.0)))
+
+      // Top header: scope dropdown ("收件箱 ▾" / "全部账号") + compose icon button
+      let _ = panel.box(fn(head : view::View) -> Unit {
+        let _ = head
+        .row(view::Live::Is(true))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_10, desktop_tokens::sp_12, desktop_tokens::sp_4)))
+        .gap(desktop_tokens::sp_8)
+
+        let _ = desktop_ui::DropdownMenu(
+          head,
+          label=fn() {
+            let s = state.snapshot.get()
+            let sub = match s.active_account_id {
+              Some(aid) =>
+              match find_account(s, aid) {
+                Some(a) => a.email
+                None => "全部账号"
+              }
+              None => "全部账号"
+            }
+            "\{folder_label_zh(s.active_folder)} \{sub}"
+          },
+          entries=fn() { scope_menu_entries(state) },
+          host=state.scope_menu,
+          trigger=fn(tr : view::View) -> Unit {
+            let _ = tr
+            .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_4, desktop_tokens::sp_8, desktop_tokens::sp_4)))
+            .radius(view::Live::By(fn() { desktop_tokens::theme(tr).corner(desktop_tokens::r_m) }))
+            .gap(desktop_tokens::sp_2)
+            let _ = tr.box(fn(title_row : view::View) -> Unit {
+              let _ = title_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_4)
+              let _ = desktop_ui::Label(
+                title_row,
+                text=fn() { folder_label_zh(state.snapshot.get().active_folder) },
+                style=desktop_tokens::TextStyle::Subheadline,
+                weight=desktop_tokens::w_semibold,
+                ink=desktop_ui::Ink::Primary,
+                lines=desktop_ui::Lines::NoCut,
+              )
+              let _ = desktop_ui::Glyph(
+                title_row,
+                name=invar_icons::chevron_down(),
+                size=14.0,
+                ink=desktop_ui::Ink::Tertiary,
+              )
+            })
+            let _ = desktop_ui::Label(
+              tr,
+              text=fn() {
+                let s = state.snapshot.get()
+                match s.active_account_id {
+                  Some(aid) =>
+                  match find_account(s, aid) {
+                    Some(a) => a.email
+                    None => "全部账号"
+                  }
+                  None => "全部账号"
+                }
+              },
+              style=desktop_tokens::TextStyle::Footnote,
+              ink=desktop_ui::Ink::Tertiary,
+              lines=desktop_ui::Lines::One,
+            )
+          },
+        )
+
+        let _ = head.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+
+        let _ = desktop_ui::IconButton(
+          head,
+          icon=invar_icons::compose(),
+          label=fn() { "写新邮件" },
+          kind=desktop_ui::IconButtonKind::Ghost,
+          size=desktop_ui::IconButtonSize::Small,
+          on_press=fn() { state.open_compose_dialog() },
+        )
+      })
+
+      // Search input row (instant filter + quiet "/" keycap when empty)
+      let _ = panel.box(fn(search_wrap : view::View) -> Unit {
+        let _ = search_wrap
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_4, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+
+        let _ = desktop_ui::Input(
+          search_wrap,
+          field=state.search_field,
+          placeholder=fn() { "搜索全部邮件" },
+          label=fn() { "搜索全部邮件" },
+          size=desktop_tokens::FieldSize::S,
+          leading=invar_icons::search(),
+          clear=true,
+          on_change=fn(q : String) { state.emit(.SetSearch(q)) },
+          suffix=fn(slot : view::View) -> Unit {
+            slot.pick(
+              fn() { state.search_field.text() == "" && !state.search_field.focused() },
+              fn(at : view::View, show_kbd : Bool) -> Unit {
+                if show_kbd {
+                  let _ = desktop_ui::Kbd(at, keys=["/"], look=desktop_tokens::KbdLook::Flat)
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+          },
+        )
+      })
+
+      // Keep snapshot search synced even when clear button empties `search_field`
+      panel.reacts(
+        fn() { state.search_field.text() },
+        fn(q : String) -> Unit {
+          if state.snapshot.untracked().search_text != q {
+            state.emit(.SetSearch(q))
+          }
+        },
+        at_start=false,
+      )
+
+      // Search count note when actively searching
+      panel.pick(
+        fn() {
+          let s = state.snapshot.get()
+          s.search_text.trim() != "" && s.threads.length() > 0
+        },
+        fn(note_slot : view::View, show_note : Bool) -> Unit {
+          if show_note {
+            let _ = note_slot.box(fn(bar : view::View) -> Unit {
+              let _ = bar
+              .shrink(view::Live::Is(0.0))
+              .padding(view::Live::Is((desktop_tokens::sp_16, 0.0, desktop_tokens::sp_16, desktop_tokens::sp_6)))
+              let _ = desktop_ui::Label(
+                bar,
+                text=fn() { "\{state.snapshot.get().threads.length()} 封，包含已归档与已发送" },
+                style=desktop_tokens::TextStyle::Footnote,
+                ink=desktop_ui::Ink::Tertiary,
+                tabular=true,
+                lines=desktop_ui::Lines::One,
+              )
+            })
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
+
+      // Scrollable thread list
+      let _ = desktop_ui::ScrollArea(
+        panel,
+        scroll=state.list_scroll,
+        label=fn() { "邮件列表" },
+        children=fn(list : view::View) -> Unit {
+          let _ = list
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, desktop_tokens::sp_12)))
+          .gap(desktop_tokens::sp_2)
+
+          let is_row_selected = list.selected(fn() { state.snapshot.get().selected_thread_id })
+          let show_all_accounts = signals::broadcast_computed(fn(_) { state.snapshot.get().active_account_id is None })
+          let is_searching = signals::broadcast_computed(fn(_) { state.snapshot.get().search_text.trim() != "" })
+          let accounts_list = signals::broadcast_computed(fn(_) { state.snapshot.get().accounts })
+
+          list.pick(
+            fn() { state.snapshot.get().threads.is_empty() },
+            fn(slot : view::View, is_empty : Bool) -> Unit {
+              if is_empty {
+                list_empty_state(slot, state)
+              } else {
+                slot.each(
+                  fn() { state.snapshot.get().threads },
+                  fn(t : mail_core::ThreadSummary) { t.thread_id },
+                  fn(container : view::View, item_sig : signals::Signal[mail_core::ThreadSummary]) -> Unit {
+                    thread_row(
+                      container,
+                      state,
+                      fn() { item_sig.get() },
+                      is_row_selected,
+                      show_all_accounts,
+                      is_searching,
+                      accounts_list,
+                    )
+                  },
+                  at_once=true,
+                  contents=true,
+                )
+              }
+            },
+            at_once=true,
+            contents=true,
+          )
+        },
+      )
+    },
+  )
+}
+
+///| Quiet empty state for search or empty folders.
+#render_thread
+fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((desktop_tokens::sp_20, desktop_tokens::sp_40, desktop_tokens::sp_20, desktop_tokens::sp_40)))
+    .center()
+    .gap(desktop_tokens::sp_8)
+
+    let _ = desktop_ui::Label(
+      box,
+      text=fn() {
+        let s = state.snapshot.get()
+        let q = s.search_text.trim().to_string()
+        if q != "" {
+          "没有找到「\{q}」"
+        } else if s.active_folder == .Inbox {
+          "收件箱已清空"
+        } else {
+          "暂无\{folder_label_zh(s.active_folder)}邮件"
+        }
+      },
+      style=desktop_tokens::TextStyle::Subheadline,
+      weight=desktop_tokens::w_medium,
+      ink=desktop_ui::Ink::Primary,
+      centered=true,
+    )
+    let _ = desktop_ui::Label(
+      box,
+      text=fn() {
+        let s = state.snapshot.get()
+        if s.search_text.trim() != "" {
+          "换个关键词试试，发件人、主题与正文均可检索。"
+        } else if s.active_folder == .Inbox {
+          "已归档邮件仍保存在本地，随时可搜索。"
+        } else {
+          "切换文件夹或搜索可查看全部本地邮件。"
+        }
+      },
+      style=desktop_tokens::TextStyle::Body,
+      ink=desktop_ui::Ink::Tertiary,
+      centered=true,
+      lines=desktop_ui::Lines::Wrap,
+    )
+    let _ = box.box(fn(btn_row : view::View) -> Unit {
+      let _ = btn_row.padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0)))
+      let _ = desktop_ui::Button(
+        btn_row,
+        label=fn() {
+          let s = state.snapshot.get()
+          if s.search_text.trim() != "" {
+            "清除搜索"
+          } else if s.active_folder == .Inbox {
+            "查看已归档"
+          } else {
+            "回到收件箱"
+          }
+        },
+        kind=desktop_ui::ButtonKind::Outline,
+        size=desktop_ui::ButtonSize::S,
+        on_press=fn() {
+          let s = state.snapshot.untracked()
+          if s.search_text.trim() != "" {
+            state.clear_search()
+          } else if s.active_folder == .Inbox {
+            state.emit(.SelectFolder(.Archive))
+          } else {
+            state.emit(.SelectFolder(.Inbox))
+          }
+        },
+      )
+    })
+  })
+}
+
+///| Single quiet 3-tier thread list row with soft neutral gray selected state.
+///| Uses O(1) `View::selected` membership and low-frequency broadcast metadata (zero O(N) fan-out).
+#render_thread
+fn thread_row(
+  parent : view::View,
+  state : MailUiState,
+  item : () -> mail_core::ThreadSummary,
+  is_row_selected : (String) -> Bool,
+  show_all_accounts : signals::Computed[Bool],
+  is_searching : signals::Computed[Bool],
+  accounts_list : signals::Computed[Array[mail_core::Account]],
+) -> Unit {
+  let tid = signals::untracked(item).thread_id
+  let is_selected = fn() -> Bool { is_row_selected(tid) }
+  let is_unread = fn() -> Bool { item().unread_count > 0 }
+
+  let row = desktop_ui::Pressable(
+    parent,
+    label=fn() {
+      let t = item()
+      "\{thread_who_label(t)} \{t.subject}"
+    },
+    on_press=fn() { state.select_thread(tid) },
+    feel=desktop_ui::PressFeel::None,
+    selected=is_selected,
+    radius_by=fn() { desktop_tokens::theme(parent).corner(desktop_tokens::r_m) },
+    children=fn(body : view::View) -> Unit {
+      let _ = body
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+      .gap(desktop_tokens::sp_6)
+      .radius(view::Live::By(fn() { desktop_tokens::theme(body).corner(desktop_tokens::r_m) }))
+      .ground(view::Live::By(fn() {
+        let th = desktop_tokens::theme(body)
+        if is_selected() {
+          th.pill
+        } else if body.pointed_in() {
+          desktop_tokens::over(th.floating, th.hover)
+        } else {
+          0L
+        }
+      }))
+
+      // Unread dot gutter aligned to line 1 height (18pt)
+      let _ = body.box(fn(gutter : view::View) -> Unit {
+        let _ = gutter
+        .width(view::Live::Is(Some(desktop_tokens::sp_8)))
+        .height(view::Live::Is(Some(desktop_tokens::TextStyle::Body.line())))
+        .shrink(view::Live::Is(0.0))
+        .center()
+        .points(view::Live::Is(false))
+        gutter.pick(
+          is_unread,
+          fn(at : view::View, unread : Bool) -> Unit {
+            if unread {
+              let _ = at.box(fn(dot : view::View) -> Unit {
+                let _ = dot
+                .fixed(6.0, 6.0)
+                .radius(view::Live::Is(3.0))
+                .ground(view::Live::By(fn() { desktop_tokens::theme(dot).accent }))
+              })
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
+      })
+
+      // 3-tier content column
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
+
+        // Line 1: Sender (+ count) + right-aligned timestamp
+        let _ = col.box(fn(l1 : view::View) -> Unit {
+          let _ = l1.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+
+          let _ = l1.box(fn(who_box : view::View) -> Unit {
+            let _ = who_box
+            .row(view::Live::Is(true))
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(desktop_tokens::sp_4)
+
+            let _ = desktop_ui::Label(
+              who_box,
+              text=fn() { thread_who_label(item()) },
+              style=desktop_tokens::TextStyle::Body,
+              weight_by=fn() { if is_unread() { desktop_tokens::w_medium } else { desktop_tokens::w_regular } },
+              ink=desktop_ui::Ink::Primary,
+              lines=desktop_ui::Lines::One,
+            )
+
+            who_box.pick(
+              fn() { item().message_count > 1 },
+              fn(at : view::View, multi : Bool) -> Unit {
+                if multi {
+                  let _ = desktop_ui::Label(
+                    at,
+                    text=fn() { "\{item().message_count}" },
+                    style=desktop_tokens::TextStyle::Footnote,
+                    ink=desktop_ui::Ink::Tertiary,
+                    tabular=true,
+                    lines=desktop_ui::Lines::NoCut,
+                  )
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+
+          let _ = desktop_ui::Label(
+            l1,
+            text=fn() { format_list_time(item().latest_at_ms) },
+            style=desktop_tokens::TextStyle::Footnote,
+            ink=desktop_ui::Ink::Tertiary,
+            tabular=true,
+            lines=desktop_ui::Lines::NoCut,
+          )
+        })
+
+        // Line 2: Subject
+        let _ = desktop_ui::Label(
+          col,
+          text=fn() { item().subject },
+          style=desktop_tokens::TextStyle::Body,
+          weight_by=fn() { if is_unread() { desktop_tokens::w_medium } else { desktop_tokens::w_regular } },
+          ink_by=fn() {
+            let th = desktop_tokens::theme(col)
+            if is_unread() { th.ink } else { th.ink2 }
+          },
+          lines=desktop_ui::Lines::One,
+        )
+
+        // Line 3: Snippet + attachment/calendar icons + quiet provider tag (auto-hidden in single-account view)
+        let _ = col.box(fn(l3 : view::View) -> Unit {
+          let _ = l3.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+
+          let _ = l3.box(fn(snip_box : view::View) -> Unit {
+            let _ = snip_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = desktop_ui::Label(
+              snip_box,
+              text=fn() { item().snippet },
+              style=desktop_tokens::TextStyle::Footnote,
+              ink=desktop_ui::Ink::Tertiary,
+              lines=desktop_ui::Lines::One,
+            )
+          })
+
+          let _ = l3.box(fn(meta : view::View) -> Unit {
+            let _ = meta.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_4)
+
+            meta.pick(
+              fn() { item().has_attachment && !item().has_invite },
+              fn(at : view::View, has : Bool) -> Unit {
+                if has {
+                  let _ = desktop_ui::Glyph(at, name=invar_icons::paperclip(), size=12.0, ink=desktop_ui::Ink::Tertiary)
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+            meta.pick(
+              fn() { item().has_invite },
+              fn(at : view::View, has : Bool) -> Unit {
+                if has {
+                  let _ = desktop_ui::Glyph(at, name=invar_icons::calendar(), size=12.0, ink=desktop_ui::Ink::Tertiary)
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+            meta.pick(
+              fn() {
+                let t = item()
+                (is_searching.get() && t.folder != .Inbox) || show_all_accounts.get()
+              },
+              fn(at : view::View, show_lbl : Bool) -> Unit {
+                if show_lbl {
+                  let _ = desktop_ui::Label(
+                    at,
+                    text=fn() {
+                      let t = item()
+                      if is_searching.get() && t.folder != .Inbox {
+                        folder_label_zh(t.folder)
+                      } else {
+                        for a in accounts_list.get() {
+                          if a.id == t.account_id {
+                            return provider_label(a.provider)
+                          }
+                        }
+                        ""
+                      }
+                    },
+                    style=desktop_tokens::TextStyle::Caption,
+                    ink=desktop_ui::Ink::Tertiary,
+                    role=desktop_tokens::TextRole::Meta,
+                    lines=desktop_ui::Lines::NoCut,
+                  )
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        })
+      })
+    },
+  )
+  let _ = row.fills_across(view::Live::Is(true))
+}

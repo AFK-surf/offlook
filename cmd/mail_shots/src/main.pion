@@ -1,0 +1,87 @@
+///| Offscreen Apple Metal PNG renderer for visual verification of Offlook (`packages/mail_ui`).
+///| Usage: `pionc run cmd/mail_shots -- <output-dir>`
+
+import "film"
+import "host"
+import "mail_ui"
+import "view"
+
+pub fn main(world : World) -> Int {
+  let out_dir = {
+    let args = world_args(world)
+    if args.length() > 1 && args[1] != "" {
+      args[1]
+    } else {
+      "."
+    }
+  }
+  host::install()
+
+  // 1. Light mode: Inbox + multi-message thread reading pane (matches 01-desktop-light-inbox.png)
+  let light_path = "\{out_dir}/offlook-desktop-light.png"
+  let ok_light = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(dark=false)
+      mail_ui::MailAppView(root, state)
+    },
+    path=light_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+  )
+  if !ok_light {
+    io_println(world, "FAIL: failed to render \{light_path}")
+    return 1
+  }
+  io_println(world, "OK: \{light_path}")
+
+  // 2. Dark mode: Fieldnotes newsletter with remote images banner & hero art (matches 31-desktop-dark-html.png)
+  let dark_path = "\{out_dir}/offlook-desktop-dark.png"
+  let ok_dark = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(dark=true)
+      let threads = state.snapshot.untracked().threads
+      if threads.length() >= 3 {
+        let news_tid = threads[2].thread_id
+        state.select_thread(news_tid)
+        state.toggle_remote_images(news_tid)
+      }
+      mail_ui::MailAppView(root, state)
+    },
+    path=dark_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=true,
+  )
+  if !ok_dark {
+    io_println(world, "FAIL: failed to render \{dark_path}")
+    return 1
+  }
+  io_println(world, "OK: \{dark_path}")
+
+  // 3. Bonus check: Light mode calendar invite RSVP card
+  let invite_path = "\{out_dir}/offlook-desktop-invite.png"
+  let ok_inv = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(dark=false)
+      let threads = state.snapshot.untracked().threads
+      if threads.length() >= 2 {
+        state.select_thread(threads[1].thread_id)
+      }
+      mail_ui::MailAppView(root, state)
+    },
+    path=invite_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+  )
+  if !ok_inv {
+    io_println(world, "FAIL: failed to render \{invite_path}")
+    return 1
+  }
+  io_println(world, "OK: \{invite_path}")
+  0
+}

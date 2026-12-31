@@ -1,39 +1,162 @@
-///| Minimal Mail UI root skeleton using Invar + invar-ui (desktop_ui).
+///| Offlook desktop mail workspace UI built on Invar + `AFK-surf/invar-ui` (`desktop_ui`).
+///| Render-thread pure: zero network/disk IO, calm two-panel floating layout, 0ms keyboard workflows.
 
 import "desktop_tokens"
 import "desktop_ui"
-import "invar_icons"
 import "mail_core"
-import "motion"
 import "signals"
 import "ui"
 import "view"
 
-///| Renders the minimal Mail workspace shell into `root`.
-pub fn app_root(root : view::View) -> Unit {
-  let _ = motion::spring(stiffness=260.0, ratio=1.0)
-  let _ = invar_icons::mail_dot()
-  let snapshot = signals::signal(mail_core::MailboxSnapshot::empty())
-  let notices = desktop_ui::SonnerHost::new()
+///| Renders the complete Offlook workspace driven by `state`.
+///| Optionally accepts a custom `body_slot` to mount an in-process HTML sandbox (Wave 3 `NativeView::site`).
+#render_thread
+pub fn MailAppView(
+  root : view::View,
+  state : MailUiState,
+  body_slot? : MessageBodySlot,
+) -> Unit {
+  desktop_ui::provide_words(root, fn() { desktop_ui::Words::zh() })
   desktop_tokens::provide_suite(root, fn() {
-    desktop_tokens::SuitePreset::default().with_dark(ui::system_dark())
-  })
-  let page = root
-  .fill()
-  .ground(fn() { desktop_tokens::theme(root).canvas })
-  .as_col()
-  .pad(24.0)
-  .gap(8.0)
-  let _ = page.box(fn(v) {
-    let _ = v.words("Mail").ink(fn() { desktop_tokens::theme(v).ink })
-  })
-  let _ = page.box(fn(v) {
-    let _ = v
-    .words(fn() {
-      let s = snapshot.get()
-      mail_core::folder_label(s.active_folder) + " · 0 messages"
+    let is_dark = state.dark.get()
+    desktop_tokens::SuitePreset::default()
+    .with_dark(is_dark)
+    .with_canvas_tone(if is_dark {
+      desktop_tokens::CanvasTone::OledBlack
+    } else {
+      desktop_tokens::CanvasTone::RecessedLight
     })
-    .ink(fn() { desktop_tokens::theme(v).ink2 })
   })
-  desktop_ui::Sonner(root, host=notices)
+
+  let shell = root
+  .fill()
+  .ground(view::Live::By(fn() { desktop_tokens::theme(root).canvas }))
+  .row(view::Live::Is(true))
+  .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
+  .gap(desktop_tokens::sp_8)
+
+  list_pane(shell, state)
+  read_pane(shell, state, body_slot?=body_slot)
+  mount_overlays(root, state)
+
+  // Global keyboard shortcuts (0ms dispatch): J/K/↑/↓, E, R, C, /, ⌘K, ⌘Z, ⌘↵, Esc
+  let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    handle_global_key(state, k)
+  })
+}
+
+///| Convenience entry point accepting an external `Signal[MailboxSnapshot]` and `on_command` callback.
+#render_thread
+pub fn mail_app_root(
+  root : view::View,
+  snapshot : signals::Signal[mail_core::MailboxSnapshot],
+  on_command : (mail_core::AppCommand) -> Unit,
+  dark? : signals::Signal[Bool],
+  body_slot? : MessageBodySlot,
+  on_add_account? : (AddAccountRequest) -> Unit,
+) -> Unit {
+  let dark_sig = match dark {
+    Some(d) => d
+    None => signals::signal(ui::system_dark())
+  }
+  let state = MailUiState::new(snapshot~, on_command~, dark=dark_sig, on_add_account?=on_add_account)
+  MailAppView(root, state, body_slot?=body_slot)
+}
+
+///| Default desktop application root wired to the out-of-box interactive demo mailbox.
+#render_thread
+pub fn app_root(root : view::View) -> Unit {
+  let state = MailUiState::demo(dark=ui::system_dark())
+  MailAppView(root, state)
+}
+
+///| Dispatches global Offlook keyboard shortcuts without interfering with text editing or open modals.
+fn handle_global_key(state : MailUiState, k : view::Key) -> Bool {
+  if state.scope_menu.is_up() || state.compose_from_menu.is_up() {
+    return false
+  }
+  if state.has_modal_open() {
+    return false
+  }
+  let mod_cmd = (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
+  let no_mods = k.mods == 0
+  let typing = state.is_typing()
+
+  // ⌘K focuses search from anywhere
+  if mod_cmd && (k.code == ui::key_of_char('k') || k.code == ui::key_of_char('K')) {
+    state.focus_search()
+    return true
+  }
+
+  // ⌘↵ sends active inline reply
+  if mod_cmd && k.code == ui::key_code_enter && state.reply_open_for.untracked() is Some(_) {
+    state.send_reply()
+    return true
+  }
+
+  // ⌘Z triggers undo (when not actively editing non-empty text)
+  if mod_cmd && (k.code == ui::key_of_char('z') || k.code == ui::key_of_char('Z')) && (k.mods & ui::mod_shift_key) == 0 {
+    if typing {
+      if state.reply_field.focused() && state.reply_field.text() != "" {
+        return false
+      }
+      if state.search_field.focused() && state.search_field.text() != "" {
+        return false
+      }
+    }
+    state.trigger_undo(None)
+    return true
+  }
+
+  // Escape collapses inline reply or clears search
+  if no_mods && k.code == ui::key_escape {
+    if state.reply_open_for.untracked() is Some(_) {
+      state.close_reply()
+      return true
+    }
+    if state.search_field.focused() || state.search_field.text() != "" {
+      state.clear_search()
+      return true
+    }
+    return false
+  }
+
+  // While search field is focused, ↑/↓ still navigate the thread list
+  if state.search_field.focused() && no_mods {
+    if k.code == ui::key_code_down {
+      state.move_selection(1)
+      return true
+    }
+    if k.code == ui::key_code_up {
+      state.move_selection(-1)
+      return true
+    }
+    return false
+  }
+
+  if typing || !no_mods {
+    return false
+  }
+
+  if k.code == ui::key_of_char('j') || k.code == ui::key_of_char('J') || k.code == ui::key_code_down {
+    state.move_selection(1)
+    true
+  } else if k.code == ui::key_of_char('k') || k.code == ui::key_of_char('K') || k.code == ui::key_code_up {
+    state.move_selection(-1)
+    true
+  } else if k.code == ui::key_of_char('e') || k.code == ui::key_of_char('E') {
+    state.archive_selected()
+    true
+  } else if k.code == ui::key_of_char('r') || k.code == ui::key_of_char('R') {
+    state.open_reply()
+    true
+  } else if k.code == ui::key_of_char('c') || k.code == ui::key_of_char('C') {
+    state.open_compose_dialog()
+    true
+  } else if k.code == ui::key_of_char('/') {
+    state.focus_search()
+    true
+  } else {
+    false
+  }
 }

@@ -1,11 +1,399 @@
-import "ui"
+///| Comprehensive headless `ui::Tester` + `desktop_audit` test suite for Offlook (`packages/mail_ui`).
 
-test "app_root renders Mail skeleton in ui::Tester" {
-  let t = ui::Tester::tree(app_root, w=1280.0, h=800.0, words_over_held=false)
-  t.frame()
-  let said = t.drive("until Mail\nuntil Inbox · 0 messages", max=4000)
-  t.dispose()
-  if !said.contains("DRIVE PASS") {
-    panic(said.join("\n"))
+import "desktop_audit"
+import "mail_core"
+import "signals"
+import "ui"
+import "view"
+
+fn assert_contains_text(t : ui::Tester, needle : String) -> Unit {
+  for d in t.drawn() {
+    if d.words.contains(needle) {
+      return
+    }
   }
+  panic("expected rendered text containing '\{needle}'")
+}
+
+fn assert_not_contains_text(t : ui::Tester, needle : String) -> Unit {
+  for d in t.drawn() {
+    if d.words.contains(needle) {
+      panic("did not expect rendered text containing '\{needle}', found: '\{d.words}'")
+    }
+  }
+}
+
+fn assert_no_hygiene_slop(t : ui::Tester) -> Unit {
+  for d in t.drawn() {
+    if d.words.contains("·") {
+      panic("forbidden middle dot '·' in rendered text: '\{d.words}'")
+    }
+    if d.words.contains("Cmd+") {
+      panic("forbidden 'Cmd+' shortcut text (must use ⌘): '\{d.words}'")
+    }
+  }
+}
+
+test "desktop_audit light and dark native gates + laid==0 + idle_2s==0" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  desktop_audit::walk_on(t, 20)
+  desktop_audit::assert_desktop_native(t, label="offlook-light")
+  assert_no_hygiene_slop(t)
+  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-light-idle")
+  // Verify steady-state frame laid == 0
+  t.frame()
+  let p = t.frame_perf()
+  let laid = if p.tree_laid > p.laid { p.tree_laid } else { p.laid }
+  if laid != 0 {
+    panic("expected steady-state laid == 0 in light mode, got \{laid}")
+  }
+
+  // Toggle dark mode and select newsletter thread with remote images shown
+  state.toggle_dark()
+  let threads = state.snapshot.untracked().threads
+  if threads.length() >= 3 {
+    state.select_thread(threads[2].thread_id)
+    state.toggle_remote_images(threads[2].thread_id)
+  }
+  t.frame()
+  desktop_audit::walk_on(t, 20)
+  desktop_audit::assert_desktop_native(t, label="offlook-dark-html")
+  assert_no_hygiene_slop(t)
+  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-dark-idle")
+  t.frame()
+  let p2 = t.frame_perf()
+  let laid2 = if p2.tree_laid > p2.laid { p2.tree_laid } else { p2.laid }
+  if laid2 != 0 {
+    panic("expected steady-state laid == 0 in dark mode, got \{laid2}")
+  }
+  t.dispose()
+}
+
+test "J/K and Arrow keys navigate threads cleanly" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  let threads = state.snapshot.untracked().threads
+  if threads.length() < 3 {
+    panic("expected at least 3 demo inbox threads")
+  }
+  let id0 = threads[0].thread_id
+  let id1 = threads[1].thread_id
+  let id2 = threads[2].thread_id
+  if state.snapshot.untracked().selected_thread_id != Some(id0) {
+    panic("expected initial selection to be first thread")
+  }
+
+  // J moves down to second thread (calendar invite)
+  t.key(ui::key_of_char('j'))
+  t.frame()
+  if state.snapshot.untracked().selected_thread_id != Some(id1) {
+    panic("expected J to select thread 1")
+  }
+  assert_contains_text(t, "新版结算流程走查")
+
+  // ArrowDown moves to third thread (Fieldnotes newsletter)
+  t.key(ui::key_code_down)
+  t.frame()
+  if state.snapshot.untracked().selected_thread_id != Some(id2) {
+    panic("expected ArrowDown to select thread 2")
+  }
+  assert_contains_text(t, "一月刊：把桌面收拾干净的 5 个小习惯")
+
+  // K moves back up to thread 1
+  t.key(ui::key_of_char('k'))
+  t.frame()
+  if state.snapshot.untracked().selected_thread_id != Some(id1) {
+    panic("expected K to select thread 1")
+  }
+
+  // ArrowUp moves back to thread 0
+  t.key(ui::key_code_up)
+  t.frame()
+  if state.snapshot.untracked().selected_thread_id != Some(id0) {
+    panic("expected ArrowUp to select thread 0")
+  }
+  t.dispose()
+}
+
+test "E archives thread and Cmd+Z restores it" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let state = MailUiState::demo(dark=false, observer=fn(c) { cmds.push(c) })
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  let count_before = state.snapshot.untracked().threads.length()
+  let archived_id = state.snapshot.untracked().selected_thread_id.unwrap_or("")
+
+  // Press E to archive
+  t.key(ui::key_of_char('e'))
+  t.frame()
+  if state.snapshot.untracked().threads.length() != count_before - 1 {
+    panic("expected inbox thread count to drop by 1 after E")
+  }
+  if state.snapshot.untracked().selected_thread_id == Some(archived_id) {
+    panic("expected archived thread to be removed from inbox selection")
+  }
+
+  // Press ⌘Z to undo archive
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if state.snapshot.untracked().threads.length() != count_before {
+    panic("expected ⌘Z to restore archived thread count")
+  }
+  if state.snapshot.untracked().selected_thread_id != Some(archived_id) {
+    panic("expected ⌘Z to re-select restored thread")
+  }
+  t.dispose()
+}
+
+test "R inline reply + Cmd+Enter send + Cmd+Z undo-send restores draft" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  let initial_msgs = state.snapshot.untracked().active_messages.length()
+
+  // Press R to open inline reply
+  t.key(ui::key_of_char('r'))
+  t.frame()
+  if state.reply_open_for.untracked() is None {
+    panic("expected R to open inline reply editor")
+  }
+
+  // Type draft and send via ⌘↵
+  state.reply_field.set("周四 15:00 准时到。")
+  t.frame()
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.frame()
+  if state.reply_open_for.untracked() is Some(_) {
+    panic("expected reply box to close after ⌘↵ send")
+  }
+  if state.snapshot.untracked().active_messages.length() != initial_msgs + 1 {
+    panic("expected queued reply to appear immediately in thread")
+  }
+  assert_contains_text(t, "将在 5 秒后发送")
+
+  // Press ⌘Z within 5s window: cancels send and puts draft back into reply editor
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if state.snapshot.untracked().active_messages.length() != initial_msgs {
+    panic("expected ⌘Z to cancel queued send and remove message")
+  }
+  if state.reply_open_for.untracked() is None {
+    panic("expected ⌘Z undo-send to re-open reply editor")
+  }
+  if state.reply_field.text() != "周四 15:00 准时到。" {
+    panic("expected draft text to be restored verbatim, got: '\{state.reply_field.text()}'")
+  }
+
+  // Esc collapses reply editor while preserving draft
+  t.key(ui::key_escape)
+  t.frame()
+  if state.reply_open_for.untracked() is Some(_) {
+    panic("expected Esc to collapse inline reply")
+  }
+  assert_contains_text(t, "草稿：周四 15:00 准时到。")
+  t.dispose()
+}
+
+test "C opens compose modal, sends new message, and preserves draft on Esc" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+
+  // Press C to open compose dialog
+  t.key(ui::key_of_char('c'))
+  t.frame()
+  if !state.compose_dialog.is_open() {
+    panic("expected C to open compose modal")
+  }
+  assert_contains_text(t, "新邮件")
+
+  // Fill fields and send
+  state.compose_to_field.set("alex@example.com")
+  state.compose_subject_field.set("会议纪要")
+  state.compose_body_field.set("附上今天的评审记录。")
+  t.frame()
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.frame()
+  desktop_audit::walk_on(t, 20)
+  if state.compose_dialog.is_open() {
+    panic("expected compose modal to close after ⌘↵ send")
+  }
+
+  // Verify sent folder contains the new email
+  state.emit(.SelectFolder(.Sent))
+  t.frame()
+  assert_contains_text(t, "会议纪要")
+  t.dispose()
+}
+
+test "Slash and Cmd+K search filter threads instantly and Esc clears" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+
+  // Press / to focus search
+  t.key(ui::key_of_char('/'))
+  t.frame()
+  if !state.search_field.focused() {
+    panic("expected / to focus search field")
+  }
+
+  // Filter for "发票" (matches inbox 12月 + archive 11月)
+  state.search_field.set("发票")
+  t.frame()
+  if state.snapshot.untracked().threads.length() != 2 {
+    panic("expected 2 threads matching '发票', got \{state.snapshot.untracked().threads.length()}")
+  }
+  assert_contains_text(t, "你的 12 月发票已出")
+
+  // Press Esc to clear search and restore full inbox
+  t.key(ui::key_escape)
+  t.frame()
+  if state.snapshot.untracked().search_text != "" {
+    panic("expected Esc to clear search text")
+  }
+  if state.snapshot.untracked().threads.length() != 9 {
+    panic("expected full 9 inbox threads after clearing search")
+  }
+
+  // ⌘K also focuses search
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frame()
+  if !state.search_field.focused() {
+    panic("expected ⌘K to focus search field")
+  }
+  t.dispose()
+}
+
+test "Scope switching hides provider badge in single-account view and supports Add Account modal" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  // In all-accounts view, both Gmail and Outlook threads appear
+  if state.snapshot.untracked().threads.length() != 9 {
+    panic("expected 9 inbox threads in all-accounts view")
+  }
+
+  // Filter to Gmail account only
+  state.emit(.SelectAccount(Some("acct-gmail")))
+  t.frame()
+  if state.snapshot.untracked().threads.length() != 5 {
+    panic("expected 5 Gmail inbox threads, got \{state.snapshot.untracked().threads.length()}")
+  }
+  assert_contains_text(t, "lin@example.com")
+
+  // Switch folder to Archive
+  state.emit(.SelectFolder(.Archive))
+  t.frame()
+  if state.snapshot.untracked().threads.length() != 2 {
+    panic("expected 2 Gmail archive threads, got \{state.snapshot.untracked().threads.length()}")
+  }
+
+  // Open Add Account modal and test IMAP advanced server toggle
+  state.open_add_account_dialog()
+  t.frame()
+  if !state.add_dialog.is_open() {
+    panic("expected add-account dialog to open")
+  }
+  assert_contains_text(t, "添加邮箱")
+  state.add_step.set(AddAccountStep::ImapForm)
+  t.frame()
+  state.imap_show_advanced.set(true)
+  t.frame()
+  assert_contains_text(t, "收信服务器 (IMAP)")
+  state.add_dialog.close()
+  t.frame()
+  t.dispose()
+}
+
+test "Remote image privacy banner toggles between blocked and shown" {
+  let state = MailUiState::demo(dark=false)
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  let news_tid = state.snapshot.untracked().threads[2].thread_id
+  state.select_thread(news_tid)
+  t.frame()
+
+  assert_contains_text(t, "已拦截 3 张远程图片与追踪像素")
+  assert_contains_text(t, "显示图片")
+
+  // Tap "显示图片"
+  t.tap_text("显示图片")
+  t.frame()
+  assert_contains_text(t, "图片已显示，追踪像素仍被拦截")
+  assert_contains_text(t, "重新隐藏")
+
+  // Tap "重新隐藏"
+  t.tap_text("重新隐藏")
+  t.frame()
+  assert_contains_text(t, "已拦截 3 张远程图片与追踪像素")
+  t.dispose()
+}
+
+test "Calendar invite RSVP buttons emit RespondInvite and show clean status without middle dot" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let state = MailUiState::demo(dark=false, observer=fn(c) { cmds.push(c) })
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+  let inv_tid = state.snapshot.untracked().threads[1].thread_id
+  state.select_thread(inv_tid)
+  t.frame()
+
+  assert_contains_text(t, "新版结算流程走查")
+  assert_contains_text(t, "接受")
+  assert_contains_text(t, "暂定")
+  assert_contains_text(t, "婉拒")
+
+  // Tap "接受"
+  t.tap_text("接受")
+  t.frame()
+  assert_contains_text(t, "已接受")
+  assert_contains_text(t, "已回复 Priya")
+  assert_no_hygiene_slop(t)
+  let mut saw_accept = false
+  for c in cmds {
+    if c == mail_core::AppCommand::RespondInvite("invite-1", "uid-checkout-walkthrough", .Accepted) {
+      saw_accept = true
+    }
+  }
+  if !saw_accept {
+    panic("expected RespondInvite(..., Accepted) command to be emitted")
+  }
+
+  // Tap "更改" to reset and pick "暂定"
+  t.tap_text("更改")
+  t.frame()
+  t.tap_text("暂定")
+  t.frame()
+  assert_contains_text(t, "已暂定")
+  t.dispose()
+}
+
+test "Folded messages unfold, quoted messages expand, and custom MessageBodySlot works" {
+  let state = MailUiState::demo(dark=false)
+  let custom_slot = MessageBodySlot::new(fn(parent : view::View, msg : mail_core::Message, _imgs : Bool) -> Unit {
+    let _ = parent.box(fn(v : view::View) -> Unit {
+      let _ = v.words("SLOT:\{msg.id}")
+    })
+  })
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state, body_slot=custom_slot) }, w=1440.0, h=900.0, words_over_held=false)
+  t.frame()
+
+  // Latest message uses custom slot
+  assert_contains_text(t, "SLOT:review-3")
+  assert_contains_text(t, "显示引用的 2 封较早邮件")
+
+  // Expand quoted messages
+  t.tap_text("显示引用的 2 封较早邮件")
+  t.frame()
+  assert_contains_text(t, "收起引用")
+
+  // Unfold earlier message review-1
+  state.toggle_message_expanded("review-1")
+  t.frame()
+  assert_contains_text(t, "SLOT:review-1")
+  t.dispose()
 }

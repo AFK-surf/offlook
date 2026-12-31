@@ -13,6 +13,9 @@ desktop_ui = { workspace = true }
 desktop_tokens = { workspace = true }
 invar_icons = { workspace = true }
 
+[dev-dependencies]
+desktop_audit = { workspace = true }
+
 [render_thread]
 enabled = true
 

@@ -1,0 +1,861 @@
+///| Fictional demo dataset and pure display/formatting helpers for Offlook.
+///| Zero wall-clock IO: all dates are formatted relative to a deterministic logical anchor.
+
+import "mail_core"
+
+///| Logical "now" anchor matching the demo dataset (2027-01-02 09:50 UTC+8 in ms).
+pub let demo_anchor_ms : Int64 = 1798854600000L
+
+let ms_per_minute : Int64 = 60000L
+let ms_per_hour : Int64 = 3600000L
+let ms_per_day : Int64 = 86400000L
+
+// Anchor day start (2027-01-01 00:00 UTC+8): demo_anchor_ms - 9h50m
+let anchor_day_start_ms : Int64 = demo_anchor_ms - (9L * ms_per_hour + 50L * ms_per_minute)
+
+///| Localized Chinese folder label.
+pub fn folder_label_zh(folder : mail_core::FolderKind) -> String {
+  match folder {
+    .Inbox => "收件箱"
+    .Sent => "已发送"
+    .Drafts => "草稿"
+    .Archive => "已归档"
+    .Trash => "回收站"
+  }
+}
+
+///| Clean provider display name.
+pub fn provider_label(provider : mail_core::ProviderKind) -> String {
+  match provider {
+    .Gmail => "Gmail"
+    .Outlook => "Outlook"
+    .Imap => "IMAP"
+  }
+}
+
+///| Short display name matching the design spec (first name for two-word English names, full for CJK/single).
+pub fn short_name(name : String) -> String {
+  let trimmed = name.trim().to_string()
+  if trimmed == "" {
+    return ""
+  }
+  let parts : Array[String] = []
+  for p in trimmed.split(" ") {
+    let s = p.to_string()
+    if s != "" {
+      parts.push(s)
+    }
+  }
+  if parts.length() == 2 && is_ascii_word(parts[0]) && is_ascii_word(parts[1]) {
+    parts[0]
+  } else {
+    trimmed
+  }
+}
+
+fn is_ascii_word(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Participant list label for a thread row (e.g. "Kenji、我、Maya").
+pub fn thread_who_label(t : mail_core::ThreadSummary) -> String {
+  let names : Array[String] = []
+  for p in t.participants {
+    let n = short_name(p.display())
+    if n != "" && !names.contains(n) {
+      names.push(n)
+    }
+  }
+  if names.is_empty() {
+    return "未知发件人"
+  }
+  names.join("、")
+}
+
+///| Joins address display names with Chinese ideographic comma.
+pub fn join_addresses(addrs : Array[mail_core::Address]) -> String {
+  let out : Array[String] = []
+  for a in addrs {
+    let d = a.display()
+    if d != "" {
+      out.push(d)
+    }
+  }
+  out.join("、")
+}
+
+///| Formats byte size cleanly in B / KB / MB.
+pub fn format_size_bytes(bytes : Int64) -> String {
+  if bytes < 1024L {
+    return "\{bytes} B"
+  }
+  if bytes < 1048576L {
+    let kb = (bytes + 512L) / 1024L
+    return "\{kb} KB"
+  }
+  let tenths = (bytes * 10L + 524288L) / 1048576L
+  let whole = tenths / 10L
+  let frac = tenths % 10L
+  "\{whole}.\{frac} MB"
+}
+
+fn pad2(n : Int64) -> String {
+  if n < 10L { "0\{n}" } else { "\{n}" }
+}
+
+///| Calendar parts `(month, day, weekday_zh, hour, minute)` relative to `anchor_day_start_ms` (2027-01-01 Fri).
+fn calendar_parts(ms : Int64) -> (Int64, Int64, String, Int64, Int64) {
+  let diff = ms - anchor_day_start_ms
+  let day_offset = if diff >= 0L {
+    diff / ms_per_day
+  } else {
+    (diff - (ms_per_day - 1L)) / ms_per_day
+  }
+  let in_day = diff - day_offset * ms_per_day
+  let hour = in_day / ms_per_hour
+  let minute = (in_day % ms_per_hour) / ms_per_minute
+  // 2027-01-02 is Saturday (index 6 where 0=Sun, 1=Mon ... 6=Sat)
+  let wd_raw = (6L + day_offset) % 7L
+  let wd_idx = if wd_raw < 0L { wd_raw + 7L } else { wd_raw }
+  let wd = match wd_idx {
+    0L => "周日"
+    1L => "周一"
+    2L => "周二"
+    3L => "周三"
+    4L => "周四"
+    5L => "周五"
+    _ => "周六"
+  }
+  // Map offsets cleanly across Nov 2026, Dec 2026, Jan 2027, Feb 2027 (day_offset 0 = Jan 2)
+  if day_offset >= -1L && day_offset < 30L {
+    (1L, 2L + day_offset, wd, hour, minute)
+  } else if day_offset >= 30L && day_offset < 58L {
+    (2L, 1L + (day_offset - 30L), wd, hour, minute)
+  } else if day_offset >= -32L && day_offset < -1L {
+    (12L, 33L + day_offset, wd, hour, minute)
+  } else if day_offset >= -62L && day_offset < -32L {
+    (11L, 32L + (day_offset + 31L), wd, hour, minute)
+  } else {
+    (1L, 2L, wd, hour, minute)
+  }
+}
+
+///| Formats a thread timestamp for the list row (`刚刚`, `09:42`, `昨天`, `12月31日`).
+pub fn format_list_time(ms : Int64) -> String {
+  if ms > demo_anchor_ms {
+    return "刚刚"
+  }
+  let diff = ms - anchor_day_start_ms
+  if diff >= 0L && diff < ms_per_day {
+    let (_, _, _, h, m) = calendar_parts(ms)
+    return "\{pad2(h)}:\{pad2(m)}"
+  }
+  if diff >= -ms_per_day && diff < 0L {
+    return "昨天"
+  }
+  let (mon, day, _, _, _) = calendar_parts(ms)
+  "\{mon}月\{day}日"
+}
+
+///| Formats a message timestamp for the reading pane (`刚刚`, `今天 09:42`, `昨天 20:10`, `12月30日 16:20`).
+pub fn format_msg_time(ms : Int64) -> String {
+  if ms > demo_anchor_ms {
+    return "刚刚"
+  }
+  let diff = ms - anchor_day_start_ms
+  let (mon, day, _, h, m) = calendar_parts(ms)
+  if diff >= 0L && diff < ms_per_day {
+    return "今天 \{pad2(h)}:\{pad2(m)}"
+  }
+  if diff >= -ms_per_day && diff < 0L {
+    return "昨天 \{pad2(h)}:\{pad2(m)}"
+  }
+  "\{mon}月\{day}日 \{pad2(h)}:\{pad2(m)}"
+}
+
+///| Formats a calendar invite into `(month_label, day_label, weekday_label, detail_line)`.
+pub fn format_invite_display(inv : mail_core::CalendarInvite) -> (String, String, String, String) {
+  let (mon, day, wd, sh, sm) = calendar_parts(inv.start_ms)
+  let (_, _, _, eh, em) = calendar_parts(inv.end_ms)
+  let time_range = "\{pad2(sh)}:\{pad2(sm)} – \{pad2(eh)}:\{pad2(em)}"
+  let detail = if inv.location.trim() == "" {
+    "\{mon}月\{day}日 \{wd}  \{time_range}"
+  } else {
+    "\{mon}月\{day}日 \{wd}  \{time_range}  \{inv.location}"
+  }
+  ("\{mon}月", "\{day}", wd, detail)
+}
+
+///| Splits a message body into main body and optional quoted history (`quoted_count`, `quoted_text`).
+///| Quoted sections are demarcated by `\n---quote:N---\n` or lines prefixed with `> `.
+pub fn split_quoted_body(body : String) -> (String, Int, String) {
+  let marker = "\n---quote:"
+  match find_substring(body, marker) {
+    Some(idx) => {
+      let main = body.slice(0, idx).to_string()
+      let rest = body.slice(idx + marker.length(), body.length()).to_string()
+      match find_substring(rest, "---\n") {
+        Some(end_idx) => {
+          let count_str = rest.slice(0, end_idx).to_string()
+          let quoted = rest.slice(end_idx + 4, rest.length()).to_string()
+          let n = parse_small_int(count_str)
+          (main, if n > 0 { n } else { 1 }, quoted)
+        }
+        None => (body, 0, "")
+      }
+    }
+    None => (body, 0, "")
+  }
+}
+
+///| Counts remote images and tracking pixels from `body_html` (pure string scan, zero IO).
+pub fn remote_image_counts(msg : mail_core::Message) -> (Int, Int) {
+  match msg.body_html {
+    None => (0, 0)
+    Some(html) => {
+      let imgs = count_occurrences(html, "data-remote-img=")
+      let pixels = count_occurrences(html, "data-tracking-pixel=")
+      if imgs > 0 || pixels > 0 {
+        (imgs, pixels)
+      } else {
+        let raw_imgs = count_occurrences(html, "<img ")
+        (raw_imgs, 0)
+      }
+    }
+  }
+}
+
+///| Whether the message uses the demo newsletter rich-preview layout.
+pub fn is_newsletter_html(msg : mail_core::Message) -> Bool {
+  match msg.body_html {
+    Some(html) => find_substring(html, "data-newsletter=\"fieldnotes\"") is Some(_)
+    None => false
+  }
+}
+
+fn find_substring(hay : String, needle : String) -> Option[Int] {
+  let n = needle.length()
+  let h = hay.length()
+  if n == 0 {
+    return Some(0)
+  }
+  if n > h {
+    return None
+  }
+  let mut i = 0
+  while i <= h - n {
+    let mut j = 0
+    while j < n && hay[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == n {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn count_occurrences(hay : String, needle : String) -> Int {
+  let n = needle.length()
+  let h = hay.length()
+  if n == 0 || n > h {
+    return 0
+  }
+  let mut count = 0
+  let mut i = 0
+  while i <= h - n {
+    let mut j = 0
+    while j < n && hay[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == n {
+      count = count + 1
+      i = i + n
+    } else {
+      i = i + 1
+    }
+  }
+  count
+}
+
+fn parse_small_int(s : String) -> Int {
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    if b >= 48 && b <= 57 {
+      v = v * 10 + (b - 48)
+    }
+    i = i + 1
+  }
+  v
+}
+
+///| Helper to construct a logical timestamp relative to `anchor_day_start_ms`.
+fn day_time(day_offset : Int64, hour : Int64, minute : Int64) -> Int64 {
+  anchor_day_start_ms + day_offset * ms_per_day + hour * ms_per_hour + minute * ms_per_minute
+}
+
+///| Complete fictional demo dataset: 2 accounts and 13 threads (9 Inbox, 3 Archive, 1 Sent).
+///| All addresses use reserved `@example.com` / `@example.org` / `@example.net` domains.
+pub struct DemoMailbox {
+  pub accounts : Array[mail_core::Account]
+  pub messages : Array[mail_core::Message]
+}
+
+pub fn demo_mailbox() -> DemoMailbox {
+  let me_o = mail_core::Address::new("我", "lin.chen@example.org")
+  let me_g = mail_core::Address::new("我", "lin@example.com")
+  let kenji = mail_core::Address::new("Kenji Sato", "kenji@example.com")
+  let maya = mail_core::Address::new("Maya Reyes", "maya@example.org")
+  let priya = mail_core::Address::new("Priya Nair", "priya@example.org")
+  let fieldnotes = mail_core::Address::new("Fieldnotes", "hello@example.net")
+  let suqing = mail_core::Address::new("苏晴", "suqing@example.net")
+  let ledgerline = mail_core::Address::new("Ledgerline", "billing@example.com")
+  let zhouhang = mail_core::Address::new("周航", "zhouhang@example.net")
+  let skyward = mail_core::Address::new("Skyward 出行", "trips@example.net")
+
+  let accounts : Array[mail_core::Account] = [
+    mail_core::Account::{
+      id: "acct-gmail",
+      display_name: "Gmail",
+      email: "lin@example.com",
+      provider: .Gmail,
+      cursor: Some(.GmailHistory("10482")),
+      status: .Idle,
+    },
+    mail_core::Account::{
+      id: "acct-outlook",
+      display_name: "Outlook",
+      email: "lin.chen@example.org",
+      provider: .Outlook,
+      cursor: Some(.GraphDelta("delta-92")),
+      status: .Idle,
+    },
+  ]
+
+  let messages : Array[mail_core::Message] = [
+    // Thread 1: 设计评审改到周四下午 (3 messages, Outlook, Inbox, top thread)
+    mail_core::Message::{
+      id: "review-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: kenji,
+      to: [maya, me_o],
+      cc: [],
+      subject: "设计评审改到周四下午",
+      body_text: "Hi both，周三下午我这边排了客户走查，评审能不能往后挪一天？\n\n材料已经更新到共享盘，主要变化在导航和空状态两处。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 16L, 20L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "review-2",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-2@example.org>",
+      in_reply_to: Some("<review-1@example.com>"),
+      references: ["<review-1@example.com>"],
+      from: me_o,
+      to: [kenji, maya],
+      cc: [],
+      subject: "Re: 设计评审改到周四下午",
+      body_text: "周四可以。我周四上午把动效那部分补完，下午一起过。\n---quote:1---\nKenji Sato 写于 12月30日 16:20\nHi both，周三下午我这边排了客户走查，评审能不能往后挪一天？\n材料已经更新到共享盘，主要变化在导航和空状态两处。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 17L, 5L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "review-3",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<review-3@example.org>",
+      in_reply_to: Some("<review-2@example.org>"),
+      references: ["<review-1@example.com>", "<review-2@example.org>"],
+      from: maya,
+      to: [me_o, kenji],
+      cc: [],
+      subject: "Re: 设计评审改到周四下午",
+      body_text: "那就定周四 15:00，还是老会议室。\n\nLin，评审前能把移动端那两屏也带上吗？上次大家对窄屏下的搜索入口意见最多，想当面定掉。\n\n另外 Kenji 的新导航我看了，方向对，细节周四聊。\n---quote:2---\n我 写于 12月30日 17:05\n周四可以。我周四上午把动效那部分补完，下午一起过。\n\nKenji Sato 写于 12月30日 16:20\nHi both，周三下午我这边排了客户走查，评审能不能往后挪一天？",
+      body_html: None,
+      sent_at_ms: day_time(0L, 9L, 42L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    // Thread 2: 邀请：新版结算流程走查 (Outlook, Inbox, unread, calendar invite)
+    mail_core::Message::{
+      id: "invite-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<invite-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: priya,
+      to: [me_o, kenji, zhouhang],
+      cc: [],
+      subject: "邀请：新版结算流程走查",
+      body_text: "Hi Lin，想约你和支付组一起过一遍新版结算流程，重点是失败重试和退款两条路径。\n\n议程和原型都放在日历邀请里了，时间不合适直接说。",
+      body_html: None,
+      sent_at_ms: day_time(0L, 8L, 15L),
+      unread: true,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-ics",
+          filename: "invite.ics",
+          content_type: "text/calendar",
+          size_bytes: 2048L,
+          inline: false,
+        },
+      ],
+      invite: Some(mail_core::CalendarInvite::{
+        uid: "uid-checkout-walkthrough",
+        summary: "新版结算流程走查",
+        start_ms: day_time(5L, 14L, 0L),
+        end_ms: day_time(5L, 14L, 45L),
+        location: "视频会议",
+        organizer: priya,
+        status: .NeedsAction,
+      }),
+    },
+    // Thread 3: Fieldnotes newsletter (Gmail, Inbox, unread, remote images + tracking pixel)
+    mail_core::Message::{
+      id: "news-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<news-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: fieldnotes,
+      to: [me_g],
+      cc: [],
+      subject: "一月刊：把桌面收拾干净的 5 个小习惯",
+      body_text: "新年第一期，我们请六位读者拍了自己的书桌。看下来差别不在买了什么收纳，而在每天收工前的两分钟。",
+      body_html: Some("<div data-newsletter=\"fieldnotes\" data-remote-img=\"hero\" data-remote-img=\"t1\" data-remote-img=\"t2\" data-tracking-pixel=\"px1\"></div>"),
+      sent_at_ms: day_time(-1L, 20L, 10L),
+      unread: true,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    // Thread 4: Brand refresh — final logo files (2 messages, Gmail, Inbox, attachments)
+    mail_core::Message::{
+      id: "logo-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<logo-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: me_g,
+      to: [kenji],
+      cc: [],
+      subject: "Re: Brand refresh — final logo files",
+      body_text: "Hi Kenji, could you send over the final logo exports when they're ready? We need SVG plus 1x and 2x PNG for the launch page.",
+      body_html: None,
+      sent_at_ms: day_time(-2L, 11L, 2L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "logo-2",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<logo-2@example.com>",
+      in_reply_to: Some("<logo-1@example.com>"),
+      references: ["<logo-1@example.com>"],
+      from: kenji,
+      to: [me_g],
+      cc: [],
+      subject: "Re: Brand refresh — final logo files",
+      body_text: "Hi Lin,\n\nFinal files attached. The wordmark now sits 2px lower to balance the cap height, and I've added a monochrome variant for small sizes.\n\nLet me know if the export sizes work for the launch page.\n\nThanks,\nKenji\n---quote:1---\n我 写于 12月30日 11:02\nHi Kenji, could you send over the final logo exports when they're ready?",
+      body_html: None,
+      sent_at_ms: day_time(-1L, 18L, 30L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-logo-zip",
+          filename: "logo-final.zip",
+          content_type: "application/zip",
+          size_bytes: 4404019L,
+          inline: false,
+        },
+        mail_core::Attachment::{
+          id: "att-brand-pdf",
+          filename: "brand-guidelines.pdf",
+          content_type: "application/pdf",
+          size_bytes: 1153433L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    // Thread 5: 周末徒步路线和集合时间 (Gmail, Inbox)
+    mail_core::Message::{
+      id: "hike-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<hike-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: suqing,
+      to: [me_g],
+      cc: [],
+      subject: "周末徒步路线和集合时间",
+      body_text: "周六早上 7:30 在地铁口集合，路线走北线，全程 12 公里左右，中午在山顶吃饭。\n\n记得带够水和一件防风外套，山上风大。要搭车的今晚前回我。",
+      body_html: None,
+      sent_at_ms: day_time(-1L, 12L, 48L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    // Thread 6: 你的 12 月发票已出 (Outlook, Inbox)
+    mail_core::Message::{
+      id: "inv12-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<inv12-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: ledgerline,
+      to: [me_o],
+      cc: [],
+      subject: "你的 12 月发票已出",
+      body_text: "12 月账单金额 ¥1,280.00，已从尾号 4417 的卡扣款。\n\n发票 PDF 见附件，如需修改抬头，请在 7 天内回复本邮件。",
+      body_html: None,
+      sent_at_ms: day_time(-2L, 8L, 0L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-inv12",
+          filename: "invoice-2026-12.pdf",
+          content_type: "application/pdf",
+          size_bytes: 88064L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    // Thread 7: 合同修订版 v3，请确认第 4 条 (Outlook, Inbox)
+    mail_core::Message::{
+      id: "contract-1",
+      account_id: "acct-outlook",
+      folder: .Inbox,
+      message_id: "<contract-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: zhouhang,
+      to: [me_o],
+      cc: [],
+      subject: "合同修订版 v3，请确认第 4 条",
+      body_text: "Lin 你好，\n\n按上次电话里说的，第 4 条的交付节点从「签约后 30 天」改成了「首款到账后 30 天」，其余条款没动。修订版见附件，没问题的话我这边周五前走盖章。",
+      body_html: None,
+      sent_at_ms: day_time(-3L, 10L, 15L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-contract",
+          filename: "服务合同-v3.docx",
+          content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          size_bytes: 319488L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    // Thread 8: Lunch next week? (Gmail, Inbox)
+    mail_core::Message::{
+      id: "lunch-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<lunch-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: priya,
+      to: [me_g],
+      cc: [],
+      subject: "Lunch next week?",
+      body_text: "Back in town from the 5th. Tuesday or Wednesday lunch? There's a new noodle place near your office I've been meaning to try.",
+      body_html: None,
+      sent_at_ms: day_time(-4L, 19L, 21L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    // Thread 9: 行程确认：上海虹桥 → 北京南，1 月 12 日 (Gmail, Inbox)
+    mail_core::Message::{
+      id: "trip-1",
+      account_id: "acct-gmail",
+      folder: .Inbox,
+      message_id: "<trip-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: skyward,
+      to: [me_g],
+      cc: [],
+      subject: "行程确认：上海虹桥 → 北京南，1 月 12 日",
+      body_text: "你的行程已确认。\n\n1 月 12 日 09:00 上海虹桥出发，13:28 到达北京南，二等座 07 车 12F。开车前 30 分钟可免费改签一次。",
+      body_html: None,
+      sent_at_ms: day_time(-5L, 14L, 3L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    // Archive threads
+    mail_core::Message::{
+      id: "tokens-1",
+      account_id: "acct-gmail",
+      folder: .Archive,
+      message_id: "<tokens-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: maya,
+      to: [me_g],
+      cc: [],
+      subject: "Design tokens handoff",
+      body_text: "Hi Lin,\n\nThe token sheet is ready for handoff: spacing, radii and the neutral ramp are final. Colour roles for dark mode still need one more pass, so treat those as draft.",
+      body_html: None,
+      sent_at_ms: day_time(-14L, 15L, 40L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "photos-1",
+      account_id: "acct-gmail",
+      folder: .Archive,
+      message_id: "<photos-1@example.net>",
+      in_reply_to: None,
+      references: [],
+      from: suqing,
+      to: [me_g],
+      cc: [],
+      subject: "上次徒步的照片",
+      body_text: "上周徒步的照片整理好了，一共 46 张，放在共享相册里。山顶那张合影拍得最好。",
+      body_html: None,
+      sent_at_ms: day_time(-12L, 21L, 15L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+    mail_core::Message::{
+      id: "inv11-1",
+      account_id: "acct-outlook",
+      folder: .Archive,
+      message_id: "<inv11-1@example.com>",
+      in_reply_to: None,
+      references: [],
+      from: ledgerline,
+      to: [me_o],
+      cc: [],
+      subject: "你的 11 月发票已出",
+      body_text: "11 月账单金额 ¥1,280.00，已从尾号 4417 的卡扣款。发票 PDF 见附件。",
+      body_html: None,
+      sent_at_ms: day_time(-32L, 8L, 0L),
+      unread: false,
+      starred: false,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-inv11",
+          filename: "invoice-2026-11.pdf",
+          content_type: "application/pdf",
+          size_bytes: 87040L,
+          inline: false,
+        },
+      ],
+      invite: None,
+    },
+    // Sent thread
+    mail_core::Message::{
+      id: "sent1-1",
+      account_id: "acct-outlook",
+      folder: .Sent,
+      message_id: "<sent1-1@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: me_o,
+      to: [zhouhang],
+      cc: [],
+      subject: "Re: 合同修订版 v2",
+      body_text: "第 4 条的交付节点建议改成按首款到账起算，其余没有问题。改好后发我确认。",
+      body_html: None,
+      sent_at_ms: day_time(-5L, 16L, 32L),
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+    },
+  ]
+
+  DemoMailbox::{ accounts, messages }
+}
+
+///| Collapses newlines/tabs into single spaces for folded message previews.
+pub fn collapse_whitespace(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut prev_space = true
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    if b == 10 || b == 13 || b == 9 || b == 32 {
+      if !prev_space {
+        sb.write_byte(32.to_byte())
+        prev_space = true
+      }
+    } else {
+      sb.write_byte(b.to_byte())
+      prev_space = false
+    }
+    i = i + 1
+  }
+  sb.to_string().trim().to_string()
+}
+
+///| Builds a `MailboxSnapshot` from accounts + all messages using `mail_core::build_threads` and `mail_core::parse_query`.
+pub fn build_snapshot(
+  accounts : Array[mail_core::Account],
+  all_messages : Array[mail_core::Message],
+  active_account_id : Option[String],
+  active_folder : mail_core::FolderKind,
+  search_text : String,
+  selected_thread_id : Option[String],
+  pending_undo_id : Option[Int64],
+  pending_undo_label : Option[String],
+) -> mail_core::MailboxSnapshot {
+  let acct_msgs : Array[mail_core::Message] = []
+  for m in all_messages {
+    let keep = match active_account_id {
+      Some(aid) => m.account_id == aid
+      None => true
+    }
+    if keep {
+      acct_msgs.push(m)
+    }
+  }
+  let q_trimmed = search_text.trim().to_string()
+  let searching = q_trimmed != ""
+  let query = mail_core::parse_query(q_trimmed)
+  let matching_msgs : Array[mail_core::Message] = []
+  for m in acct_msgs {
+    if searching {
+      if mail_core::matches_message(query, m) {
+        matching_msgs.push(m)
+      }
+    } else if m.folder == active_folder {
+      matching_msgs.push(m)
+    }
+  }
+  let threads = mail_core::build_threads(matching_msgs)
+  let mut sel = selected_thread_id
+  let mut sel_found = false
+  match sel {
+    Some(sid) => {
+      for t in threads {
+        if t.thread_id == sid {
+          sel_found = true
+          break
+        }
+      }
+    }
+    None => ()
+  }
+  if !sel_found {
+    sel = if threads.length() > 0 { Some(threads[0].thread_id) } else { None }
+  }
+  let active_messages : Array[mail_core::Message] = []
+  match sel {
+    Some(sid) => {
+      // Find matching thread's message ids and return them in chronological order
+      let mut ids : Array[String] = []
+      for t in threads {
+        if t.thread_id == sid {
+          ids = t.message_ids
+          break
+        }
+      }
+      for mid in ids {
+        for m in all_messages {
+          if m.id == mid {
+            active_messages.push(m)
+            break
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  // Compute unread counts by folder across active account filter
+  let mut unread_inbox = 0
+  let mut unread_sent = 0
+  let mut unread_drafts = 0
+  let mut unread_archive = 0
+  let mut unread_trash = 0
+  for m in acct_msgs {
+    if m.unread {
+      match m.folder {
+        .Inbox => unread_inbox = unread_inbox + 1
+        .Sent => unread_sent = unread_sent + 1
+        .Drafts => unread_drafts = unread_drafts + 1
+        .Archive => unread_archive = unread_archive + 1
+        .Trash => unread_trash = unread_trash + 1
+      }
+    }
+  }
+  mail_core::MailboxSnapshot::{
+    accounts,
+    active_account_id,
+    active_folder,
+    search_text,
+    threads,
+    selected_thread_id: sel,
+    active_messages,
+    pending_undo_id,
+    pending_undo_label,
+    unread_by_folder: [
+      (.Inbox, unread_inbox),
+      (.Sent, unread_sent),
+      (.Drafts, unread_drafts),
+      (.Archive, unread_archive),
+      (.Trash, unread_trash),
+    ],
+  }
+}
+
+///| Returns the initial fictional demo `MailboxSnapshot` ready for offscreen rendering, tests, and out-of-box preview.
+pub fn demo_snapshot() -> mail_core::MailboxSnapshot {
+  let box_data = demo_mailbox()
+  build_snapshot(box_data.accounts, box_data.messages, None, .Inbox, "", None, None, None)
+}
