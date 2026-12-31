@@ -165,7 +165,7 @@ $null = $p.Handle
 $p.WaitForExit()
 if ($p.ExitCode -ne 0) {
     if (Test-Path $buildLog) {
-        Select-String -Path $buildLog -Pattern 'pion panic|\.\.\. FAILED' | ForEach-Object { $_.Line }
+        Select-String -Path $buildLog -Pattern 'pion panic|\.\.\. FAILED|error:' | ForEach-Object { $_.Line }
         Get-Content $buildLog | Select-Object -Last 60
     }
     throw "build failed (exit $($p.ExitCode)); full log in $buildLog"
