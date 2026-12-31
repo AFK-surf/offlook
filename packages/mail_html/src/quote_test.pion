@@ -1,0 +1,64 @@
+///| Quote collapsing tests for Gmail, Outlook, blockquote, English/Chinese headers.
+
+import "strs"
+
+test "quote collapses Gmail .gmail_quote block" {
+  let raw = "<div>Sounds good, see you tomorrow!</div>" +
+  "<div class=\"gmail_quote\">" +
+  "<div class=\"gmail_attr\">On Tue, Dec 30, 2026 at 9:00 AM Alex &lt;alex@example.com&gt; wrote:</div>" +
+  "<blockquote>Can we meet at 10am?</blockquote>" +
+  "</div>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, true)
+  assert_eq(
+    strs::index_of_from(res.html, "<details class=\"offlook-quote\"><summary>显示引用内容</summary>", 0) >= 0,
+    true,
+  )
+  assert_eq(strs::index_of_from(res.html, "Sounds good, see you tomorrow!", 0) >= 0, true)
+  // Top-level reply stays outside `<details>`.
+  let reply_idx = strs::index_of_from(res.html, "Sounds good", 0)
+  let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
+  assert_eq(reply_idx < details_idx, true)
+  // Should not double-nest `<details>` for inner `<blockquote>`.
+  assert_eq(strs::count(res.html, "<details class=\"offlook-quote\">"), 1)
+}
+
+test "quote collapses Outlook #divRplyFwdMsg and #appendonsend with trailing siblings" {
+  let raw = "<p>Approved.</p>" +
+  "<div id=\"appendonsend\"></div>" +
+  "<div id=\"divRplyFwdMsg\"><p>From: Lin &lt;lin@example.com&gt;</p></div>" +
+  "<p>Original request details here.</p>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, true)
+  assert_eq(strs::count(res.html, "<details class=\"offlook-quote\">"), 1)
+  let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
+  let orig_idx = strs::index_of_from(res.html, "Original request details here.", 0)
+  assert_eq(details_idx >= 0 && orig_idx > details_idx, true)
+}
+
+test "quote collapses Chinese reply boundary header and trailing content" {
+  let raw = "<p>收到，下午发给你。</p>" +
+  "<p>在 2026年12月30日 14:20，林晨 &lt;lin@example.com&gt; 写道：</p>" +
+  "<p>麻烦把季度汇总发我一份。</p>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, true)
+  assert_eq(strs::count(res.html, "<details class=\"offlook-quote\">"), 1)
+  let reply_idx = strs::index_of_from(res.html, "收到，下午发给你。", 0)
+  let details_idx = strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0)
+  let old_idx = strs::index_of_from(res.html, "麻烦把季度汇总发我一份。", 0)
+  assert_eq(reply_idx >= 0 && reply_idx < details_idx && details_idx < old_idx, true)
+}
+
+test "quote collapses -----Original Message----- divider" {
+  let raw = "<p>Thanks!</p><div>-----Original Message-----</div><p>Old thread body</p>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, true)
+  assert_eq(strs::index_of_from(res.html, "<details class=\"offlook-quote\">", 0) >= 0, true)
+}
+
+test "quote leaves emails without quotes uncollapsed" {
+  let raw = "<p>Just a short note with no history.</p>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, false)
+  assert_eq(strs::index_of_from(res.html, "<details", 0), -1)
+}

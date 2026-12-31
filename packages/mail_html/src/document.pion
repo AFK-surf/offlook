@@ -1,0 +1,311 @@
+///| Safe self-contained HTML document builder for Invar `NativeView::site`,
+///| with strict CSP, calm grayscale light/dark themes, and plain-text rendering.
+
+import "strs"
+
+///| Visual theme for rendered email documents.
+#derive(Eq)
+pub enum ThemeMode {
+  Light
+  Dark
+}
+
+///| Self-contained HTML document and security metadata ready for `NativeView::site`.
+#derive(Eq)
+pub struct RenderedDocument {
+  pub html : String
+  pub csp : String
+  pub blocked_remote_images : Int
+  pub stripped_tracker_count : Int
+  pub has_collapsed_quote : Bool
+  pub referenced_cids : Array[String]
+}
+
+///| Build the strict Content-Security-Policy string for the document.
+pub fn build_csp(allow_remote_images : Bool) -> String {
+  if allow_remote_images {
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; font-src 'none'; script-src 'none'; form-action 'none'"
+  } else {
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; script-src 'none'; form-action 'none'"
+  }
+}
+
+///| Build a complete self-contained HTML document from a `SanitizeResult`.
+pub fn build_document(
+  sanitized : SanitizeResult,
+  theme : ThemeMode,
+  allow_remote_images : Bool,
+) -> RenderedDocument {
+  let csp = build_csp(allow_remote_images)
+  let html_doc = wrap_document_shell(sanitized.html, csp, theme)
+  RenderedDocument::{
+    html: html_doc,
+    csp,
+    blocked_remote_images: sanitized.blocked_remote_images,
+    stripped_tracker_count: sanitized.stripped_tracker_count,
+    has_collapsed_quote: sanitized.has_collapsed_quote,
+    referenced_cids: sanitized.referenced_cids,
+  }
+}
+
+///| Sanitize raw HTML email content and wrap it into a `RenderedDocument`.
+pub fn render_html_email(
+  raw_html : String,
+  theme : ThemeMode,
+  allow_remote_images : Bool,
+) -> RenderedDocument {
+  let sanitized = sanitize_email_html(raw_html, allow_remote_images)
+  build_document(sanitized, theme, allow_remote_images)
+}
+
+///| Convert a plain-text email into a safe self-contained HTML document,
+///| preserving paragraphs, auto-linking safe URLs, and collapsing `>` quote blocks.
+pub fn render_plain_text(text : String, theme : ThemeMode) -> RenderedDocument {
+  let (body_html, has_collapsed_quote) = plain_text_to_html(text)
+  let csp = build_csp(false)
+  let html_doc = wrap_document_shell(body_html, csp, theme)
+  RenderedDocument::{
+    html: html_doc,
+    csp,
+    blocked_remote_images: 0,
+    stripped_tracker_count: 0,
+    has_collapsed_quote,
+    referenced_cids: [],
+  }
+}
+
+///| Wrap sanitized body HTML with doctype, CSP meta tag, and calm grayscale CSS.
+fn wrap_document_shell(body_html : String, csp : String, theme : ThemeMode) -> String {
+  let theme_class = match theme {
+    .Light => "offlook-light"
+    .Dark => "offlook-dark"
+  }
+  let css = build_theme_css(theme)
+  let sb = StringBuilder::with_capacity(body_html.length() + css.length() + 256)
+  sb.write_string("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
+  sb.write_string("<meta http-equiv=\"Content-Security-Policy\" content=\"")
+  write_escaped_attr(sb, csp)
+  sb.write_string("\">")
+  sb.write_string("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+  sb.write_string("<style>")
+  sb.write_string(css)
+  sb.write_string("</style></head><body class=\"")
+  sb.write_string(theme_class)
+  sb.write_string("\"><main class=\"offlook-body\">")
+  sb.write_string(body_html)
+  sb.write_string("</main></body></html>")
+  sb.to_string()
+}
+
+///| Calm grayscale light/dark stylesheet (warm-white light surface, deep slate dark surface).
+fn build_theme_css(theme : ThemeMode) -> String {
+  let common = "*,*::before,*::after{box-sizing:border-box}" +
+  "html,body{margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.65;-webkit-font-smoothing:antialiased}" +
+  ".offlook-body{max-width:740px;margin:0 auto;padding:20px 24px 36px;word-break:break-word;overflow-wrap:anywhere}" +
+  "p{margin:0 0 12px}" +
+  "h1,h2,h3,h4{margin:18px 0 8px;font-weight:600;line-height:1.35}" +
+  "ul,ol{margin:0 0 12px;padding-left:22px}" +
+  "pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}" +
+  "pre{padding:12px 14px;border-radius:6px;overflow-x:auto}" +
+  "table{border-collapse:collapse;max-width:100%}" +
+  "img{max-width:100%;height:auto;border-radius:4px}" +
+  ".offlook-blocked-img{display:inline-block;padding:4px 8px;border-radius:4px;font-size:12px;border:1px dashed currentColor;opacity:0.75}" +
+  "details.offlook-quote{margin-top:14px;padding-left:12px;border-left:2px solid var(--offlook-border)}" +
+  "details.offlook-quote>summary{cursor:pointer;list-style:none;display:inline-block;font-size:12px;padding:2px 8px;border-radius:4px;user-select:none;color:var(--offlook-muted);background:var(--offlook-surface-2)}" +
+  "details.offlook-quote[open]>summary{margin-bottom:8px}" +
+  "blockquote{margin:8px 0;padding-left:12px;border-left:2px solid var(--offlook-border);color:var(--offlook-muted)}"
+  match theme {
+    .Light =>
+    ":root{color-scheme:light;--offlook-bg:#FAF9F7;--offlook-fg:#1F2328;--offlook-muted:#57606A;--offlook-border:#E5E4E0;--offlook-surface-2:#F0EFEA;--offlook-link:#2563EB}" +
+    "body{background:var(--offlook-bg);color:var(--offlook-fg)}" +
+    "a{color:var(--offlook-link);text-decoration:none}a:hover{text-decoration:underline}" +
+    "pre{background:var(--offlook-surface-2)}" +
+    common
+    .Dark =>
+    ":root{color-scheme:dark;--offlook-bg:#141619;--offlook-fg:#E6E8EB;--offlook-muted:#9AA1AA;--offlook-border:#2A2E35;--offlook-surface-2:#1D2026;--offlook-link:#60A5FA}" +
+    "body{background:var(--offlook-bg);color:var(--offlook-fg)}" +
+    "a{color:var(--offlook-link);text-decoration:none}a:hover{text-decoration:underline}" +
+    "pre{background:var(--offlook-surface-2)}" +
+    "img{filter:brightness(0.88);background:transparent}" +
+    common
+  }
+}
+
+///| Convert plain text into paragraph-preserving HTML with safe auto-linking and quote folding.
+fn plain_text_to_html(text : String) -> (String, Bool) {
+  let lines = strs::lines(text)
+  let n = lines.length()
+  let sb = StringBuilder::with_capacity(text.length() + 64)
+  let para_buf : Array[String] = []
+  let mut has_collapsed_quote = false
+  let mut i = 0
+
+  while i < n {
+    let line = lines[i]
+    let trimmed = strs::trim_space(line)
+
+    // Boundary line folds itself and the rest of the message into a single quote block.
+    if is_quote_boundary_text(trimmed) {
+      flush_plain_paragraph(para_buf, sb)
+      let quote_lines : Array[String] = []
+      while i < n {
+        quote_lines.push(lines[i])
+        i = i + 1
+      }
+      has_collapsed_quote = true
+      sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+      break
+    }
+
+    // Contiguous `>` quoted lines fold into a collapsed quote block.
+    if is_plain_quote_line(line) {
+      flush_plain_paragraph(para_buf, sb)
+      let quote_lines : Array[String] = []
+      while i < n && (is_plain_quote_line(lines[i]) || strs::trim_space(lines[i]).length() == 0) {
+        // Stop trailing blank lines outside the quote if followed by non-quote text.
+        if strs::trim_space(lines[i]).length() == 0 {
+          if i + 1 >= n || !is_plain_quote_line(lines[i + 1]) {
+            break
+          }
+        }
+        quote_lines.push(lines[i])
+        i = i + 1
+      }
+      has_collapsed_quote = true
+      sb.write_string(wrap_collapsed_quote(render_plain_lines_block(quote_lines)))
+      continue
+    }
+
+    if trimmed.length() == 0 {
+      flush_plain_paragraph(para_buf, sb)
+    } else {
+      para_buf.push(line)
+    }
+    i = i + 1
+  }
+
+  flush_plain_paragraph(para_buf, sb)
+  (sb.to_string(), has_collapsed_quote)
+}
+
+///| Flush accumulated non-empty lines as a single `<p>...</p>` with `<br>` line breaks.
+fn flush_plain_paragraph(lines : Array[String], sb : StringBuilder) -> Unit {
+  if lines.length() == 0 {
+    return
+  }
+  sb.write_string("<p>")
+  let mut i = 0
+  while i < lines.length() {
+    if i > 0 {
+      sb.write_string("<br>")
+    }
+    write_autolinked_plain_line(sb, lines[i])
+    i = i + 1
+  }
+  sb.write_string("</p>")
+  lines.clear()
+}
+
+///| Render quoted plain-text lines into `<p>` blocks for placement inside `<details>`.
+fn render_plain_lines_block(lines : Array[String]) -> String {
+  let sb = StringBuilder::with_capacity(128)
+  let buf : Array[String] = []
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if strs::trim_space(line).length() == 0 {
+      flush_plain_paragraph(buf, sb)
+    } else {
+      buf.push(line)
+    }
+    i = i + 1
+  }
+  flush_plain_paragraph(buf, sb)
+  sb.to_string()
+}
+
+///| HTML-escape a plain-text line while turning safe `http://`, `https://`, and `mailto:`
+///| tokens into anchored links with `rel="noopener noreferrer"` and `data-offlook-href`.
+fn write_autolinked_plain_line(sb : StringBuilder, line : String) -> Unit {
+  let n = line.length()
+  let mut pos = 0
+  while pos < n {
+    let next_url = find_next_safe_url(line, pos)
+    match next_url {
+      None => {
+        write_escaped_text(sb, line.slice(pos, n))
+        break
+      }
+      Some((start, end, is_external)) => {
+        if start > pos {
+          write_escaped_text(sb, line.slice(pos, start))
+        }
+        let raw_url = line.slice(start, end)
+        sb.write_string("<a href=\"")
+        write_escaped_attr(sb, raw_url)
+        sb.write_string("\" data-offlook-href=\"")
+        write_escaped_attr(sb, raw_url)
+        if is_external {
+          sb.write_string("\" rel=\"noopener noreferrer\">")
+        } else {
+          sb.write_string("\">")
+        }
+        write_escaped_text(sb, raw_url)
+        sb.write_string("</a>")
+        pos = end
+      }
+    }
+  }
+}
+
+///| Find the earliest `https://`, `http://`, or `mailto:` token starting at or after `from`.
+fn find_next_safe_url(line : String, from : Int) -> Option[(Int, Int, Bool)] {
+  let lower = strs::to_ascii_lower(line)
+  let i_https = strs::index_of_from(lower, "https://", from)
+  let i_http = strs::index_of_from(lower, "http://", from)
+  let i_mailto = strs::index_of_from(lower, "mailto:", from)
+
+  let mut best = -1
+  let mut is_external = true
+  if i_https >= 0 {
+    best = i_https
+    is_external = true
+  }
+  if i_http >= 0 && (best < 0 || i_http < best) {
+    best = i_http
+    is_external = true
+  }
+  if i_mailto >= 0 && (best < 0 || i_mailto < best) {
+    best = i_mailto
+    is_external = false
+  }
+  if best < 0 {
+    return None
+  }
+  let n = line.length()
+  let mut end = best
+  while end < n {
+    let b = line.code_unit_at(end)
+    if b <= 32 || b == 60 || b == 62 || b == 34 || b == 39 {
+      break
+    }
+    end = end + 1
+  }
+  // Trim trailing sentence punctuation (`.,;:!?)`).
+  while end > best {
+    let last = line.code_unit_at(end - 1)
+    if last == 46 ||
+    last == 44 ||
+    last == 59 ||
+    last == 58 ||
+    last == 33 ||
+    last == 63 ||
+    last == 41 ||
+    last == 93 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  Some((best, end, is_external))
+}

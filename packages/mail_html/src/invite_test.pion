@@ -1,0 +1,119 @@
+///| `.ics` calendar invite parsing and RFC 5545 `METHOD:REPLY` round-trip tests.
+
+import "mail_core"
+import "strs"
+
+test "parse_calendar_invite parses UTC invite with English summary and organizer" {
+  let ics = "BEGIN:VCALENDAR\r\n" +
+  "VERSION:2.0\r\n" +
+  "PRODID:-//Example//Calendar//EN\r\n" +
+  "METHOD:REQUEST\r\n" +
+  "BEGIN:VEVENT\r\n" +
+  "UID:evt-2026-001@example.com\r\n" +
+  "DTSTAMP:20261230T080000Z\r\n" +
+  "DTSTART:20261231T100000Z\r\n" +
+  "DTEND:20261231T113000Z\r\n" +
+  "SUMMARY:Q4 Release Sync\r\n" +
+  "LOCATION:Room 4B\\, HQ\r\n" +
+  "ORGANIZER;CN=Lin Chen:mailto:lin@example.com\r\n" +
+  "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Maya Wu:mailto:maya@example.org\r\n" +
+  "END:VEVENT\r\n" +
+  "END:VCALENDAR\r\n"
+
+  let invite = match parse_calendar_invite(ics) {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert_eq(invite.uid, "evt-2026-001@example.com")
+  assert_eq(invite.summary, "Q4 Release Sync")
+  assert_eq(invite.location, "Room 4B, HQ")
+  assert_eq(invite.organizer, mail_core::Address::new("Lin Chen", "lin@example.com"))
+  assert_eq(invite.status, mail_core::RsvpStatus::NeedsAction)
+  // 2026-12-31T10:00:00Z = 1798711200000 ms; 11:30:00Z = +5400000 ms
+  assert_eq(invite.start_ms, 1798711200000L)
+  assert_eq(invite.end_ms, 1798716600000L)
+}
+
+test "parse_calendar_invite resolves VTIMEZONE and CJK summary/location" {
+  let ics = "BEGIN:VCALENDAR\r\n" +
+  "VERSION:2.0\r\n" +
+  "PRODID:-//Example//Calendar//ZH\r\n" +
+  "METHOD:REQUEST\r\n" +
+  "BEGIN:VTIMEZONE\r\n" +
+  "TZID:Asia/Shanghai\r\n" +
+  "BEGIN:STANDARD\r\n" +
+  "DTSTART:19700101T000000\r\n" +
+  "TZOFFSETFROM:+0800\r\n" +
+  "TZOFFSETTO:+0800\r\n" +
+  "END:STANDARD\r\n" +
+  "END:VTIMEZONE\r\n" +
+  "BEGIN:VEVENT\r\n" +
+  "UID:cn-review-42@example.net\r\n" +
+  "DTSTART;TZID=Asia/Shanghai:20261231T180000\r\n" +
+  "DTEND;TZID=Asia/Shanghai:20261231T190000\r\n" +
+  "SUMMARY:Offlook 产品评审会\r\n" +
+  "LOCATION:3F 会议室\r\n" +
+  "ORGANIZER;CN=Alex:mailto:alex@example.net\r\n" +
+  "ATTENDEE;PARTSTAT=TENTATIVE:mailto:maya@example.org\r\n" +
+  "END:VEVENT\r\n" +
+  "END:VCALENDAR\r\n"
+
+  let invite = match parse_calendar_invite(ics) {
+    Ok(v) => v
+    Err(e) => panic("unexpected error: " + e)
+  }
+  assert_eq(invite.uid, "cn-review-42@example.net")
+  assert_eq(invite.summary, "Offlook 产品评审会")
+  assert_eq(invite.location, "3F 会议室")
+  assert_eq(invite.organizer, mail_core::Address::new("Alex", "alex@example.net"))
+  assert_eq(invite.status, mail_core::RsvpStatus::Tentative)
+  // 2026-12-31T18:00:00+08:00 == 2026-12-31T10:00:00Z == 1798711200000 ms
+  assert_eq(invite.start_ms, 1798711200000L)
+  assert_eq(invite.end_ms, 1798714800000L)
+}
+
+test "build_rsvp_reply_ics generates valid METHOD:REPLY that round-trips through parse_calendar_invite" {
+  let invite = mail_core::CalendarInvite::{
+    uid: "evt-roundtrip-99@example.com",
+    summary: "架构同步, 含日程确认",
+    start_ms: 1798711200000L,
+    end_ms: 1798714800000L,
+    location: "Room A, Floor 2",
+    organizer: mail_core::Address::new("Lin Chen", "lin@example.com"),
+    status: .NeedsAction,
+  }
+  let attendee = mail_core::Address::new("Maya Wu", "maya@example.org")
+  let reply_ics = build_rsvp_reply_ics(invite, attendee, .Accepted, 1798700000000L)
+
+  assert_eq(strs::index_of_from(reply_ics, "METHOD:REPLY", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "PARTSTAT=ACCEPTED", 0) >= 0, true)
+  assert_eq(strs::index_of_from(reply_ics, "mailto:maya@example.org", 0) >= 0, true)
+
+  let parsed = match parse_calendar_invite_for(reply_ics, "maya@example.org") {
+    Ok(v) => v
+    Err(e) => panic("roundtrip parse failed: " + e)
+  }
+  assert_eq(parsed.uid, invite.uid)
+  assert_eq(parsed.summary, invite.summary)
+  assert_eq(parsed.start_ms, invite.start_ms)
+  assert_eq(parsed.end_ms, invite.end_ms)
+  assert_eq(parsed.location, invite.location)
+  assert_eq(parsed.organizer, invite.organizer)
+  assert_eq(parsed.status, mail_core::RsvpStatus::Accepted)
+
+  // Also verify Declined status round-trips accurately.
+  let declined_ics = build_rsvp_reply_ics(invite, attendee, .Declined, 1798700005000L)
+  let parsed_declined = match parse_calendar_invite(declined_ics) {
+    Ok(v) => v
+    Err(e) => panic("declined roundtrip failed: " + e)
+  }
+  assert_eq(parsed_declined.status, mail_core::RsvpStatus::Declined)
+}
+
+test "parse_calendar_invite rejects calendar without VEVENT" {
+  let empty = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+  match parse_calendar_invite(empty) {
+    Ok(_) => panic("expected Err for calendar without VEVENT")
+    Err(_) => ()
+  }
+}

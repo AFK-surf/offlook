@@ -1,0 +1,106 @@
+///| Quote history detection and native `<details>` collapsing for HTML and plain-text emails.
+
+import "html"
+import "strs"
+
+///| Wrap already-sanitized quoted HTML inside a collapsed native `<details>` block.
+pub fn wrap_collapsed_quote(inner_html : String) -> String {
+  "<details class=\"offlook-quote\"><summary>显示引用内容</summary>" +
+  inner_html +
+  "</details>"
+}
+
+///| Return true if `node` is a known HTML quote container (Gmail, Outlook, standard blockquote).
+pub fn is_quote_container(node : html::Node) -> Bool {
+  if !node.is_element() {
+    return false
+  }
+  let tag = strs::to_ascii_lower(node.tag_name())
+  if tag == "blockquote" {
+    return true
+  }
+  if node.has_class("gmail_quote") ||
+  node.has_class("gmail_extra") ||
+  node.has_class("yahoo_quoted") ||
+  node.has_class("moz-cite-prefix") {
+    return true
+  }
+  match node.id_attr() {
+    Some(id) => {
+      let lower = strs::to_ascii_lower(strs::trim_space(id))
+      lower == "appendonsend" || lower == "divrplyfwdmsg"
+    }
+    None => false
+  }
+}
+
+///| Return true if this quote container marks the start of a trailing quote tail
+///| (such as Outlook `#appendonsend` or `#divRplyFwdMsg`) so subsequent siblings
+///| should also be folded into the same collapsed block.
+pub fn is_trailing_quote_marker(node : html::Node) -> Bool {
+  if !node.is_element() {
+    return false
+  }
+  match node.id_attr() {
+    Some(id) => {
+      let lower = strs::to_ascii_lower(strs::trim_space(id))
+      lower == "appendonsend" || lower == "divrplyfwdmsg"
+    }
+    None => false
+  }
+}
+
+///| Return true if `text` is a recognized English, Chinese, or Outlook quote boundary line.
+pub fn is_quote_boundary_text(text : String) -> Bool {
+  let trimmed = strs::trim_space(text)
+  let n = trimmed.length()
+  if n == 0 || n > 320 {
+    return false
+  }
+  let lower = strs::to_ascii_lower(trimmed)
+  // Outlook / standard reply & forward dividers
+  if strs::index_of_from(lower, "-----original message-----", 0) >= 0 ||
+  strs::index_of_from(lower, "----- original message -----", 0) >= 0 ||
+  strs::index_of_from(lower, "---------- forwarded message ---------", 0) >= 0 ||
+  strs::index_of_from(trimmed, "-------- 原始邮件 --------", 0) >= 0 ||
+  strs::index_of_from(trimmed, "------------------ 原始邮件 ------------------", 0) >= 0 {
+    return true
+  }
+  // English: "On ... wrote:"
+  if lower.starts_with("on ") && lower.ends_with("wrote:") && n >= 12 {
+    return true
+  }
+  // Chinese: "在 ... 写道：" or "在 ... 写道:"
+  if trimmed.starts_with("在") &&
+  (trimmed.ends_with("写道：") || trimmed.ends_with("写道:")) &&
+  n >= 12 {
+    return true
+  }
+  false
+}
+
+///| Return true if `node` is a short header element marking a quote boundary
+///| (e.g. `<div class="gmail_attr">`, `<p>On ... wrote:</p>`, `<p>在 ... 写道：</p>`).
+pub fn is_quote_boundary_element(node : html::Node) -> Bool {
+  if !node.is_element() {
+    return false
+  }
+  if node.has_class("gmail_attr") {
+    return true
+  }
+  let tag = strs::to_ascii_lower(node.tag_name())
+  if tag != "div" && tag != "p" && tag != "span" && tag != "font" {
+    return false
+  }
+  let text = strs::trim_space(node.text_content())
+  if text.length() == 0 || text.length() > 320 {
+    return false
+  }
+  is_quote_boundary_text(text)
+}
+
+///| Return true if a plain-text line is a standard `>` quoted line.
+pub fn is_plain_quote_line(line : String) -> Bool {
+  let trimmed = strs::trim_start(line)
+  trimmed.starts_with(">")
+}

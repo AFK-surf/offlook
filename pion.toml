@@ -1,12 +1,14 @@
 [workspace]
 members = [
   "packages/mail_core",
+  "packages/mail_html",
   "packages/mail_store",
   "packages/mail_ui",
 ]
 
 [workspace.dependencies]
 mail_core = { path = "packages/mail_core" }
+mail_html = { path = "packages/mail_html" }
 mail_store = { path = "packages/mail_store" }
 mail_ui = { path = "packages/mail_ui" }
 

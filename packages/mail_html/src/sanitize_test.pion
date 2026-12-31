@@ -1,0 +1,165 @@
+///| Security & sanitization tests for `sanitize.pion`.
+
+import "strs"
+
+fn assert_eq[T : Eq](actual : T, expected : T) -> Unit {
+  assert(actual == expected, "assertion failed")
+}
+
+test "sanitize strips XSS vectors with zero residue" {
+  let hostile = "<div>" +
+  "<p>Hello</p>" +
+  "<script>alert(1)</script>" +
+  "<img src=x onerror=alert(1)>" +
+  "<a href=\"javascript:alert(1)\">bad1</a>" +
+  "<a href=\"  JaVaScRiPt:alert(1)\">bad2</a>" +
+  "<a href=\"java\tscript:alert(1)\">bad3</a>" +
+  "<a href=\"vbscript:msgbox(1)\">bad4</a>" +
+  "<a href=\"data:text/html,<script>alert(1)</script>\">bad5</a>" +
+  "<a href=\"file:///etc/passwd\">bad6</a>" +
+  "<a href=\"&#106;avascript:alert(1)\">bad7</a>" +
+  "<a href=\"&#x6a;avascript:alert(1)\">bad8</a>" +
+  "<div style=\"background: u\\72l(https://evil.example.com/esc.gif)\">Esc</div>" +
+  "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>" +
+  "<svg onload=\"alert(1)\"><circle r=\"10\"/></svg>" +
+  "<object data=\"https://evil.example.com/a.swf\"></object>" +
+  "<embed src=\"https://evil.example.com/b.swf\">" +
+  "<form action=\"https://evil.example.com\"><input value=\"secret\"><button>Submit</button><select><option>x</option></select><textarea>y</textarea></form>" +
+  "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example.com\">" +
+  "<base href=\"https://evil.example.com/\">" +
+  "<link rel=\"stylesheet\" href=\"https://evil.example.com/x.css\">" +
+  "<style>body{background:url(https://evil.example.com/s.gif)}</style>" +
+  "<div style=\"color: #222; background:url(https://evil.example.com/t.gif); background-image: url('https://evil.example.com/b.png')\">Styled</div>" +
+  "</div>"
+
+  let res = sanitize_email_html(hostile, false)
+  let lower = strs::to_ascii_lower(res.html)
+
+  assert_eq(strs::index_of_from(lower, "<script", 0), -1)
+  assert_eq(strs::index_of_from(lower, "alert(1)", 0), -1)
+  assert_eq(strs::index_of_from(lower, "onerror", 0), -1)
+  assert_eq(strs::index_of_from(lower, "onload", 0), -1)
+  assert_eq(strs::index_of_from(lower, "javascript:", 0), -1)
+  assert_eq(strs::index_of_from(lower, "vbscript:", 0), -1)
+  assert_eq(strs::index_of_from(lower, "data:text/html", 0), -1)
+  assert_eq(strs::index_of_from(lower, "file://", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<iframe", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<svg", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<object", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<embed", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<form", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<input", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<button", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<select", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<textarea", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<meta", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<base", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<link", 0), -1)
+  assert_eq(strs::index_of_from(lower, "<style", 0), -1)
+  assert_eq(strs::index_of_from(lower, "evil.example.com", 0), -1)
+  assert_eq(strs::index_of_from(lower, "url(", 0), -1)
+
+  // Benign text and safe inline style preserved.
+  assert_eq(strs::index_of_from(res.html, "<p>Hello</p>", 0) >= 0, true)
+  assert_eq(strs::index_of_from(res.html, "color: #222", 0) >= 0, true)
+  assert_eq(strs::index_of_from(res.html, "Styled", 0) >= 0, true)
+  // Two remote CSS background URLs were counted as blocked remote images.
+  assert_eq(res.blocked_remote_images, 2)
+}
+
+test "sanitize enforces safe link attributes and rel=noopener noreferrer" {
+  let raw = "<p><a href=\"https://docs.example.com/guide\" onclick=\"steal()\">Guide</a> " +
+  "<a href=\"mailto:lin@example.com\">Email Lin</a></p>"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(strs::index_of_from(res.html, "onclick", 0), -1)
+  assert_eq(
+    strs::index_of_from(res.html, "href=\"https://docs.example.com/guide\"", 0) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(res.html, "rel=\"noopener noreferrer\"", 0) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(
+      res.html,
+      "data-offlook-href=\"https://docs.example.com/guide\"",
+      0,
+    ) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(res.html, "href=\"mailto:lin@example.com\"", 0) >= 0,
+    true,
+  )
+}
+
+test "sanitize strips 1x1 and hidden tracking pixels in both remote-blocked and remote-allowed modes" {
+  let raw = "<p>Newsletter</p>" +
+  "<img src=\"https://track.example.com/open?id=1\" width=\"1\" height=\"1\">" +
+  "<img src=\"https://track.example.com/open?id=2\" style=\"display:none\">" +
+  "<img src=\"https://track.example.com/open?id=3\" style=\"visibility: hidden; width: 10px\">" +
+  "<img src=\"https://track.example.com/open?id=4\" style=\"opacity: 0\">" +
+  "<img src=\"https://track.example.com/open?id=5\" style=\"width: 1px; height: 1px\">" +
+  "<img src=\"https://cdn.example.com/track/open/abc.gif\" width=\"20\" height=\"20\">" +
+  "<img src=\"https://cdn.example.com/hero.jpg\" alt=\"Hero\" width=\"600\" height=\"300\">"
+
+  let blocked = sanitize_email_html(raw, false)
+  assert_eq(blocked.stripped_tracker_count, 6)
+  assert_eq(blocked.blocked_remote_images, 1)
+  assert_eq(strs::index_of_from(blocked.html, "track.example.com", 0), -1)
+  assert_eq(strs::index_of_from(blocked.html, "/track/open", 0), -1)
+  assert_eq(
+    strs::index_of_from(
+      blocked.html,
+      "data-offlook-blocked-src=\"https://cdn.example.com/hero.jpg\"",
+      0,
+    ) >= 0,
+    true,
+  )
+  assert_eq(strs::index_of_from(blocked.html, " src=\"https://cdn.example.com/hero.jpg\"", 0), -1)
+
+  let allowed = sanitize_email_html(raw, true)
+  // Hard rule: all 6 trackers STILL stripped even when remote images are allowed.
+  assert_eq(allowed.stripped_tracker_count, 6)
+  assert_eq(allowed.blocked_remote_images, 0)
+  assert_eq(strs::index_of_from(allowed.html, "track.example.com", 0), -1)
+  assert_eq(strs::index_of_from(allowed.html, "/track/open", 0), -1)
+  assert_eq(
+    strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/hero.jpg\"", 0) >= 0,
+    true,
+  )
+}
+
+test "sanitize gates remote srcset and maps cid inline images unconditionally" {
+  let raw = "<p>See chart:</p>" +
+  "<img src=\"cid:chart-1@example.com\" alt=\"Chart\">" +
+  "<img src=\"cid:<chart-1@example.com>\" alt=\"Chart Again\">" +
+  "<img src=\"cid:logo/2@example.org\" alt=\"Logo\">" +
+  "<img srcset=\"https://cdn.example.com/a.jpg 1x, https://cdn.example.com/b.jpg 2x\" alt=\"Responsive\">"
+
+  let blocked = sanitize_email_html(raw, false)
+  assert_eq(blocked.blocked_remote_images, 1)
+  assert_eq(blocked.referenced_cids, ["chart-1@example.com", "logo/2@example.org"])
+  assert_eq(
+    strs::index_of_from(blocked.html, "src=\"/cid/chart-1%40example.com\"", 0) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(blocked.html, "src=\"/cid/logo%2F2%40example.org\"", 0) >= 0,
+    true,
+  )
+  assert_eq(strs::index_of_from(blocked.html, "srcset=", 0), -1)
+}
+
+test "sanitize allows safe raster data URI and rejects svg or malformed data URI" {
+  // Valid 1x1 PNG bytes encoded in base64, rendered at 32x32.
+  let valid_png = "data:image/png;base64,iVBORw0KGgo="
+  let raw = "<img src=\"" + valid_png + "\" width=\"32\" height=\"32\">" +
+  "<img src=\"data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+\" width=\"32\" height=\"32\">" +
+  "<img src=\"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\" width=\"32\" height=\"32\">"
+  let res = sanitize_email_html(raw, false)
+  assert_eq(strs::index_of_from(res.html, "data:image/png;base64,", 0) >= 0, true)
+  assert_eq(strs::index_of_from(res.html, "svg+xml", 0), -1)
+  assert_eq(strs::index_of_from(res.html, "text/html", 0), -1)
+}

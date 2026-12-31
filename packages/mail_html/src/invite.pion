@@ -1,0 +1,429 @@
+///| RFC 5545 `.ics` calendar invite parser and `METHOD:REPLY` generator built on `ical`.
+
+import "ical"
+import "mail_core"
+import "strs"
+
+///| Parse a `text/calendar` `.ics` payload into a `mail_core::CalendarInvite`.
+pub fn parse_calendar_invite(
+  ics_text : String,
+) -> Result[mail_core::CalendarInvite, String] {
+  parse_calendar_invite_for(ics_text, "")
+}
+
+///| Parse a `text/calendar` `.ics` payload, preferring the `PARTSTAT` matching `attendee_email`
+///| when non-empty.
+pub fn parse_calendar_invite_for(
+  ics_text : String,
+  attendee_email : String,
+) -> Result[mail_core::CalendarInvite, String] {
+  let cal = match ical::Calendar::parse(ics_text) {
+    Ok(c) => c
+    Err(e) => return Err(ical::ical_error_to_string(e))
+  }
+  let events = cal.events()
+  if events.length() == 0 {
+    return Err("iCalendar payload contains no VEVENT")
+  }
+  let ev = events[0]
+
+  // Build VTIMEZONE lookup map by TZID.
+  let tz_map : Map[String, ical::VTimeZone] = Map::new()
+  let tz_comps = cal.timezones()
+  let mut ti = 0
+  while ti < tz_comps.length() {
+    match ical::VTimeZone::from_component(tz_comps[ti]) {
+      Ok(vtz) => tz_map.set(vtz.tzid, vtz)
+      Err(_) => ()
+    }
+    ti = ti + 1
+  }
+
+  let uid = match ev.get_property("UID") {
+    Some(p) => strs::trim_space(p.value)
+    None => return Err("VEVENT missing required UID")
+  }
+  if uid.length() == 0 {
+    return Err("VEVENT UID is empty")
+  }
+
+  let summary = match ev.get_property("SUMMARY") {
+    Some(p) => ical::unescape_text(p.value)
+    None => ""
+  }
+  let location = match ev.get_property("LOCATION") {
+    Some(p) => ical::unescape_text(p.value)
+    None => ""
+  }
+
+  let start_ms = match ev.get_property("DTSTART") {
+    Some(p) =>
+    match prop_to_epoch_ms(p, tz_map) {
+      Ok(ms) => ms
+      Err(e) => return Err("invalid DTSTART: " + e)
+    }
+    None => return Err("VEVENT missing required DTSTART")
+  }
+
+  let end_ms = match ev.get_property("DTEND") {
+    Some(p) =>
+    match prop_to_epoch_ms(p, tz_map) {
+      Ok(ms) => ms
+      Err(e) => return Err("invalid DTEND: " + e)
+    }
+    None =>
+    match ev.get_property("DURATION") {
+      Some(dp) => start_ms + parse_duration_ms(dp.value)
+      None => start_ms
+    }
+  }
+
+  let organizer = match ev.get_property("ORGANIZER") {
+    Some(p) => {
+      let email = strip_mailto(p.value)
+      let name = match p.get_param_first("CN") {
+        Some(cn) => strs::trim_space(cn)
+        None => ""
+      }
+      mail_core::Address::new(name, email)
+    }
+    None => mail_core::Address::new("", "")
+  }
+
+  let status = extract_rsvp_status(ev, attendee_email)
+
+  Ok(
+    mail_core::CalendarInvite::{
+      uid,
+      summary,
+      start_ms,
+      end_ms,
+      location,
+      organizer,
+      status,
+    },
+  )
+}
+
+///| Generate a valid RFC 5545 `METHOD:REPLY` `.ics` response for an invitation.
+pub fn build_rsvp_reply_ics(
+  invite : mail_core::CalendarInvite,
+  attendee : mail_core::Address,
+  status : mail_core::RsvpStatus,
+  now_ms : Int64,
+) -> String {
+  let cal = ical::Calendar::new()
+  cal.properties.push(ical::Property::new("VERSION", "2.0"))
+  cal.properties.push(ical::Property::new("PRODID", "-//Offlook//Mail//EN"))
+  cal.properties.push(ical::Property::new("METHOD", "REPLY"))
+
+  let ev = ical::Component::new("VEVENT")
+  ev.properties.push(ical::Property::new("UID", invite.uid))
+  ev.properties.push(ical::Property::new("DTSTAMP", format_utc_ics(now_ms)))
+  ev.properties.push(
+    ical::Property::new("DTSTART", format_utc_ics(invite.start_ms)),
+  )
+  ev.properties.push(
+    ical::Property::new("DTEND", format_utc_ics(invite.end_ms)),
+  )
+  if invite.summary.length() > 0 {
+    ev.properties.push(
+      ical::Property::new("SUMMARY", ical::escape_text(invite.summary)),
+    )
+  }
+  if invite.location.length() > 0 {
+    ev.properties.push(
+      ical::Property::new("LOCATION", ical::escape_text(invite.location)),
+    )
+  }
+  if invite.organizer.email.length() > 0 {
+    let org_params : Array[ical::Param] = []
+    if invite.organizer.name.length() > 0 {
+      org_params.push(ical::Param::new("CN", invite.organizer.name))
+    }
+    ev.properties.push(
+      ical::Property::with_params(
+        "ORGANIZER",
+        org_params,
+        "mailto:" + invite.organizer.email,
+      ),
+    )
+  }
+
+  let att_params : Array[ical::Param] = []
+  att_params.push(ical::Param::new("PARTSTAT", rsvp_status_to_partstat(status)))
+  if attendee.name.length() > 0 {
+    att_params.push(ical::Param::new("CN", attendee.name))
+  }
+  ev.properties.push(
+    ical::Property::with_params(
+      "ATTENDEE",
+      att_params,
+      "mailto:" + attendee.email,
+    ),
+  )
+
+  cal.components.push(ev)
+  cal.to_ical()
+}
+
+///| Convert an iCalendar `DTSTART`/`DTEND` property into UTC epoch milliseconds.
+fn prop_to_epoch_ms(
+  prop : ical::Property,
+  tz_map : Map[String, ical::VTimeZone],
+) -> Result[Int64, String] {
+  let tzid = prop.get_param_first("TZID")
+  let idt = match ical::parse_ical_datetime(strs::trim_space(prop.value), tzid) {
+    Ok(v) => v
+    Err(e) => return Err(ical::ical_error_to_string(e))
+  }
+  match idt {
+    .DateOnly(d) => Ok(d.to_epoch_days().to_int64() * 86400000L)
+    .Utc(dt) => {
+      let secs = dt.date.to_epoch_days().to_int64() * 86400L +
+      dt.time.to_second_of_day().to_int64()
+      Ok(secs * 1000L)
+    }
+    .Floating(dt) => {
+      let secs = dt.date.to_epoch_days().to_int64() * 86400L +
+      dt.time.to_second_of_day().to_int64()
+      Ok(secs * 1000L)
+    }
+    .Zoned(dt, tz_name) => {
+      let civil_secs = dt.date.to_epoch_days().to_int64() * 86400L +
+      dt.time.to_second_of_day().to_int64()
+      let offset_secs = resolve_zoned_offset_seconds(tz_name, tz_map, idt)
+      Ok((civil_secs - offset_secs.to_int64()) * 1000L)
+    }
+  }
+}
+
+///| Resolve UTC offset in seconds using `VTimeZone::offset_at` or common TZID fallbacks.
+fn resolve_zoned_offset_seconds(
+  tz_name : String,
+  vtz_map : Map[String, ical::VTimeZone],
+  idt : ical::IcalDateTime,
+) -> Int {
+  match vtz_map.get(tz_name) {
+    Some(vtz) => {
+      let civil_dt = ical::ical_datetime_to_datetime(idt)
+      match vtz.offset_at(civil_dt) {
+        Some(off) => return off.seconds
+        None => ()
+      }
+    }
+    None => ()
+  }
+  fallback_tz_offset_seconds(tz_name)
+}
+
+///| Common fixed-offset fallback when an `.ics` omits a `VTIMEZONE` definition.
+fn fallback_tz_offset_seconds(tz_name : String) -> Int {
+  let lower = strs::to_ascii_lower(strs::trim_space(tz_name))
+  if lower == "utc" || lower == "etc/utc" || lower == "gmt" || lower == "europe/london" {
+    return 0
+  }
+  if lower == "asia/shanghai" ||
+  lower == "asia/hong_kong" ||
+  lower == "asia/taipei" ||
+  lower == "asia/singapore" ||
+  lower == "china standard time" {
+    return 28800
+  }
+  if lower == "asia/tokyo" || lower == "asia/seoul" {
+    return 32400
+  }
+  if lower == "europe/berlin" || lower == "europe/paris" || lower == "europe/amsterdam" {
+    return 3600
+  }
+  if lower == "america/new_york" || lower == "eastern standard time" {
+    return -18000
+  }
+  if lower == "america/chicago" || lower == "central standard time" {
+    return -21600
+  }
+  if lower == "america/los_angeles" || lower == "pacific standard time" {
+    return -28800
+  }
+  0
+}
+
+///| Extract RSVP `PARTSTAT` from `ATTENDEE` properties.
+fn extract_rsvp_status(
+  ev : ical::Component,
+  attendee_email : String,
+) -> mail_core::RsvpStatus {
+  let attendees = ev.get_properties("ATTENDEE")
+  let want = strs::to_ascii_lower(strs::trim_space(attendee_email))
+  let mut fallback : Option[mail_core::RsvpStatus] = None
+  let mut i = 0
+  while i < attendees.length() {
+    let att = attendees[i]
+    let email = strs::to_ascii_lower(strip_mailto(att.value))
+    let parsed = match att.get_param_first("PARTSTAT") {
+      Some(ps) => parse_partstat(ps)
+      None => None
+    }
+    if want.length() > 0 && email == want {
+      return match parsed {
+        Some(s) => s
+        None => .NeedsAction
+      }
+    }
+    if fallback == None {
+      fallback = parsed
+    }
+    i = i + 1
+  }
+  match fallback {
+    Some(s) => s
+    None => .NeedsAction
+  }
+}
+
+///| Map RFC 5545 `PARTSTAT` value to `mail_core::RsvpStatus`.
+fn parse_partstat(raw : String) -> Option[mail_core::RsvpStatus] {
+  let up = strs::to_ascii_upper(strs::trim_space(raw))
+  if up == "ACCEPTED" {
+    Some(.Accepted)
+  } else if up == "TENTATIVE" {
+    Some(.Tentative)
+  } else if up == "DECLINED" {
+    Some(.Declined)
+  } else if up == "NEEDS-ACTION" {
+    Some(.NeedsAction)
+  } else {
+    None
+  }
+}
+
+///| Map `mail_core::RsvpStatus` to RFC 5545 `PARTSTAT`.
+fn rsvp_status_to_partstat(status : mail_core::RsvpStatus) -> String {
+  match status {
+    .NeedsAction => "NEEDS-ACTION"
+    .Accepted => "ACCEPTED"
+    .Tentative => "TENTATIVE"
+    .Declined => "DECLINED"
+  }
+}
+
+///| Strip case-insensitive `mailto:` prefix from an iCalendar cal-address.
+fn strip_mailto(raw : String) -> String {
+  let s = strs::trim_space(raw)
+  let lower = strs::to_ascii_lower(s)
+  if lower.starts_with("mailto:") {
+    strs::trim_space(s.slice(7, s.length()))
+  } else {
+    s
+  }
+}
+
+///| Parse a simple RFC 5545 `DURATION` (e.g. `PT1H30M`, `P1D`) into milliseconds.
+fn parse_duration_ms(raw : String) -> Int64 {
+  let s = strs::to_ascii_upper(strs::trim_space(raw))
+  let n = s.length()
+  if n < 2 {
+    return 0L
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  } else if s.code_unit_at(0) == 43 {
+    i = 1
+  }
+  if i >= n || s.code_unit_at(i) != 80 {
+    // 'P'
+    return 0L
+  }
+  i = i + 1
+  let mut total_secs = 0L
+  let mut num = 0L
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b >= 48 && b <= 57 {
+      num = num * 10L + (b - 48).to_int64()
+    } else if b == 84 {
+      // 'T'
+      num = 0L
+    } else if b == 87 {
+      // 'W'
+      total_secs = total_secs + num * 604800L
+      num = 0L
+    } else if b == 68 {
+      // 'D'
+      total_secs = total_secs + num * 86400L
+      num = 0L
+    } else if b == 72 {
+      // 'H'
+      total_secs = total_secs + num * 3600L
+      num = 0L
+    } else if b == 77 {
+      // 'M'
+      total_secs = total_secs + num * 60L
+      num = 0L
+    } else if b == 83 {
+      // 'S'
+      total_secs = total_secs + num
+      num = 0L
+    }
+    i = i + 1
+  }
+  let ms = total_secs * 1000L
+  if neg { -ms } else { ms }
+}
+
+///| Format UTC epoch milliseconds into RFC 5545 `YYYYMMDDTHHMMSSZ` using
+///| Howard Hinnant's civil-from-days algorithm (pure integer math).
+pub fn format_utc_ics(epoch_ms : Int64) -> String {
+  let total_secs = floor_div(epoch_ms, 1000L)
+  let days = floor_div(total_secs, 86400L)
+  let sec_of_day = (total_secs - days * 86400L).to_int()
+  let hour = sec_of_day / 3600
+  let minute = (sec_of_day % 3600) / 60
+  let second = sec_of_day % 60
+
+  let z = days + 719468L
+  let era = floor_div(z, 146097L)
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y0 = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = (doy - (153L * mp + 2L) / 5L + 1L).to_int()
+  let month = (if mp < 10L { mp + 3L } else { mp - 9L }).to_int()
+  let year = (if month <= 2 { y0 + 1L } else { y0 }).to_int()
+
+  let sb = StringBuilder::with_capacity(16)
+  write_4_digits(sb, year)
+  write_2_digits(sb, month)
+  write_2_digits(sb, day)
+  sb.write_byte((84).to_byte()) // 'T'
+  write_2_digits(sb, hour)
+  write_2_digits(sb, minute)
+  write_2_digits(sb, second)
+  sb.write_byte((90).to_byte()) // 'Z'
+  sb.to_string()
+}
+
+///| Euclidean floor division for signed `Int64` with positive divisor `d`.
+fn floor_div(a : Int64, d : Int64) -> Int64 {
+  let q = a / d
+  let r = a % d
+  if r < 0L { q - 1L } else { q }
+}
+
+fn write_2_digits(sb : StringBuilder, v : Int) -> Unit {
+  let clamped = if v < 0 { 0 } else { v }
+  sb.write_byte((48 + (clamped / 10) % 10).to_byte())
+  sb.write_byte((48 + clamped % 10).to_byte())
+}
+
+fn write_4_digits(sb : StringBuilder, v : Int) -> Unit {
+  let clamped = if v < 0 { 0 } else { v }
+  sb.write_byte((48 + (clamped / 1000) % 10).to_byte())
+  sb.write_byte((48 + (clamped / 100) % 10).to_byte())
+  sb.write_byte((48 + (clamped / 10) % 10).to_byte())
+  sb.write_byte((48 + clamped % 10).to_byte())
+}
