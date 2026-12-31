@@ -1,0 +1,516 @@
+///| Unit & wire-level TCP server E2E tests for IMAP4rev1 + SMTP client.
+
+import "base64"
+import "email"
+import "mail_core"
+import "mime"
+import "strs"
+
+fn unwrap_endpoints(res : Result[ServerEndpoints, ProtoError]) -> ServerEndpoints {
+  match res {
+    Ok(ep) => ep
+    Err(e) => panic("discover_imap_smtp failed: " + e.to_string())
+  }
+}
+
+fn addr_for(domain : String) -> String {
+  "user" + "@" + domain
+}
+
+test "discover_imap_smtp covers well-known providers and unknown domain fallback" {
+  let icloud = unwrap_endpoints(discover_imap_smtp(addr_for("icloud.com")))
+  expect_test(icloud.imap_host == "imap.mail.me.com" && icloud.imap_port == 993, "icloud imap")
+  expect_test(icloud.smtp_host == "smtp.mail.me.com" && icloud.smtp_port == 587, "icloud smtp")
+
+  let fastmail = unwrap_endpoints(discover_imap_smtp(addr_for("fastmail.com")))
+  expect_test(fastmail.imap_host == "imap.fastmail.com", "fastmail imap")
+  expect_test(fastmail.smtp_host == "smtp.fastmail.com", "fastmail smtp")
+
+  let qq = unwrap_endpoints(discover_imap_smtp(addr_for("qq.com")))
+  expect_test(qq.imap_host == "imap.qq.com" && qq.smtp_host == "smtp.qq.com", "qq")
+
+  let netease = unwrap_endpoints(discover_imap_smtp(addr_for("163.com")))
+  expect_test(netease.imap_host == "imap.163.com" && netease.smtp_host == "smtp.163.com", "163")
+
+  let gmail = unwrap_endpoints(discover_imap_smtp(addr_for("gmail.com")))
+  expect_test(gmail.imap_host == "imap.gmail.com" && gmail.smtp_host == "smtp.gmail.com", "gmail")
+
+  let outlook = unwrap_endpoints(discover_imap_smtp(addr_for("outlook.com")))
+  expect_test(
+    outlook.imap_host == "outlook.office365.com" && outlook.smtp_host == "smtp.office365.com",
+    "outlook",
+  )
+
+  let custom = unwrap_endpoints(discover_imap_smtp("maya@example.org"))
+  expect_test(
+    custom.imap_host == "imap.example.org" && custom.imap_port == 993 &&
+    custom.smtp_host == "smtp.example.org" && custom.smtp_port == 465,
+    "unknown domain fallback",
+  )
+
+  // Dot-stuffing & SASL encoders (includes RFC 5321 terminating `.\r\n`)
+  let stuffed = smtp_dot_stuff("hello\n.\n.dot\n..two\r\nend".to_bytes()).to_string()
+  expect_test(
+    stuffed == "hello\r\n..\r\n..dot\r\n...two\r\nend\r\n.\r\n",
+    "smtp_dot_stuff: " + stuffed,
+  )
+  expect_test(discover_imap_smtp("not-an-email") is Err(_), "invalid email rejected")
+  let plain = encode_sasl_plain("lin@example.com", "pw123")
+  let decoded_plain = base64::decode(plain).unwrap_or(Bytes::new(0))
+  expect_test(decoded_plain.length() == 1 + 15 + 1 + 5, "SASL PLAIN NUL-delimited length")
+  let xo2 = encode_sasl_xoauth2("lin@example.com", "tok-9")
+  let decoded_xo2 = base64::decode(xo2).unwrap_or(Bytes::new(0)).to_string()
+  expect_test(
+    decoded_xo2.contains("user=lin@example.com") && decoded_xo2.contains("auth=Bearer tok-9"),
+    "SASL XOAUTH2 format",
+  )
+}
+
+fn build_imap_utf8_fixture() -> String {
+  let subj = mime::encode_rfc2047_b("项目周报 / Weekly Update")
+  let att_b64 = base64::encode("meeting notes content".to_bytes())
+  "From: Maya Chen <maya@example.org>\r\n" +
+  "To: Lin <lin@example.com>\r\n" +
+  "Subject: " + subj + "\r\n" +
+  "Date: Wed, 01 Jan 2025 10:00:00 +0000\r\n" +
+  "Message-ID: <imap-10@example.org>\r\n" +
+  "MIME-Version: 1.0\r\n" +
+  "Content-Type: multipart/mixed; boundary=\"bnd-offlook-10\"\r\n" +
+  "\r\n" +
+  "--bnd-offlook-10\r\n" +
+  "Content-Type: text/plain; charset=\"utf-8\"\r\n" +
+  "\r\n" +
+  "本周进展顺利，All milestones on track.\r\n" +
+  "--bnd-offlook-10\r\n" +
+  "Content-Type: text/plain; name=\"notes.txt\"\r\n" +
+  "Content-Disposition: attachment; filename=\"notes.txt\"\r\n" +
+  "Content-Transfer-Encoding: base64\r\n" +
+  "\r\n" +
+  att_b64 + "\r\n" +
+  "--bnd-offlook-10--\r\n"
+}
+
+fn build_imap_gbk_fixture() -> String {
+  // Real GBK bytes for "你好，离线邮件客户端！" encoded as base64.
+  "From: Alex <alex@example.net>\r\n" +
+  "To: Lin <lin@example.com>\r\n" +
+  "Subject: GBK Notice\r\n" +
+  "Date: Wed, 01 Jan 2025 11:00:00 +0000\r\n" +
+  "Message-ID: <imap-11@example.net>\r\n" +
+  "MIME-Version: 1.0\r\n" +
+  "Content-Type: text/plain; charset=\"gbk\"\r\n" +
+  "Content-Transfer-Encoding: base64\r\n" +
+  "\r\n" +
+  "xOO6w6OswOvP39PKvP6/zbuntsujoQ==\r\n"
+}
+
+fn handle_imap_conn(w : World, fd : Int, cmds_ch : Channel[String]) -> Unit {
+  let reader = StubLineReader::new(fd)
+  let _ = stub_write_all(
+    w,
+    fd,
+    "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 MOVE] Offlook Test IMAP ready\r\n",
+  )
+  let raw10 = build_imap_utf8_fixture()
+  let raw11 = build_imap_gbk_fixture()
+  while true {
+    let line = match reader.read_line(w) {
+      Some(l) => l
+      None => break
+    }
+    let trimmed = line.trim()
+    if trimmed == "" {
+      continue
+    }
+    let (tag, rest) = match strs::split_once(trimmed, " ") {
+      Some((t, r)) => (t, r.trim())
+      None => break
+    }
+    let upper = strs::to_ascii_upper(rest)
+    let _ = cmds_ch.send(rest)
+    if upper.starts_with("LOGIN ") {
+      let _ = stub_write_all(w, fd, tag + " OK LOGIN completed\r\n")
+    } else if upper.starts_with("AUTHENTICATE XOAUTH2 ") {
+      let _ = stub_write_all(w, fd, tag + " OK AUTHENTICATE completed\r\n")
+    } else if upper.starts_with("SELECT ") {
+      let _ = stub_write_all(w, fd, "* 2 EXISTS\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n")
+    } else if upper == "UID SEARCH ALL" {
+      let _ = stub_write_all(w, fd, "* SEARCH 10 11\r\n" + tag + " OK UID SEARCH completed\r\n")
+    } else if upper.starts_with("UID SEARCH UID ") {
+      let _ = stub_write_all(w, fd, "* SEARCH\r\n" + tag + " OK UID SEARCH completed\r\n")
+    } else if upper.starts_with("UID FETCH ") {
+      let f10 = "* 1 FETCH (UID 10 FLAGS (\\Flagged) RFC822 {" + raw10.length().to_string() + "}\r\n" +
+      raw10 + ")\r\n"
+      let f11 = "* 2 FETCH (UID 11 FLAGS (\\Seen) RFC822 {" + raw11.length().to_string() + "}\r\n" +
+      raw11 + ")\r\n"
+      let _ = stub_write_all(w, fd, f10 + f11 + tag + " OK UID FETCH completed\r\n")
+    } else if upper.starts_with("UID STORE ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID STORE completed\r\n")
+    } else if upper.starts_with("UID MOVE ") {
+      let _ = stub_write_all(w, fd, tag + " OK UID MOVE completed\r\n")
+    } else if upper == "EXPUNGE" {
+      let _ = stub_write_all(w, fd, "* 1 EXPUNGE\r\n" + tag + " OK EXPUNGE completed\r\n")
+    } else if upper == "LOGOUT" {
+      let _ = stub_write_all(w, fd, "* BYE Offlook IMAP logging out\r\n" + tag + " OK LOGOUT completed\r\n")
+      break
+    } else {
+      let _ = stub_write_all(w, fd, tag + " BAD unknown command\r\n")
+    }
+  }
+}
+
+fn serve_imap_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  cmds_ch : Channel[String],
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    handle_imap_conn(w, fd, cmds_ch)
+    let _ = tcp_close(w, fd)
+  }
+  cmds_ch.close()
+}
+
+test "imap4rev1 wire-level sync with cjk, gbk, attachment, cursor, xoauth2, and flag actions e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "imap tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(64)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_imap_stub(w, listener, stop, cmds_ch)
+    })
+
+    let ep = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: false,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: false,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-imap",
+      "lin@example.com",
+      ep,
+      ImapSmtpAuth::Password("lin@example.com", "app-pass-1"),
+      account_name="Lin",
+    )
+    let provider = MailProvider::ImapSmtp(ImapSmtpProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 1. Initial sync fetches UID 10 (UTF-8 CJK + attachment) and UID 11 (GBK body)
+      let b1 = match provider.sync_delta(None, 50) {
+        Ok(b) => b
+        Err(e) => return Err("imap initial sync failed: " + e.to_string())
+      }
+      check_eq_int(b1.messages.length(), 2, "imap msg count")?
+      let m10 = b1.messages[0]
+      let m11 = b1.messages[1]
+      check_eq_str(m10.id, "10", "m10 uid")?
+      check_eq_str(m10.subject, "项目周报 / Weekly Update", "m10 RFC2047 subject")?
+      check_ok(m10.body_text.contains("本周进展顺利"), "m10 utf8 CJK body")?
+      check_ok(m10.unread && m10.starred, "m10 unread & flagged")?
+      check_eq_int(m10.attachments.length(), 1, "m10 attachment count")?
+      check_eq_str(m10.attachments[0].filename, "notes.txt", "m10 attachment name")?
+
+      check_eq_str(m11.id, "11", "m11 uid")?
+      check_ok(!m11.unread, "m11 \\Seen -> unread=false")?
+      check_ok(
+        m11.body_text.contains("你好，离线邮件客户端！"),
+        "m11 GBK body decoded: " + m11.body_text,
+      )?
+      check_ok(
+        b1.next_cursor == Some(mail_core::SyncCursor::ImapUid(11L)),
+        "imap cursor advanced to 11",
+      )?
+
+      // 2. Second sync with ImapUid(11) returns empty batch & keeps cursor 11
+      let b2 = match provider.sync_delta(b1.next_cursor, 50) {
+        Ok(b) => b
+        Err(e) => return Err("imap incremental sync failed: " + e.to_string())
+      }
+      check_eq_int(b2.messages.length(), 0, "no new messages past UID 11")?
+      check_ok(
+        b2.next_cursor == Some(mail_core::SyncCursor::ImapUid(11L)),
+        "cursor preserved at 11",
+      )?
+
+      // 3. Flag & mailbox actions
+      match provider.set_read("10", false) {
+        Ok(_) => ()
+        Err(e) => return Err("imap set_read failed: " + e.to_string())
+      }
+      match provider.set_starred("11", true) {
+        Ok(_) => ()
+        Err(e) => return Err("imap set_starred failed: " + e.to_string())
+      }
+      match provider.archive_message("10") {
+        Ok(_) => ()
+        Err(e) => return Err("imap archive failed: " + e.to_string())
+      }
+      match provider.trash_message("11") {
+        Ok(_) => ()
+        Err(e) => return Err("imap trash failed: " + e.to_string())
+      }
+
+      // 4. Also exercise AUTHENTICATE XOAUTH2 over the wire
+      let xo_cfg = ImapSmtpConfig::{
+        ..cfg,
+        auth: ImapSmtpAuth::XOAuth2("lin@example.com", "oauth-token-xyz"),
+      }
+      let xo_provider = ImapSmtpProvider::new(xo_cfg)
+      match xo_provider.sync_delta(Some(mail_core::SyncCursor::ImapUid(11L)), 10) {
+        Ok(_) => ()
+        Err(e) => return Err("imap xoauth2 sync failed: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_login = false
+  let mut saw_xoauth2 = false
+  let mut saw_store_seen = false
+  let mut saw_move = false
+  let mut saw_expunge = false
+  for c in cmds {
+    if c.starts_with("LOGIN ") {
+      saw_login = true
+    }
+    if c.starts_with("AUTHENTICATE XOAUTH2 ") {
+      saw_xoauth2 = true
+    }
+    if c.contains("UID STORE 10 +FLAGS.SILENT (\\Seen)") {
+      saw_store_seen = true
+    }
+    if c.contains("UID MOVE 10 \"Archive\"") {
+      saw_move = true
+    }
+    if c == "EXPUNGE" {
+      saw_expunge = true
+    }
+  }
+  expect_test(saw_login, "expected IMAP LOGIN")
+  expect_test(saw_xoauth2, "expected IMAP AUTHENTICATE XOAUTH2")
+  expect_test(saw_store_seen, "expected IMAP UID STORE \\Seen")
+  expect_test(saw_move, "expected IMAP UID MOVE Archive")
+  expect_test(saw_expunge, "expected IMAP EXPUNGE")
+}
+
+fn handle_smtp_conn(
+  w : World,
+  fd : Int,
+  cmds_ch : Channel[String],
+  data_ch : Channel[String],
+  stuffed_count : AtomicInt,
+) -> Unit {
+  let reader = StubLineReader::new(fd)
+  let _ = stub_write_all(w, fd, "220 smtp.example.org ESMTP Offlook Test\r\n")
+  while true {
+    let line = match reader.read_line(w) {
+      Some(l) => l
+      None => break
+    }
+    let upper = strs::to_ascii_upper(line)
+    let _ = cmds_ch.send(line)
+    if upper.starts_with("EHLO ") || upper.starts_with("HELO ") {
+      let _ = stub_write_all(w, fd, "250-smtp.example.org\r\n250 AUTH PLAIN XOAUTH2\r\n")
+    } else if upper.starts_with("AUTH PLAIN ") || upper.starts_with("AUTH XOAUTH2 ") {
+      let _ = stub_write_all(w, fd, "235 2.7.0 Authentication successful\r\n")
+    } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+      let _ = stub_write_all(w, fd, "250 2.1.0 OK\r\n")
+    } else if upper == "DATA" {
+      let _ = stub_write_all(w, fd, "354 End data with <CR><LF>.<CR><LF>\r\n")
+      let sb = StringBuilder::new()
+      while true {
+        let dl = match reader.read_line(w) {
+          Some(l) => l
+          None => break
+        }
+        if dl == "." {
+          break
+        }
+        if dl.starts_with("..") {
+          let _ = stuffed_count.fetch_add(1)
+          sb.write_string(dl.slice(1, dl.length()))
+        } else {
+          sb.write_string(dl)
+        }
+        sb.write_string("\r\n")
+      }
+      let _ = data_ch.send(sb.to_string())
+      let _ = stub_write_all(w, fd, "250 2.0.0 Queued\r\n")
+    } else if upper == "QUIT" {
+      let _ = stub_write_all(w, fd, "221 2.0.0 Bye\r\n")
+      break
+    } else {
+      let _ = stub_write_all(w, fd, "500 Unknown command\r\n")
+    }
+  }
+}
+
+fn serve_smtp_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  cmds_ch : Channel[String],
+  data_ch : Channel[String],
+  stuffed_count : AtomicInt,
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    handle_smtp_conn(w, fd, cmds_ch, data_ch, stuffed_count)
+    let _ = tcp_close(w, fd)
+  }
+  cmds_ch.close()
+  data_ch.close()
+}
+
+test "smtp wire-level ehlo auth plain data dot-stuffing and quit e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "smtp tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(64)
+  let data_ch : Channel[String] = Channel::new(4)
+  let stuffed_count = AtomicInt::new(0)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_smtp_stub(w, listener, stop, cmds_ch, data_ch, stuffed_count)
+    })
+
+    let ep = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: false,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: false,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-smtp",
+      "lin@example.com",
+      ep,
+      ImapSmtpAuth::Password("lin@example.com", "s3cr3t"),
+      account_name="Lin",
+    )
+    let provider = MailProvider::ImapSmtp(ImapSmtpProvider::new(cfg))
+
+    let draft = mail_core::DraftPayload::{
+      draft_id: "draft-smtp-1",
+      account_id: "acc-smtp",
+      to: [mail_core::Address::new("Maya", "maya@example.org")],
+      cc: [mail_core::Address::new("Alex", "alex@example.net")],
+      subject: "Dot-stuffing 校验",
+      body_text: "First line\n.\n.leading dot line\n..double dot line\nFinal line 你好",
+      in_reply_to: Some("<imap-10@example.org>"),
+    }
+
+    test_res = (fn() -> Result[Unit, String] {
+      let r1 = match provider.send_message(draft) {
+        Ok(r) => r
+        Err(e) => return Err("smtp send_message failed: " + e.to_string())
+      }
+      check_ok(r1.message_id.contains("@example.com>"), "smtp message_id")?
+
+      // Also verify AUTH XOAUTH2 path over SMTP wire
+      let xo_provider = ImapSmtpProvider::new(
+        ImapSmtpConfig::{ ..cfg, auth: ImapSmtpAuth::XOAuth2("lin@example.com", "smtp-oauth-tok") },
+      )
+      match xo_provider.send_message(draft) {
+        Ok(_) => ()
+        Err(e) => return Err("smtp xoauth2 send failed: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_ehlo = false
+  let mut saw_auth_plain = false
+  let mut saw_auth_xoauth2 = false
+  let mut saw_rcpt_to = false
+  let mut saw_rcpt_cc = false
+  let mut saw_quit = false
+  for c in cmds {
+    if c.starts_with("EHLO ") {
+      saw_ehlo = true
+    }
+    if c == "AUTH PLAIN " + encode_sasl_plain("lin@example.com", "s3cr3t") {
+      saw_auth_plain = true
+    }
+    if c == "AUTH XOAUTH2 " + encode_sasl_xoauth2("lin@example.com", "smtp-oauth-tok") {
+      saw_auth_xoauth2 = true
+    }
+    if c == "RCPT TO:<maya@example.org>" {
+      saw_rcpt_to = true
+    }
+    if c == "RCPT TO:<alex@example.net>" {
+      saw_rcpt_cc = true
+    }
+    if c == "QUIT" {
+      saw_quit = true
+    }
+  }
+  expect_test(saw_ehlo, "expected SMTP EHLO")
+  expect_test(saw_auth_plain, "expected SMTP AUTH PLAIN")
+  expect_test(saw_auth_xoauth2, "expected SMTP AUTH XOAUTH2")
+  expect_test(saw_rcpt_to, "expected SMTP RCPT TO primary")
+  expect_test(saw_rcpt_cc, "expected SMTP RCPT TO cc")
+  expect_test(saw_quit, "expected SMTP QUIT")
+
+  // Dot-stuffing verification: 3 leading-dot lines × 2 sends = 6 stuffed lines on the wire!
+  expect_test(
+    stuffed_count.load() == 6,
+    "expected 6 dot-stuffed wire lines, got " + stuffed_count.load().to_string(),
+  )
+
+  let payloads = drain_channel(data_ch)
+  expect_test(payloads.length() == 2, "expected 2 SMTP DATA payloads")
+  let msg = payloads[0]
+  expect_test(msg.contains("\r\n.\r\n"), "bare dot line preserved after un-stuffing")
+  expect_test(msg.contains("\r\n.leading dot line\r\n"), "leading dot line preserved")
+  expect_test(msg.contains("\r\n..double dot line\r\n"), "double dot line preserved")
+  expect_test(msg.contains("Final line 你好"), "trailing text after bare dot not truncated!")
+
+  // Also parse the received wire RFC 5322 message with pion-packages/email!
+  let parsed = match email::parse_message(msg.to_bytes()) {
+    Ok(m) => m
+    Err(e) => panic("SMTP wire message failed RFC 5322 parse: " + e.to_string())
+  }
+  expect_test(parsed.subject().unwrap_or("") == "Dot-stuffing 校验", "SMTP decoded subject")
+  expect_test(
+    parsed.header("In-Reply-To").unwrap_or("") == "<imap-10@example.org>",
+    "SMTP In-Reply-To header",
+  )
+}

@@ -1,0 +1,1173 @@
+///| Shared non-blocking TCP, TLS 1.3 (webpki_roots), HTTP/1.1 client driver,
+///| CSPRNG entropy helper, and RFC 5322 / MIME / CJK decoding utilities.
+
+import "charset_sniff"
+import "crypto"
+import "email"
+import "encoding"
+import "http_client"
+import "mail_core"
+import "mime"
+import "rand"
+import "strs"
+import "tcp"
+import "tls13"
+import "webpki_roots"
+
+pub let DEFAULT_TIMEOUT_MS : Int = 15000
+
+///| Counter-mode SHA-256 DRBG seeded from OS CSPRNG (`World`) or explicit test seed.
+pub struct Csprng {
+  seed : Bytes
+  mut counter : Int64
+}
+
+///| Seeds a `Csprng` from the operating system CSPRNG (`std/rand`).
+pub fn Csprng::from_world(w : World) -> Result[Csprng, ProtoError] {
+  match rand::random_bytes(w, 64) {
+    Ok(seed) => Ok(Csprng::{ seed, counter: 0L })
+    Err(e) => Err(ProtoError::Transport("csprng seed failed: " + e.message))
+  }
+}
+
+///| Deterministic seed constructor for offline/unit usage.
+pub fn Csprng::from_seed(seed : Bytes) -> Csprng {
+  let effective = if seed.length() > 0 {
+    seed
+  } else {
+    "offlook-default-seed-000000000000".to_bytes()
+  }
+  Csprng::{ seed: effective, counter: 0L }
+}
+
+///| Generates `n` pseudorandom bytes from the DRBG state.
+pub fn Csprng::next_bytes(self : Csprng, n : Int) -> Bytes {
+  if n <= 0 {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(n)
+  let mut off = 0
+  while off < n {
+    let h = crypto::Sha256::new()
+    h.update(self.seed)
+    let ctr = Bytes::new(8)
+    let c = self.counter
+    self.counter = self.counter + 1L
+    ctr[0] = ((c >> 56L) & 0xFFL).to_int().to_byte()
+    ctr[1] = ((c >> 48L) & 0xFFL).to_int().to_byte()
+    ctr[2] = ((c >> 40L) & 0xFFL).to_int().to_byte()
+    ctr[3] = ((c >> 32L) & 0xFFL).to_int().to_byte()
+    ctr[4] = ((c >> 24L) & 0xFFL).to_int().to_byte()
+    ctr[5] = ((c >> 16L) & 0xFFL).to_int().to_byte()
+    ctr[6] = ((c >> 8L) & 0xFFL).to_int().to_byte()
+    ctr[7] = (c & 0xFFL).to_int().to_byte()
+    h.update(ctr)
+    let digest = h.finalize()
+    let take = if n - off < digest.length() { n - off } else { digest.length() }
+    let mut i = 0
+    while i < take {
+      out[off + i] = digest[i]
+      i = i + 1
+    }
+    off = off + take
+  }
+  out
+}
+
+///| TLS 1.3 transport options (trust store, clock, and entropy source).
+pub struct TlsOptions {
+  pub now_unix : Int64
+  pub rng : Csprng
+  pub custom_roots : Option[tls13::RootStore]
+}
+
+///| Default TLS options (for plain HTTP tests or callers supplying explicit time later).
+pub fn TlsOptions::default() -> TlsOptions {
+  TlsOptions::{
+    now_unix: 1798761600L,
+    rng: Csprng::from_seed("offlook-tls-fallback-seed".to_bytes()),
+    custom_roots: None,
+  }
+}
+
+///| Builds production TLS options seeded from OS CSPRNG and wall clock.
+pub fn TlsOptions::from_world(w : World) -> Result[TlsOptions, ProtoError] {
+  let rng = Csprng::from_world(w)?
+  let now_unix = clock_now_ms(w) / 1000L
+  Ok(TlsOptions::{ now_unix, rng, custom_roots: None })
+}
+
+///| Constructs a `tls13::RootStore` containing Mozilla's WebPKI roots with name constraints.
+pub fn build_webpki_root_store() -> Result[tls13::RootStore, ProtoError] {
+  let store = tls13::RootStore::empty()
+  for r in webpki_roots::roots() {
+    match store.add_constrained(r.der, r.permitted_dns) {
+      Ok(_) => ()
+      Err(e) => return Err(ProtoError::Transport("webpki root load failed: " + e))
+    }
+  }
+  Ok(store)
+}
+
+fn make_tls_entropy(rng : Csprng) -> tls13::ClientEntropy {
+  let random = rng.next_bytes(32)
+  let session_id = rng.next_bytes(32)
+  let x25519_secret = rng.next_bytes(32)
+  let p256_secret = rng.next_bytes(32)
+  // Keep P-256 scalar strictly in [1, n - 1] by clearing MSB and ensuring non-zero LSB.
+  p256_secret[0] = (p256_secret[0].to_int() & 0x7F).to_byte()
+  p256_secret[31] = (p256_secret[31].to_int() | 0x01).to_byte()
+  let mlkem_seed = rng.next_bytes(64)
+  tls13::ClientEntropy::{
+    random,
+    session_id,
+    x25519_secret,
+    p256_secret,
+    mlkem_seed,
+  }
+}
+
+fn monotonic_ms() -> Int64 {
+  tcp::monotonic_ns() / 1000000L
+}
+
+fn bytes_concat(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let out = Bytes::new(a.length() + b.length())
+  let mut i = 0
+  while i < a.length() {
+    out[i] = a[i]
+    i = i + 1
+  }
+  let mut j = 0
+  while j < b.length() {
+    out[a.length() + j] = b[j]
+    j = j + 1
+  }
+  out
+}
+
+///| Buffered stream connection over `pion-native/tcp` with optional `tls13` encryption.
+pub struct StreamConn {
+  stream : tcp::TcpStream
+  poller : tcp::TcpPoller
+  tls : Option[tls13::TlsClient]
+  mut rbuf : Bytes
+  mut rpos : Int
+  mut eof : Bool
+  mut closed : Bool
+}
+
+fn dial_tcp_with_poller(
+  poller : tcp::TcpPoller,
+  host : String,
+  port : Int,
+  timeout_ms : Int,
+) -> Result[tcp::TcpStream, ProtoError] {
+  let dial = match tcp::TcpDial::start(host, port, timeout_ms, waker=poller.waker()) {
+    Ok(d) => d
+    Err(e) => return Err(ProtoError::Transport("tcp dial start failed: " + e.message()))
+  }
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let events : Array[tcp::TcpEvent] = []
+  while true {
+    match dial.try_take() {
+      Ok(s) => {
+        dial.close()
+        return Ok(s)
+      }
+      Err(e) => {
+        if !e.is_would_block() {
+          dial.close()
+          return Err(ProtoError::Transport("tcp connect failed: " + e.message()))
+        }
+        let rem = (deadline - monotonic_ms()).to_int()
+        if rem <= 0 {
+          dial.close()
+          return Err(ProtoError::Transport("tcp connect timed out"))
+        }
+        match poller.wait_into(events, rem) {
+          Ok(_) => ()
+          Err(we) => {
+            dial.close()
+            return Err(ProtoError::Transport("tcp poller wait failed: " + we.message()))
+          }
+        }
+      }
+    }
+  }
+  dial.close()
+  Err(ProtoError::Transport("tcp connect aborted"))
+}
+
+fn tcp_write_raw(
+  stream : tcp::TcpStream,
+  poller : tcp::TcpPoller,
+  data : Bytes,
+  timeout_ms : Int,
+) -> Result[Unit, ProtoError] {
+  let total = data.length()
+  if total == 0 {
+    return Ok(())
+  }
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let events : Array[tcp::TcpEvent] = []
+  let mut sent = 0
+  let mut watching_write = false
+  while sent < total {
+    let rc = stream.write_status(data, sent, total - sent)
+    if rc > 0 {
+      sent = sent + rc
+      continue
+    }
+    if rc == tcp::STATUS_WOULD_BLOCK {
+      if !watching_write {
+        match poller.modify(stream, tcp::EVENT_READ | tcp::EVENT_WRITE) {
+          Ok(_) => watching_write = true
+          Err(e) => return Err(ProtoError::Transport("tcp poller modify failed: " + e.message()))
+        }
+      }
+      let rem = (deadline - monotonic_ms()).to_int()
+      if rem <= 0 {
+        let _ = poller.modify(stream, tcp::EVENT_READ)
+        return Err(ProtoError::Transport("tcp write timed out"))
+      }
+      match poller.wait_into(events, rem) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = poller.modify(stream, tcp::EVENT_READ)
+          return Err(ProtoError::Transport("tcp write wait failed: " + e.message()))
+        }
+      }
+      continue
+    }
+    if watching_write {
+      let _ = poller.modify(stream, tcp::EVENT_READ)
+    }
+    let msg = match tcp::TcpError::from_status(rc) {
+      Some(e) => e.message()
+      None => "write failed (" + rc.to_string() + ")"
+    }
+    return Err(ProtoError::Transport("tcp write error: " + msg))
+  }
+  if watching_write {
+    let _ = poller.modify(stream, tcp::EVENT_READ)
+  }
+  Ok(())
+}
+
+fn tcp_read_raw(
+  stream : tcp::TcpStream,
+  poller : tcp::TcpPoller,
+  timeout_ms : Int,
+) -> Result[Bytes, ProtoError] {
+  let buf = Bytes::new(16384)
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let events : Array[tcp::TcpEvent] = []
+  while true {
+    match stream.try_read_into(buf, 0, buf.length()) {
+      Ok(n) => {
+        if n == 0 {
+          return Ok(Bytes::new(0))
+        }
+        return Ok(buf.slice(0, n))
+      }
+      Err(e) => {
+        if !e.is_would_block() {
+          return Err(ProtoError::Transport("tcp read error: " + e.message()))
+        }
+        let rem = (deadline - monotonic_ms()).to_int()
+        if rem <= 0 {
+          return Err(ProtoError::Transport("tcp read timed out"))
+        }
+        match poller.wait_into(events, rem) {
+          Ok(0) => return Err(ProtoError::Transport("tcp read timed out"))
+          Ok(_) => ()
+          Err(we) => return Err(ProtoError::Transport("tcp read wait failed: " + we.message()))
+        }
+      }
+    }
+  }
+  Err(ProtoError::Transport("tcp read aborted"))
+}
+
+///| Opens a plain TCP connection using `pion-native/tcp`.
+pub fn StreamConn::connect_plain(
+  host : String,
+  port : Int,
+  timeout_ms : Int,
+) -> Result[StreamConn, ProtoError] {
+  let poller = match tcp::TcpPoller::new() {
+    Ok(p) => p
+    Err(e) => return Err(ProtoError::Transport("tcp poller init failed: " + e.message()))
+  }
+  let stream = match dial_tcp_with_poller(poller, host, port, timeout_ms) {
+    Ok(s) => s
+    Err(e) => {
+      poller.close()
+      return Err(e)
+    }
+  }
+  match poller.add(stream, 1, tcp::EVENT_READ) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tcp poller add failed: " + e.message()))
+    }
+  }
+  Ok(StreamConn::{
+    stream,
+    poller,
+    tls: None,
+    rbuf: Bytes::new(0),
+    rpos: 0,
+    eof: false,
+    closed: false,
+  })
+}
+
+fn tls_error_to_string(e : tls13::TlsError) -> String {
+  match e {
+    tls13::TlsError::Decode(m) => "decode: " + m
+    tls13::TlsError::UnexpectedMessage(m) => "unexpected message: " + m
+    tls13::TlsError::IllegalParameter(m) => "illegal parameter: " + m
+    tls13::TlsError::BadRecordMac => "bad record MAC"
+    tls13::TlsError::RecordOverflow => "record overflow"
+    tls13::TlsError::HandshakeFailure(m) => "handshake failure: " + m
+    tls13::TlsError::BadCertificate(m) => "bad certificate: " + m
+    tls13::TlsError::UnsupportedCertificate(m) => "unsupported certificate: " + m
+    tls13::TlsError::DecryptError(m) => "decrypt error: " + m
+    tls13::TlsError::ProtocolVersion => "unsupported protocol version"
+    tls13::TlsError::MissingExtension(m) => "missing extension: " + m
+    tls13::TlsError::UnsupportedExtension(m) => "unsupported extension: " + m
+    tls13::TlsError::InternalError(m) => "internal error: " + m
+    tls13::TlsError::PeerAlert(code) => "peer alert: " + tls13::alert_name(code)
+    tls13::TlsError::UnexpectedEof => "unexpected EOF"
+    tls13::TlsError::InvalidState(m) => "invalid state: " + m
+    tls13::TlsError::LocalAlert(code, m) => "local alert (" + tls13::alert_name(code) + "): " + m
+    tls13::TlsError::EchRejected(_) => "ECH rejected"
+  }
+}
+
+///| Opens a TLS 1.3 connection verified against `webpki_roots` (or `tls_opts.custom_roots`).
+pub fn StreamConn::connect_tls(
+  host : String,
+  port : Int,
+  alpn : Array[String],
+  timeout_ms : Int,
+  tls_opts : TlsOptions,
+) -> Result[StreamConn, ProtoError] {
+  let roots = match tls_opts.custom_roots {
+    Some(r) => r
+    None => build_webpki_root_store()?
+  }
+  let poller = match tcp::TcpPoller::new() {
+    Ok(p) => p
+    Err(e) => return Err(ProtoError::Transport("tcp poller init failed: " + e.message()))
+  }
+  let stream = match dial_tcp_with_poller(poller, host, port, timeout_ms) {
+    Ok(s) => s
+    Err(e) => {
+      poller.close()
+      return Err(e)
+    }
+  }
+  match poller.add(stream, 1, tcp::EVENT_READ) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tcp poller add failed: " + e.message()))
+    }
+  }
+  let base_cfg = tls13::ClientConfig::new(host)
+  let cfg = tls13::ClientConfig::{
+    ..base_cfg,
+    alpn,
+    verify: tls13::VerifyPolicy::{
+      anchor: tls13::TrustAnchor::Roots(roots),
+      pin_sha256: [],
+    },
+    now_unix: tls_opts.now_unix,
+  }
+  let entropy = make_tls_entropy(tls_opts.rng)
+  let client = match tls13::TlsClient::new(cfg, entropy) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = poller.remove(stream)
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tls13 init failed: " + tls_error_to_string(e)))
+    }
+  }
+  let start_out = match client.start() {
+    Ok(o) => o
+    Err(f) => {
+      let _ = poller.remove(stream)
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tls13 start failed: " + tls_error_to_string(f.error)))
+    }
+  }
+  let mut early_app = Bytes::new(0)
+  for item in start_out {
+    match item {
+      tls13::Output::Send(bytes) =>
+      match tcp_write_raw(stream, poller, bytes, timeout_ms) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = poller.remove(stream)
+          let _ = stream.close()
+          poller.close()
+          return Err(e)
+        }
+      }
+      _ => ()
+    }
+  }
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  while !client.is_connected() {
+    let rem = (deadline - monotonic_ms()).to_int()
+    if rem <= 0 {
+      let _ = poller.remove(stream)
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tls13 handshake timed out"))
+    }
+    let raw = match tcp_read_raw(stream, poller, rem) {
+      Ok(b) => b
+      Err(e) => {
+        let _ = poller.remove(stream)
+        let _ = stream.close()
+        poller.close()
+        return Err(e)
+      }
+    }
+    if raw.length() == 0 {
+      let _ = poller.remove(stream)
+      let _ = stream.close()
+      poller.close()
+      return Err(ProtoError::Transport("tls13 handshake unexpected EOF"))
+    }
+    let outputs = match client.feed(raw) {
+      Ok(o) => o
+      Err(f) => {
+        if f.alert.length() > 0 {
+          let _ = tcp_write_raw(stream, poller, f.alert, 1000)
+        }
+        let _ = poller.remove(stream)
+        let _ = stream.close()
+        poller.close()
+        return Err(ProtoError::Transport("tls13 handshake failed: " + tls_error_to_string(f.error)))
+      }
+    }
+    for out in outputs {
+      match out {
+        tls13::Output::Send(bytes) =>
+        match tcp_write_raw(stream, poller, bytes, rem) {
+          Ok(_) => ()
+          Err(e) => {
+            let _ = poller.remove(stream)
+            let _ = stream.close()
+            poller.close()
+            return Err(e)
+          }
+        }
+        tls13::Output::AppData(bytes) => early_app = bytes_concat(early_app, bytes)
+        tls13::Output::Connected(_) => ()
+        tls13::Output::PeerClosed => {
+          let _ = poller.remove(stream)
+          let _ = stream.close()
+          poller.close()
+          return Err(ProtoError::Transport("tls13 peer closed during handshake"))
+        }
+        tls13::Output::VerifyChain(_) => {
+          let _ = poller.remove(stream)
+          let _ = stream.close()
+          poller.close()
+          return Err(ProtoError::Transport("tls13 unexpected host verify callback"))
+        }
+        tls13::Output::SignClientVerify(_) => {
+          let _ = poller.remove(stream)
+          let _ = stream.close()
+          poller.close()
+          return Err(ProtoError::Transport("tls13 client certificate signing unsupported"))
+        }
+      }
+    }
+  }
+  Ok(StreamConn::{
+    stream,
+    poller,
+    tls: Some(client),
+    rbuf: early_app,
+    rpos: 0,
+    eof: false,
+    closed: false,
+  })
+}
+
+///| Writes all bytes to the stream (encrypting through TLS 1.3 when active).
+pub fn StreamConn::write_all(
+  self : StreamConn,
+  data : Bytes,
+  timeout_ms : Int,
+) -> Result[Unit, ProtoError] {
+  if self.closed {
+    return Err(ProtoError::Transport("stream already closed"))
+  }
+  match self.tls {
+    Some(client) => {
+      let records = match client.write(data) {
+        Ok(b) => b
+        Err(f) => return Err(ProtoError::Transport("tls13 write failed: " + tls_error_to_string(f.error)))
+      }
+      tcp_write_raw(self.stream, self.poller, records, timeout_ms)
+    }
+    None => tcp_write_raw(self.stream, self.poller, data, timeout_ms)
+  }
+}
+
+///| Writes a UTF-8 string to the stream.
+pub fn StreamConn::write_string(
+  self : StreamConn,
+  s : String,
+  timeout_ms : Int,
+) -> Result[Unit, ProtoError] {
+  self.write_all(s.to_bytes(), timeout_ms)
+}
+
+fn StreamConn::fill_buffer(self : StreamConn, timeout_ms : Int) -> Result[Int, ProtoError] {
+  if self.eof {
+    return Ok(0)
+  }
+  match self.tls {
+    None => {
+      let chunk = tcp_read_raw(self.stream, self.poller, timeout_ms)?
+      if chunk.length() == 0 {
+        self.eof = true
+        return Ok(0)
+      }
+      if self.rpos >= self.rbuf.length() {
+        self.rbuf = chunk
+        self.rpos = 0
+      } else {
+        self.rbuf = bytes_concat(self.rbuf.slice(self.rpos, self.rbuf.length()), chunk)
+        self.rpos = 0
+      }
+      Ok(chunk.length())
+    }
+    Some(client) => {
+      let deadline = monotonic_ms() + timeout_ms.to_int64()
+      while true {
+        let rem = (deadline - monotonic_ms()).to_int()
+        if rem <= 0 {
+          return Err(ProtoError::Transport("tls13 read timed out"))
+        }
+        let raw = tcp_read_raw(self.stream, self.poller, rem)?
+        if raw.length() == 0 {
+          self.eof = true
+          return Ok(0)
+        }
+        let outputs = match client.feed(raw) {
+          Ok(o) => o
+          Err(f) => return Err(ProtoError::Transport("tls13 read failed: " + tls_error_to_string(f.error)))
+        }
+        let mut got = Bytes::new(0)
+        for out in outputs {
+          match out {
+            tls13::Output::Send(bytes) => {
+              tcp_write_raw(self.stream, self.poller, bytes, rem)?
+            }
+            tls13::Output::AppData(bytes) => got = bytes_concat(got, bytes)
+            tls13::Output::PeerClosed => self.eof = true
+            _ => ()
+          }
+        }
+        if got.length() > 0 {
+          if self.rpos >= self.rbuf.length() {
+            self.rbuf = got
+            self.rpos = 0
+          } else {
+            self.rbuf = bytes_concat(self.rbuf.slice(self.rpos, self.rbuf.length()), got)
+            self.rpos = 0
+          }
+          return Ok(got.length())
+        }
+        if self.eof {
+          return Ok(0)
+        }
+      }
+      Ok(0)
+    }
+  }
+}
+
+///| Reads the next available chunk of decrypted bytes (empty on EOF).
+pub fn StreamConn::read_chunk(
+  self : StreamConn,
+  timeout_ms : Int,
+) -> Result[Bytes, ProtoError] {
+  if self.rpos < self.rbuf.length() {
+    let out = if self.rpos == 0 {
+      self.rbuf
+    } else {
+      self.rbuf.slice(self.rpos, self.rbuf.length())
+    }
+    self.rbuf = Bytes::new(0)
+    self.rpos = 0
+    return Ok(out)
+  }
+  let n = self.fill_buffer(timeout_ms)?
+  if n == 0 {
+    return Ok(Bytes::new(0))
+  }
+  let out = self.rbuf.slice(self.rpos, self.rbuf.length())
+  self.rbuf = Bytes::new(0)
+  self.rpos = 0
+  Ok(out)
+}
+
+///| Reads a single `\r\n` (or `\n`) terminated line without the line ending.
+pub fn StreamConn::read_line(
+  self : StreamConn,
+  timeout_ms : Int,
+) -> Result[String, ProtoError] {
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  while true {
+    let n = self.rbuf.length()
+    let mut i = self.rpos
+    while i < n {
+      if self.rbuf[i].to_int() == 10 {
+        let mut end = i
+        if end > self.rpos && self.rbuf[end - 1].to_int() == 13 {
+          end = end - 1
+        }
+        let line = self.rbuf.slice(self.rpos, end).to_string()
+        self.rpos = i + 1
+        if self.rpos >= self.rbuf.length() {
+          self.rbuf = Bytes::new(0)
+          self.rpos = 0
+        }
+        return Ok(line)
+      }
+      i = i + 1
+    }
+    let rem = (deadline - monotonic_ms()).to_int()
+    if rem <= 0 {
+      return Err(ProtoError::Transport("read_line timed out"))
+    }
+    let added = self.fill_buffer(rem)?
+    if added == 0 {
+      if self.rpos < self.rbuf.length() {
+        let tail = self.rbuf.slice(self.rpos, self.rbuf.length()).to_string()
+        self.rbuf = Bytes::new(0)
+        self.rpos = 0
+        return Ok(tail)
+      }
+      return Err(ProtoError::Transport("unexpected EOF reading line"))
+    }
+  }
+  Err(ProtoError::Transport("read_line aborted"))
+}
+
+///| Reads exactly `count` bytes from the stream (preserving any trailing bytes in buffer).
+pub fn StreamConn::read_exact(
+  self : StreamConn,
+  count : Int,
+  timeout_ms : Int,
+) -> Result[Bytes, ProtoError] {
+  if count <= 0 {
+    return Ok(Bytes::new(0))
+  }
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  while self.rbuf.length() - self.rpos < count {
+    let rem = (deadline - monotonic_ms()).to_int()
+    if rem <= 0 {
+      return Err(ProtoError::Transport("read_exact timed out"))
+    }
+    let added = self.fill_buffer(rem)?
+    if added == 0 {
+      return Err(
+        ProtoError::Transport(
+          "unexpected EOF in read_exact: wanted " + count.to_string() + " bytes",
+        ),
+      )
+    }
+  }
+  let out = self.rbuf.slice(self.rpos, self.rpos + count)
+  self.rpos = self.rpos + count
+  if self.rpos >= self.rbuf.length() {
+    self.rbuf = Bytes::new(0)
+    self.rpos = 0
+  }
+  Ok(out)
+}
+
+///| Closes the connection cleanly (idempotent).
+pub fn StreamConn::close(self : StreamConn) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  match self.tls {
+    Some(client) => {
+      let alert = client.close()
+      if alert.length() > 0 {
+        let _ = tcp_write_raw(self.stream, self.poller, alert, 500)
+      }
+    }
+    None => ()
+  }
+  let _ = self.poller.remove(self.stream)
+  let _ = self.stream.close()
+  self.poller.close()
+}
+
+///| Executes an HTTP/HTTPS request using `pion-packages/http_client` over `pion-native/tcp` + `tls13`.
+pub fn http_execute(
+  req : http_client::ClientRequest,
+  timeout_ms : Int,
+  tls_opts : TlsOptions,
+) -> Result[http_client::ClientResponse, ProtoError] {
+  let effective_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS }
+  let base_cfg = http_client::PoolConfig::default()
+  let cfg = http_client::PoolConfig::{
+    ..base_cfg,
+    max_retries: 0,
+    request_timeout_ms: effective_timeout.to_int64(),
+  }
+  let client = http_client::HttpClient::new(cfg)
+  let headers : Array[http_client::Header] = []
+  let mut has_conn = false
+  for h in req.headers {
+    if http_client::ascii_ieq(h.name, "connection") {
+      has_conn = true
+    }
+    headers.push(h)
+  }
+  if !has_conn {
+    headers.push(http_client::Header::new("Connection", "close"))
+  }
+  let wire_req = http_client::ClientRequest::new(req.method, req.url, headers, req.body)
+  let start_ms = monotonic_ms()
+  let req_id = match client.request(wire_req, start_ms) {
+    Ok(id) => id
+    Err(e) => return Err(ProtoError::InvalidConfig(e.to_string()))
+  }
+  let conns : Map[Int, StreamConn] = Map::new()
+  let active_ids : Array[Int] = []
+  let close_all = fn() -> Unit {
+    for cid in active_ids {
+      match conns.get(cid) {
+        Some(sc) => sc.close()
+        None => ()
+      }
+    }
+  }
+  let deadline = start_ms + effective_timeout.to_int64()
+  while true {
+    let mut progressed = false
+    while true {
+      match client.poll_action() {
+        None => break
+        Some(action) => {
+          progressed = true
+          let now = monotonic_ms()
+          let rem = (deadline - now).to_int()
+          if rem <= 0 {
+            close_all()
+            return Err(ProtoError::Transport("http request timed out"))
+          }
+          match action {
+            http_client::Action::Connect(cid, origin) => {
+              let res = if origin.is_tls() {
+                StreamConn::connect_tls(origin.host, origin.port, ["http/1.1"], rem, tls_opts)
+              } else {
+                StreamConn::connect_plain(origin.host, origin.port, rem)
+              }
+              match res {
+                Ok(sc) => {
+                  conns.set(cid, sc)
+                  active_ids.push(cid)
+                  client.on_connected(cid, "http/1.1", monotonic_ms())
+                }
+                Err(e) => client.on_connect_failed(cid, e.to_string(), monotonic_ms())
+              }
+            }
+            http_client::Action::Send(cid, bytes) =>
+            match conns.get(cid) {
+              Some(sc) =>
+              match sc.write_all(bytes, rem) {
+                Ok(_) => ()
+                Err(_) => {
+                  sc.close()
+                  conns.remove(cid)
+                  client.on_closed(cid, monotonic_ms())
+                }
+              }
+              None => client.on_closed(cid, monotonic_ms())
+            }
+            http_client::Action::Close(cid) => {
+              match conns.get(cid) {
+                Some(sc) => {
+                  sc.close()
+                  conns.remove(cid)
+                }
+                None => ()
+              }
+            }
+            http_client::Action::Response(rid, resp) =>
+            if rid == req_id {
+              close_all()
+              return Ok(resp)
+            }
+            http_client::Action::Error(rid, err) =>
+            if rid == req_id {
+              close_all()
+              return Err(ProtoError::Transport(err.to_string()))
+            }
+          }
+        }
+      }
+    }
+    let now = monotonic_ms()
+    let rem = (deadline - now).to_int()
+    if rem <= 0 {
+      client.on_timeout(now)
+      close_all()
+      return Err(ProtoError::Transport("http request timed out"))
+    }
+    // Find an open connection and read the next chunk from it.
+    let mut read_cid = -1
+    let mut i = active_ids.length() - 1
+    while i >= 0 {
+      let cid = active_ids[i]
+      if conns.contains(cid) {
+        read_cid = cid
+        break
+      }
+      i = i - 1
+    }
+    if read_cid < 0 {
+      if !progressed {
+        close_all()
+        return Err(ProtoError::Transport("http_client stalled with no open connections"))
+      }
+      continue
+    }
+    match conns.get(read_cid) {
+      Some(sc) =>
+      match sc.read_chunk(rem) {
+        Ok(chunk) =>
+        if chunk.length() == 0 {
+          sc.close()
+          conns.remove(read_cid)
+          client.on_closed(read_cid, monotonic_ms())
+        } else {
+          client.on_recv(read_cid, chunk, monotonic_ms())
+        }
+        Err(e) => {
+          close_all()
+          return Err(e)
+        }
+      }
+      None => ()
+    }
+  }
+  close_all()
+  Err(ProtoError::Transport("http_execute exited unexpectedly"))
+}
+
+// ---------------------------------------------------------------------------
+// Shared email / MIME / charset helpers
+// ---------------------------------------------------------------------------
+
+///| Decodes text bytes using declared charset, falling back to `charset_sniff` + `encoding`
+///| for GBK/GB18030/UTF-8/CJK robustness.
+pub fn decode_body_bytes(
+  data : Bytes,
+  declared_charset : String,
+  content_type_header : Option[String],
+) -> String {
+  if data.length() == 0 {
+    return ""
+  }
+  let clean_hint = declared_charset.trim()
+  if clean_hint != "" {
+    let lower = strs::to_ascii_lower(clean_hint)
+    if lower == "utf-8" || lower == "utf8" || lower == "us-ascii" || lower == "ascii" {
+      if charset_sniff::is_valid_utf8(data) {
+        return data.to_string()
+      }
+    }
+    match encoding::Encoding::for_label(clean_hint) {
+      Some(enc) => return encoding::decode(enc, data)
+      None => ()
+    }
+  }
+  let hint_opt = if clean_hint != "" { Some(clean_hint) } else { None }
+  let (decoded, _) = charset_sniff::decode_with_detection(data, hint_opt, content_type_header)
+  decoded
+}
+
+///| Parses an RFC 5322 `References` header value into normalized angle-bracketed IDs.
+pub fn split_message_references(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return out
+  }
+  let parts = strs::fields(trimmed)
+  for p in parts {
+    let t = p.trim()
+    if t != "" {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///| Converts `email::Mailbox` into `mail_core::Address`.
+pub fn mailbox_to_address(mb : email::Mailbox) -> mail_core::Address {
+  let decoded_name = match mime::decode_rfc2047(mb.name) {
+    Ok(s) => s
+    Err(_) => mb.name
+  }
+  mail_core::Address::new(decoded_name.trim(), mb.address.trim())
+}
+
+///| Parses an RFC 5322 address list header into `Array[mail_core::Address]`.
+pub fn parse_rfc5322_address_list(raw : String) -> Array[mail_core::Address] {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return []
+  }
+  match email::parse_address_list(trimmed) {
+    Ok(addrs) => {
+      let mbs = email::flatten_addresses(addrs)
+      let out : Array[mail_core::Address] = []
+      for mb in mbs {
+        out.push(mailbox_to_address(mb))
+      }
+      out
+    }
+    Err(_) =>
+    match email::parse_address(trimmed) {
+      Ok(mb) => [mailbox_to_address(mb)]
+      Err(_) => [mail_core::Address::new("", trimmed)]
+    }
+  }
+}
+
+///| Parses raw RFC 5322 bytes into a `mail_core::Message` using `email`, `mime`,
+///| `charset_sniff`, and `encoding` (handling UTF-8, GBK, CJK subjects, and attachments).
+pub fn parse_rfc5322_message(
+  raw : Bytes,
+  remote_id : String,
+  account_id : String,
+  folder : mail_core::FolderKind,
+  unread : Bool,
+  starred : Bool,
+) -> Result[mail_core::Message, ProtoError] {
+  let parsed = match email::parse_message(raw) {
+    Ok(m) => m
+    Err(e) => return Err(ProtoError::Parse("rfc5322 parse failed: " + e.to_string()))
+  }
+  let from_addr = match parsed.from() {
+    Ok(list) =>
+    if list.length() > 0 {
+      mailbox_to_address(list[0])
+    } else {
+      mail_core::Address::new("", "")
+    }
+    Err(_) => mail_core::Address::new("", "")
+  }
+  let to_addrs : Array[mail_core::Address] = match parsed.to() {
+    Ok(list) => {
+      let arr : Array[mail_core::Address] = []
+      for mb in list {
+        arr.push(mailbox_to_address(mb))
+      }
+      arr
+    }
+    Err(_) => []
+  }
+  let cc_addrs : Array[mail_core::Address] = match parsed.cc() {
+    Ok(list) => {
+      let arr : Array[mail_core::Address] = []
+      for mb in list {
+        arr.push(mailbox_to_address(mb))
+      }
+      arr
+    }
+    Err(_) => []
+  }
+  let subject = match parsed.subject() {
+    Some(s) => s
+    None =>
+    match parsed.header("Subject") {
+      Some(raw_s) => mime::decode_rfc2047(raw_s).unwrap_or(raw_s)
+      None => ""
+    }
+  }
+  let message_id = parsed.message_id().unwrap_or("<" + remote_id + "@offlook.local>")
+  let in_reply_to = parsed.header("In-Reply-To")
+  let references = match parsed.header("References") {
+    Some(r) => split_message_references(r)
+    None => []
+  }
+  let sent_at_ms = match parsed.date() {
+    Ok(Some(d)) => d.timestamp * 1000L
+    _ => 0L
+  }
+  // Walk MIME leaf parts ourselves with charset_sniff + encoding so GBK/CJK bodies decode accurately.
+  let mut body_text = ""
+  let mut has_plain = false
+  let mut body_html : Option[String] = None
+  let stack : Array[email::MimePart] = [parsed.root]
+  while stack.length() > 0 {
+    let cur = stack[stack.length() - 1]
+    let _ = stack.pop()
+    if cur.children.length() > 0 {
+      let mut i = cur.children.length() - 1
+      while i >= 0 {
+        stack.push(cur.children[i])
+        i = i - 1
+      }
+    } else {
+      let is_att = match cur.content_disposition {
+        Some(d) => strs::eq_ignore_ascii_case(d, "attachment")
+        None => false
+      }
+      if !is_att {
+        let ct_lower = strs::to_ascii_lower(cur.content_type)
+        if ct_lower == "text/plain" && !has_plain {
+          body_text = decode_body_bytes(cur.body, cur.charset, None)
+          has_plain = true
+        } else if ct_lower == "text/html" && body_html is None {
+          body_html = Some(decode_body_bytes(cur.body, cur.charset, None))
+        }
+      }
+    }
+  }
+  if !has_plain {
+    match parsed.text_body() {
+      Some(t) => body_text = t
+      None => ()
+    }
+  }
+  let attachments : Array[mail_core::Attachment] = []
+  let mut idx = 0
+  for att in parsed.attachments() {
+    let name = match att.safe_filename {
+      Some(sf) => sf
+      None => att.filename
+    }
+    let decoded_name = mime::decode_rfc2047(name).unwrap_or(name)
+    attachments.push(mail_core::Attachment::{
+      id: remote_id + ":att:" + idx.to_string(),
+      filename: decoded_name,
+      content_type: att.content_type,
+      size_bytes: att.body.length().to_int64(),
+      inline: false,
+    })
+    idx = idx + 1
+  }
+  for inl in parsed.inline_parts() {
+    let name = match inl.safe_filename {
+      Some(sf) => sf
+      None => inl.filename
+    }
+    let decoded_name = mime::decode_rfc2047(name).unwrap_or(name)
+    attachments.push(mail_core::Attachment::{
+      id: remote_id + ":inline:" + idx.to_string(),
+      filename: decoded_name,
+      content_type: inl.content_type,
+      size_bytes: inl.body.length().to_int64(),
+      inline: true,
+    })
+    idx = idx + 1
+  }
+  Ok(mail_core::Message::{
+    id: remote_id,
+    account_id,
+    folder,
+    message_id,
+    in_reply_to,
+    references,
+    from: from_addr,
+    to: to_addrs,
+    cc: cc_addrs,
+    subject,
+    body_text,
+    body_html,
+    sent_at_ms,
+    unread,
+    starred,
+    attachments,
+    invite: None,
+  })
+}
+
+///| Generates a deterministic RFC 5322 Message-ID for an outgoing draft.
+pub fn generate_message_id(draft_id : String, from_email : String) -> String {
+  let domain = match strs::split_once(from_email, "@") {
+    Some((_, d)) => if d.trim() != "" { d.trim() } else { "example.com" }
+    None => "example.com"
+  }
+  let clean_id = if draft_id.trim() != "" {
+    draft_id.trim().replace(" ", "-")
+  } else {
+    "msg-" + monotonic_ms().to_string()
+  }
+  "<" + clean_id + "." + monotonic_ms().to_string() + "@" + domain + ">"
+}
+
+///| Builds an RFC 5322 MIME byte message from a `DraftPayload` using `pion-packages/email`.
+pub fn build_draft_mime(
+  from : mail_core::Address,
+  draft : mail_core::DraftPayload,
+  message_id : String,
+) -> Result[Bytes, ProtoError] {
+  let from_mb = match email::Mailbox::new(from.name, from.email) {
+    Ok(m) => m
+    Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
+  }
+  let mut bld = email::EmailBuilder::new()
+  .from(from_mb)
+  .subject(draft.subject)
+  .message_id(message_id)
+  .text_body(draft.body_text)
+  for r in draft.to {
+    let mb = match email::Mailbox::new(r.name, r.email) {
+      Ok(m) => m
+      Err(e) => return Err(ProtoError::InvalidConfig("invalid To address: " + e.to_string()))
+    }
+    bld = bld.to(mb)
+  }
+  for r in draft.cc {
+    let mb = match email::Mailbox::new(r.name, r.email) {
+      Ok(m) => m
+      Err(e) => return Err(ProtoError::InvalidConfig("invalid Cc address: " + e.to_string()))
+    }
+    bld = bld.cc(mb)
+  }
+  match draft.in_reply_to {
+    Some(parent) =>
+    if parent.trim() != "" {
+      bld = bld.header("In-Reply-To", parent.trim()).header("References", parent.trim())
+    }
+    None => ()
+  }
+  match bld.build() {
+    Ok(raw) => Ok(raw)
+    Err(e) => Err(ProtoError::Parse("email build failed: " + e.to_string()))
+  }
+}

@@ -1,0 +1,1041 @@
+///| Generic IMAP4rev1 + SMTP fallback provider with common-provider auto-discovery,
+///| TLS 1.3 (`tls13` + `webpki_roots`) or plain TCP (for `127.0.0.1` tests),
+///| RFC 3501 literal decoding (`email` + `mime` + `charset_sniff` + `encoding`),
+///| and RFC 5321 CRLF + dot-stuffing SMTP submission.
+
+import "base64"
+import "email"
+import "mail_core"
+import "mime"
+import "strs"
+
+///| IMAP and SMTP server endpoint configuration.
+#derive(Eq)
+pub struct ServerEndpoints {
+  pub imap_host : String
+  pub imap_port : Int
+  pub imap_tls : Bool
+  pub smtp_host : String
+  pub smtp_port : Int
+  pub smtp_tls : Bool
+}
+
+///| Auto-discovers IMAP/SMTP endpoints for well-known providers (iCloud, Fastmail,
+///| QQ, 163/126, Gmail, Outlook/M365) or falls back to `imap.<domain>:993` / `smtp.<domain>:465`.
+pub fn discover_imap_smtp(email_addr : String) -> Result[ServerEndpoints, ProtoError] {
+  let trimmed = email_addr.trim()
+  let (_, raw_domain) = match strs::split_once(trimmed, "@") {
+    Some(pair) => pair
+    None => return Err(ProtoError::InvalidConfig("invalid email address for auto-discovery: " + email_addr))
+  }
+  let domain = strs::to_ascii_lower(raw_domain.trim())
+  if domain == "" {
+    return Err(ProtoError::InvalidConfig("empty email domain for auto-discovery"))
+  }
+  if domain == "icloud.com" || domain == "me.com" || domain == "mac.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.mail.me.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.mail.me.com",
+      smtp_port: 587,
+      smtp_tls: true,
+    })
+  }
+  if domain == "fastmail.com" || domain == "fastmail.fm" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.fastmail.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.fastmail.com",
+      smtp_port: 465,
+      smtp_tls: true,
+    })
+  }
+  if domain == "qq.com" || domain == "foxmail.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.qq.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.qq.com",
+      smtp_port: 465,
+      smtp_tls: true,
+    })
+  }
+  if domain == "163.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.163.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.163.com",
+      smtp_port: 465,
+      smtp_tls: true,
+    })
+  }
+  if domain == "126.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.126.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.126.com",
+      smtp_port: 465,
+      smtp_tls: true,
+    })
+  }
+  if domain == "gmail.com" || domain == "googlemail.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "imap.gmail.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.gmail.com",
+      smtp_port: 465,
+      smtp_tls: true,
+    })
+  }
+  if domain == "outlook.com" || domain == "hotmail.com" || domain == "live.com" || domain == "office365.com" {
+    return Ok(ServerEndpoints::{
+      imap_host: "outlook.office365.com",
+      imap_port: 993,
+      imap_tls: true,
+      smtp_host: "smtp.office365.com",
+      smtp_port: 587,
+      smtp_tls: true,
+    })
+  }
+  Ok(ServerEndpoints::{
+    imap_host: "imap." + domain,
+    imap_port: 993,
+    imap_tls: true,
+    smtp_host: "smtp." + domain,
+    smtp_port: 465,
+    smtp_tls: true,
+  })
+}
+
+///| Authentication credentials for IMAP and SMTP.
+#derive(Eq)
+pub enum ImapSmtpAuth {
+  Password(String, String)
+  XOAuth2(String, String)
+}
+
+///| Configuration for an IMAP4rev1 + SMTP provider instance.
+pub struct ImapSmtpConfig {
+  pub account_id : String
+  pub account_email : String
+  pub account_name : String
+  pub endpoints : ServerEndpoints
+  pub auth : ImapSmtpAuth
+  pub inbox_folder : String
+  pub archive_folder : String
+  pub trash_folder : String
+  pub timeout_ms : Int
+  pub tls : TlsOptions
+}
+
+///|
+pub fn ImapSmtpConfig::new(
+  account_id : String,
+  account_email : String,
+  endpoints : ServerEndpoints,
+  auth : ImapSmtpAuth,
+  account_name~ : String = "",
+  inbox_folder~ : String = "INBOX",
+  archive_folder~ : String = "Archive",
+  trash_folder~ : String = "Trash",
+  timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+  tls~ : TlsOptions = TlsOptions::default(),
+) -> ImapSmtpConfig {
+  ImapSmtpConfig::{
+    account_id,
+    account_email,
+    account_name,
+    endpoints,
+    auth,
+    inbox_folder,
+    archive_folder,
+    trash_folder,
+    timeout_ms,
+    tls,
+  }
+}
+
+///| IMAP4rev1 + SMTP client implementing the `MailProvider` contract.
+pub struct ImapSmtpProvider {
+  pub config : ImapSmtpConfig
+}
+
+///|
+pub fn ImapSmtpProvider::new(config : ImapSmtpConfig) -> ImapSmtpProvider {
+  ImapSmtpProvider::{ config }
+}
+
+// ---------------------------------------------------------------------------
+// SASL encoding & RFC 5321 dot-stuffing helpers
+// ---------------------------------------------------------------------------
+
+///| Encodes SASL PLAIN (`\0user\0password`) as standard Base64.
+pub fn encode_sasl_plain(user : String, password : String) -> String {
+  let ub = user.to_bytes()
+  let pb = password.to_bytes()
+  let out = Bytes::new(1 + ub.length() + 1 + pb.length())
+  out[0] = (0).to_byte()
+  let mut i = 0
+  while i < ub.length() {
+    out[1 + i] = ub[i]
+    i = i + 1
+  }
+  out[1 + ub.length()] = (0).to_byte()
+  let mut j = 0
+  while j < pb.length() {
+    out[2 + ub.length() + j] = pb[j]
+    j = j + 1
+  }
+  base64::encode(out)
+}
+
+///| Encodes SASL XOAUTH2 (`user=<u\x01>auth=Bearer <tok>\x01\x01`) as standard Base64.
+pub fn encode_sasl_xoauth2(user : String, access_token : String) -> String {
+  let p1 = ("user=" + user).to_bytes()
+  let p2 = ("auth=Bearer " + access_token).to_bytes()
+  let out = Bytes::new(p1.length() + 1 + p2.length() + 2)
+  let mut off = 0
+  let mut i = 0
+  while i < p1.length() {
+    out[off] = p1[i]
+    off = off + 1
+    i = i + 1
+  }
+  out[off] = (1).to_byte()
+  off = off + 1
+  i = 0
+  while i < p2.length() {
+    out[off] = p2[i]
+    off = off + 1
+    i = i + 1
+  }
+  out[off] = (1).to_byte()
+  out[off + 1] = (1).to_byte()
+  base64::encode(out)
+}
+
+fn check_no_crlf(s : String, field : String) -> Result[Unit, ProtoError] {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 13 || c == 10 || c == 0 {
+      return Err(ProtoError::InvalidConfig("CR/LF/NUL not allowed in " + field))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn imap_quote(s : String) -> Result[String, ProtoError] {
+  check_no_crlf(s, "IMAP string")?
+  let sb = StringBuilder::new()
+  sb.write_byte(b'"')
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 || c == 92 {
+      sb.write_byte(b'\\')
+    }
+    sb.write_byte(c.to_byte())
+    i = i + 1
+  }
+  sb.write_byte(b'"')
+  Ok(sb.to_string())
+}
+
+///| Applies RFC 5321 §4.5.2 CRLF line normalization, leading-dot transparency
+///| (`.` -> `..`), and appends the terminating `\r\n.\r\n` sequence.
+pub fn smtp_dot_stuff(raw : Bytes) -> Bytes {
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(n + 32)
+  let mut at_line_start = true
+  let mut last_was_crlf = false
+  let mut i = 0
+  while i < n {
+    let b = raw[i].to_int() & 0xFF
+    if b == 13 {
+      sb.write_byte((13).to_byte())
+      sb.write_byte((10).to_byte())
+      if i + 1 < n && (raw[i + 1].to_int() & 0xFF) == 10 {
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+      at_line_start = true
+      last_was_crlf = true
+      continue
+    }
+    if b == 10 {
+      sb.write_byte((13).to_byte())
+      sb.write_byte((10).to_byte())
+      i = i + 1
+      at_line_start = true
+      last_was_crlf = true
+      continue
+    }
+    if at_line_start && b == 46 {
+      sb.write_byte((46).to_byte())
+    }
+    sb.write_byte(b.to_byte())
+    at_line_start = false
+    last_was_crlf = false
+    i = i + 1
+  }
+  if !last_was_crlf && n > 0 {
+    sb.write_string("\r\n")
+  }
+  sb.write_string(".\r\n")
+  sb.to_string().to_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// IMAP4rev1 wire session
+// ---------------------------------------------------------------------------
+
+struct ImapSession {
+  conn : StreamConn
+  timeout_ms : Int
+  mut seq : Int
+}
+
+fn ImapSession::next_tag(self : ImapSession) -> String {
+  self.seq = self.seq + 1
+  let s = self.seq.to_string()
+  if s.length() == 1 {
+    "A00" + s
+  } else if s.length() == 2 {
+    "A0" + s
+  } else {
+    "A" + s
+  }
+}
+
+fn ImapSession::send_cmd(
+  self : ImapSession,
+  cmd : String,
+) -> Result[(String, Array[String]), ProtoError] {
+  let tag = self.next_tag()
+  self.conn.write_string(tag + " " + cmd + "\r\n", self.timeout_ms)?
+  let untagged : Array[String] = []
+  let ok_prefix = tag + " OK"
+  let no_prefix = tag + " NO"
+  let bad_prefix = tag + " BAD"
+  while true {
+    let line = self.conn.read_line(self.timeout_ms)?
+    if line.starts_with(ok_prefix) {
+      return Ok((line, untagged))
+    }
+    if line.starts_with(no_prefix) || line.starts_with(bad_prefix) {
+      return Err(ProtoError::Protocol("IMAP command failed: " + line))
+    }
+    if line.starts_with("+") {
+      // Server continuation (e.g., XOAUTH2 error challenge): abort continuation cleanly.
+      self.conn.write_string("\r\n", self.timeout_ms)?
+    } else {
+      untagged.push(line)
+    }
+  }
+  Err(ProtoError::Protocol("IMAP command ended without tagged response"))
+}
+
+fn ImapSession::logout_and_close(self : ImapSession) -> Unit {
+  let tag = self.next_tag()
+  let _ = self.conn.write_string(tag + " LOGOUT\r\n", 1000)
+  self.conn.close()
+}
+
+fn imap_connect_and_select(cfg : ImapSmtpConfig) -> Result[ImapSession, ProtoError] {
+  let conn = if cfg.endpoints.imap_tls {
+    StreamConn::connect_tls(
+      cfg.endpoints.imap_host,
+      cfg.endpoints.imap_port,
+      ["imap"],
+      cfg.timeout_ms,
+      cfg.tls,
+    )?
+  } else {
+    StreamConn::connect_plain(
+      cfg.endpoints.imap_host,
+      cfg.endpoints.imap_port,
+      cfg.timeout_ms,
+    )?
+  }
+  let sess = ImapSession::{ conn, timeout_ms: cfg.timeout_ms, seq: 0 }
+  let greeting = match sess.conn.read_line(sess.timeout_ms) {
+    Ok(l) => l
+    Err(e) => {
+      sess.conn.close()
+      return Err(e)
+    }
+  }
+  if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
+    sess.conn.close()
+    return Err(ProtoError::Protocol("unexpected IMAP greeting: " + greeting))
+  }
+  if !greeting.starts_with("* PREAUTH") {
+    let auth_res = match cfg.auth {
+      ImapSmtpAuth::Password(user, pass) => {
+        let qu = match imap_quote(user) {
+          Ok(v) => v
+          Err(e) => {
+            sess.conn.close()
+            return Err(e)
+          }
+        }
+        let qp = match imap_quote(pass) {
+          Ok(v) => v
+          Err(e) => {
+            sess.conn.close()
+            return Err(e)
+          }
+        }
+        sess.send_cmd("LOGIN " + qu + " " + qp)
+      }
+      ImapSmtpAuth::XOAuth2(user, token) => {
+        let b64 = encode_sasl_xoauth2(user, token)
+        sess.send_cmd("AUTHENTICATE XOAUTH2 " + b64)
+      }
+    }
+    match auth_res {
+      Ok(_) => ()
+      Err(e) => {
+        sess.conn.close()
+        return Err(ProtoError::Auth("IMAP authentication failed: " + e.to_string()))
+      }
+    }
+  }
+  let qbox = match imap_quote(cfg.inbox_folder) {
+    Ok(v) => v
+    Err(e) => {
+      sess.conn.close()
+      return Err(e)
+    }
+  }
+  match sess.send_cmd("SELECT " + qbox) {
+    Ok(_) => Ok(sess)
+    Err(e) => {
+      sess.logout_and_close()
+      Err(e)
+    }
+  }
+}
+
+fn imap_parse_literal_size(line : String) -> Option[Int] {
+  let trimmed = line.trim()
+  let n = trimmed.length()
+  if n < 3 || trimmed.code_unit_at(n - 1) != 125 {
+    return None
+  }
+  let lb = strs::last_index_of(trimmed, "{")
+  if lb < 0 || lb + 1 >= n - 1 {
+    return None
+  }
+  let digits = trimmed.slice(lb + 1, n - 1)
+  match strs::parse_int(digits, 10) {
+    Ok(sz) => if sz >= 0 { Some(sz) } else { None }
+    Err(_) => None
+  }
+}
+
+fn imap_extract_uid(meta : String) -> Option[Int64] {
+  let upper = strs::to_ascii_upper(meta)
+  let idx = upper.index_of("UID ")
+  if idx < 0 {
+    return None
+  }
+  let start = idx + 4
+  let n = meta.length()
+  let mut i = start
+  while i < n && meta.code_unit_at(i) == 32 {
+    i = i + 1
+  }
+  let num_start = i
+  while i < n {
+    let c = meta.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if i == num_start {
+    return None
+  }
+  match strs::parse_int64(meta.slice(num_start, i), 10) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+fn imap_extract_flags(meta : String) -> (Bool, Bool) {
+  let upper = strs::to_ascii_upper(meta)
+  let idx = upper.index_of("FLAGS (")
+  if idx < 0 {
+    return (false, false)
+  }
+  let start = idx + 7
+  let rest = meta.slice(start, meta.length())
+  let close = rest.index_of(")")
+  let inside = if close >= 0 { rest.slice(0, close) } else { rest }
+  let lower = strs::to_ascii_lower(inside)
+  let seen = lower.contains("\\seen")
+  let flagged = lower.contains("\\flagged")
+  (seen, flagged)
+}
+
+fn imap_sort_uids(uids : Array[Int64]) -> Unit {
+  let n = uids.length()
+  let mut i = 1
+  while i < n {
+    let key = uids[i]
+    let mut j = i - 1
+    while j >= 0 && uids[j] > key {
+      uids[j + 1] = uids[j]
+      j = j - 1
+    }
+    uids[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn imap_parse_uid_from_remote(remote_id : String) -> Result[Int64, ProtoError] {
+  let t = remote_id.trim()
+  match strs::parse_int64(t, 10) {
+    Ok(u) => if u > 0L { Ok(u) } else { Err(ProtoError::InvalidConfig("IMAP UID must be > 0: " + remote_id)) }
+    Err(_) => Err(ProtoError::InvalidConfig("invalid IMAP UID: " + remote_id))
+  }
+}
+
+///| Syncs new IMAP messages with `UID > last_uid` using `UID SEARCH` + `UID FETCH (UID FLAGS RFC822)`,
+///| decoding MIME/CJK/GBK content via `email`, `mime`, `charset_sniff`, and `encoding`.
+pub fn ImapSmtpProvider::sync_delta(
+  self : ImapSmtpProvider,
+  cursor : Option[mail_core::SyncCursor],
+  max_results : Int,
+) -> Result[SyncBatch, ProtoError] {
+  let last_uid = match cursor {
+    Some(mail_core::SyncCursor::ImapUid(u)) => u
+    _ => 0L
+  }
+  let limit = if max_results > 0 { max_results } else { 50 }
+  let sess = imap_connect_and_select(self.config)?
+  let search_cmd = if last_uid > 0L {
+    "UID SEARCH UID " + (last_uid + 1L).to_string() + ":*"
+  } else {
+    "UID SEARCH ALL"
+  }
+  let (_, search_lines) = match sess.send_cmd(search_cmd) {
+    Ok(r) => r
+    Err(e) => {
+      sess.logout_and_close()
+      return Err(e)
+    }
+  }
+  let found_uids : Array[Int64] = []
+  let seen_uid : Map[Int64, Bool] = Map::new()
+  for line in search_lines {
+    if line.starts_with("* SEARCH") {
+      let rest = line.slice(8, line.length()).trim()
+      if rest != "" {
+        for tok in strs::fields(rest) {
+          match strs::parse_int64(tok, 10) {
+            Ok(u) =>
+            if u > last_uid && !seen_uid.contains(u) {
+              seen_uid.set(u, true)
+              found_uids.push(u)
+            }
+            Err(_) => ()
+          }
+        }
+      }
+    }
+  }
+  imap_sort_uids(found_uids)
+  if found_uids.is_empty() {
+    sess.logout_and_close()
+    let next_cur = if last_uid > 0L { Some(mail_core::SyncCursor::ImapUid(last_uid)) } else { None }
+    return Ok(SyncBatch::empty(next_cur, false))
+  }
+  let has_more = found_uids.length() > limit
+  let take_n = if has_more { limit } else { found_uids.length() }
+  let uid_parts : Array[String] = []
+  let mut k = 0
+  while k < take_n {
+    uid_parts.push(found_uids[k].to_string())
+    k = k + 1
+  }
+  let uid_set = uid_parts.join(",")
+  let tag = sess.next_tag()
+  match sess.conn.write_string(tag + " UID FETCH " + uid_set + " (UID FLAGS RFC822)\r\n", sess.timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      sess.conn.close()
+      return Err(e)
+    }
+  }
+  let ok_prefix = tag + " OK"
+  let no_prefix = tag + " NO"
+  let bad_prefix = tag + " BAD"
+  let messages : Array[mail_core::Message] = []
+  let mut max_uid = last_uid
+  let mut fetch_idx = 0
+  while true {
+    let line = match sess.conn.read_line(sess.timeout_ms) {
+      Ok(l) => l
+      Err(e) => {
+        sess.conn.close()
+        return Err(e)
+      }
+    }
+    if line.starts_with(ok_prefix) {
+      break
+    }
+    if line.starts_with(no_prefix) || line.starts_with(bad_prefix) {
+      sess.logout_and_close()
+      return Err(ProtoError::Protocol("IMAP UID FETCH failed: " + line))
+    }
+    match imap_parse_literal_size(line) {
+      Some(lit_len) => {
+        let raw_msg = match sess.conn.read_exact(lit_len, sess.timeout_ms) {
+          Ok(b) => b
+          Err(e) => {
+            sess.conn.close()
+            return Err(e)
+          }
+        }
+        // Read closing parenthesis line after the literal bytes.
+        let tail = match sess.conn.read_line(sess.timeout_ms) {
+          Ok(l) => l
+          Err(e) => {
+            sess.conn.close()
+            return Err(e)
+          }
+        }
+        let meta = line + " " + tail
+        let fallback_uid = if fetch_idx < take_n { found_uids[fetch_idx] } else { max_uid + 1L }
+        let uid = imap_extract_uid(meta).unwrap_or(fallback_uid)
+        fetch_idx = fetch_idx + 1
+        let (is_seen, is_flagged) = imap_extract_flags(meta)
+        let msg = match parse_rfc5322_message(
+          raw_msg,
+          uid.to_string(),
+          self.config.account_id,
+          mail_core::FolderKind::Inbox,
+          !is_seen,
+          is_flagged,
+        ) {
+          Ok(m) => m
+          Err(e) => {
+            sess.logout_and_close()
+            return Err(e)
+          }
+        }
+        messages.push(msg)
+        if uid > max_uid {
+          max_uid = uid
+        }
+      }
+      None => ()
+    }
+  }
+  sess.logout_and_close()
+  let next_cursor = if max_uid > 0L {
+    Some(mail_core::SyncCursor::ImapUid(max_uid))
+  } else {
+    None
+  }
+  Ok(SyncBatch::{
+    messages,
+    deleted_ids: [],
+    next_cursor,
+    has_more,
+  })
+}
+
+///| Moves an IMAP message into `archive_folder` via `UID MOVE` (falling back to `UID COPY` + `\Deleted` + `EXPUNGE`).
+pub fn ImapSmtpProvider::archive_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  let uid = imap_parse_uid_from_remote(remote_id)?
+  let qarch = imap_quote(self.config.archive_folder)?
+  let sess = imap_connect_and_select(self.config)?
+  let res = match sess.send_cmd("UID MOVE " + uid.to_string() + " " + qarch) {
+    Ok(_) => Ok(())
+    Err(_) => {
+      match sess.send_cmd("UID COPY " + uid.to_string() + " " + qarch) {
+        Ok(_) => ()
+        Err(e) => {
+          sess.logout_and_close()
+          return Err(e)
+        }
+      }
+      match sess.send_cmd("UID STORE " + uid.to_string() + " +FLAGS.SILENT (\\Deleted)") {
+        Ok(_) => ()
+        Err(e) => {
+          sess.logout_and_close()
+          return Err(e)
+        }
+      }
+      match sess.send_cmd("EXPUNGE") {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    }
+  }
+  sess.logout_and_close()
+  res
+}
+
+///| Marks an IMAP message `\Deleted` and runs `EXPUNGE`.
+pub fn ImapSmtpProvider::trash_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  let uid = imap_parse_uid_from_remote(remote_id)?
+  let sess = imap_connect_and_select(self.config)?
+  match sess.send_cmd("UID STORE " + uid.to_string() + " +FLAGS.SILENT (\\Deleted)") {
+    Ok(_) => ()
+    Err(e) => {
+      sess.logout_and_close()
+      return Err(e)
+    }
+  }
+  let res = match sess.send_cmd("EXPUNGE") {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+  sess.logout_and_close()
+  res
+}
+
+///| Updates the `\Seen` flag on an IMAP message via `UID STORE`.
+pub fn ImapSmtpProvider::set_read(
+  self : ImapSmtpProvider,
+  remote_id : String,
+  unread : Bool,
+) -> Result[Unit, ProtoError] {
+  let uid = imap_parse_uid_from_remote(remote_id)?
+  let op = if unread { "-FLAGS.SILENT (\\Seen)" } else { "+FLAGS.SILENT (\\Seen)" }
+  let sess = imap_connect_and_select(self.config)?
+  let res = match sess.send_cmd("UID STORE " + uid.to_string() + " " + op) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+  sess.logout_and_close()
+  res
+}
+
+///| Updates the `\Flagged` flag on an IMAP message via `UID STORE`.
+pub fn ImapSmtpProvider::set_starred(
+  self : ImapSmtpProvider,
+  remote_id : String,
+  starred : Bool,
+) -> Result[Unit, ProtoError] {
+  let uid = imap_parse_uid_from_remote(remote_id)?
+  let op = if starred { "+FLAGS.SILENT (\\Flagged)" } else { "-FLAGS.SILENT (\\Flagged)" }
+  let sess = imap_connect_and_select(self.config)?
+  let res = match sess.send_cmd("UID STORE " + uid.to_string() + " " + op) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+  sess.logout_and_close()
+  res
+}
+
+// ---------------------------------------------------------------------------
+// SMTP submission wire session
+// ---------------------------------------------------------------------------
+
+fn smtp_read_reply(
+  conn : StreamConn,
+  timeout_ms : Int,
+) -> Result[(Int, String), ProtoError] {
+  let lines : Array[String] = []
+  let mut code = 0
+  while true {
+    let line = conn.read_line(timeout_ms)?
+    if line.length() < 3 {
+      return Err(ProtoError::Protocol("malformed SMTP reply: " + line))
+    }
+    let c = match strs::parse_int(line.slice(0, 3), 10) {
+      Ok(v) => v
+      Err(_) => return Err(ProtoError::Protocol("invalid SMTP reply code: " + line))
+    }
+    code = c
+    lines.push(line)
+    if line.length() == 3 || line.code_unit_at(3) == 32 {
+      break
+    }
+    if line.code_unit_at(3) != 45 {
+      return Err(ProtoError::Protocol("malformed SMTP continuation: " + line))
+    }
+  }
+  Ok((code, lines.join("\n")))
+}
+
+fn has_non_ascii(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) >= 128 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn format_mailbox_header(addrs : Array[mail_core::Address]) -> Result[String, ProtoError] {
+  let parts : Array[String] = []
+  for a in addrs {
+    let mb = match email::Mailbox::new(a.name, a.email) {
+      Ok(m) => m
+      Err(e) => return Err(ProtoError::InvalidConfig("invalid address: " + e.to_string()))
+    }
+    parts.push(mb.format())
+  }
+  Ok(parts.join(", "))
+}
+
+fn build_smtp_draft_bytes(
+  from : mail_core::Address,
+  draft : mail_core::DraftPayload,
+  message_id : String,
+) -> Result[Bytes, ProtoError] {
+  check_no_crlf(draft.subject, "Subject")?
+  check_no_crlf(message_id, "Message-ID")?
+  let from_mb = match email::Mailbox::new(from.name, from.email) {
+    Ok(m) => m
+    Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
+  }
+  let to_hdr = format_mailbox_header(draft.to)?
+  let sb = StringBuilder::new()
+  sb.write_string("From: ")
+  sb.write_string(from_mb.format())
+  sb.write_string("\r\n")
+  if to_hdr != "" {
+    sb.write_string("To: ")
+    sb.write_string(to_hdr)
+    sb.write_string("\r\n")
+  }
+  if !draft.cc.is_empty() {
+    let cc_hdr = format_mailbox_header(draft.cc)?
+    sb.write_string("Cc: ")
+    sb.write_string(cc_hdr)
+    sb.write_string("\r\n")
+  }
+  sb.write_string("Subject: ")
+  if has_non_ascii(draft.subject) {
+    sb.write_string(mime::encode_rfc2047_b(draft.subject))
+  } else {
+    sb.write_string(draft.subject)
+  }
+  sb.write_string("\r\n")
+  sb.write_string("Message-ID: ")
+  sb.write_string(message_id)
+  sb.write_string("\r\n")
+  match draft.in_reply_to {
+    Some(parent) =>
+    if parent.trim() != "" {
+      check_no_crlf(parent, "In-Reply-To")?
+      sb.write_string("In-Reply-To: ")
+      sb.write_string(parent.trim())
+      sb.write_string("\r\nReferences: ")
+      sb.write_string(parent.trim())
+      sb.write_string("\r\n")
+    }
+    None => ()
+  }
+  sb.write_string("MIME-Version: 1.0\r\n")
+  sb.write_string("Content-Type: text/plain; charset=\"utf-8\"\r\n")
+  sb.write_string("Content-Transfer-Encoding: 8bit\r\n\r\n")
+  sb.write_string(draft.body_text)
+  Ok(sb.to_string().to_bytes())
+}
+
+///| Submits raw RFC 5322 bytes via SMTP (`EHLO`, `AUTH PLAIN`/`XOAUTH2`, `MAIL FROM`,
+///| `RCPT TO`, `DATA` with RFC 5321 CRLF + dot-stuffing, `QUIT`).
+pub fn ImapSmtpProvider::send_raw_smtp(
+  self : ImapSmtpProvider,
+  from_email : String,
+  recipients : Array[String],
+  raw_rfc5322 : Bytes,
+) -> Result[Unit, ProtoError] {
+  check_no_crlf(from_email, "MAIL FROM")?
+  if recipients.is_empty() {
+    return Err(ProtoError::InvalidConfig("SMTP send requires at least one recipient"))
+  }
+  for rcpt in recipients {
+    check_no_crlf(rcpt, "RCPT TO")?
+  }
+  let timeout_ms = self.config.timeout_ms
+  let conn = if self.config.endpoints.smtp_tls {
+    StreamConn::connect_tls(
+      self.config.endpoints.smtp_host,
+      self.config.endpoints.smtp_port,
+      ["smtp"],
+      timeout_ms,
+      self.config.tls,
+    )?
+  } else {
+    StreamConn::connect_plain(
+      self.config.endpoints.smtp_host,
+      self.config.endpoints.smtp_port,
+      timeout_ms,
+    )?
+  }
+  let (g_code, g_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if g_code != 220 {
+    conn.close()
+    return Err(ProtoError::Protocol("unexpected SMTP greeting: " + g_msg))
+  }
+  match conn.write_string("EHLO offlook.local\r\n", timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  let (ehlo_code, ehlo_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if ehlo_code != 250 {
+    conn.close()
+    return Err(ProtoError::Protocol("SMTP EHLO rejected: " + ehlo_msg))
+  }
+  let auth_cmd = match self.config.auth {
+    ImapSmtpAuth::Password(user, pass) => "AUTH PLAIN " + encode_sasl_plain(user, pass) + "\r\n"
+    ImapSmtpAuth::XOAuth2(user, tok) => "AUTH XOAUTH2 " + encode_sasl_xoauth2(user, tok) + "\r\n"
+  }
+  match conn.write_string(auth_cmd, timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  let (auth_code, auth_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if auth_code != 235 {
+    conn.close()
+    return Err(ProtoError::Auth("SMTP AUTH failed: " + auth_msg))
+  }
+  match conn.write_string("MAIL FROM:<" + from_email.trim() + ">\r\n", timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  let (mf_code, mf_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if mf_code != 250 {
+    conn.close()
+    return Err(ProtoError::Protocol("SMTP MAIL FROM rejected: " + mf_msg))
+  }
+  for rcpt in recipients {
+    match conn.write_string("RCPT TO:<" + rcpt.trim() + ">\r\n", timeout_ms) {
+      Ok(_) => ()
+      Err(e) => {
+        conn.close()
+        return Err(e)
+      }
+    }
+    let (rt_code, rt_msg) = match smtp_read_reply(conn, timeout_ms) {
+      Ok(r) => r
+      Err(e) => {
+        conn.close()
+        return Err(e)
+      }
+    }
+    if rt_code != 250 && rt_code != 251 {
+      conn.close()
+      return Err(ProtoError::Protocol("SMTP RCPT TO rejected: " + rt_msg))
+    }
+  }
+  match conn.write_string("DATA\r\n", timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  let (data_code, data_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if data_code != 354 {
+    conn.close()
+    return Err(ProtoError::Protocol("SMTP DATA rejected: " + data_msg))
+  }
+  let stuffed = smtp_dot_stuff(raw_rfc5322)
+  match conn.write_all(stuffed, timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  let (done_code, done_msg) = match smtp_read_reply(conn, timeout_ms) {
+    Ok(r) => r
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
+  }
+  if done_code != 250 {
+    conn.close()
+    return Err(ProtoError::Protocol("SMTP message rejected: " + done_msg))
+  }
+  let _ = conn.write_string("QUIT\r\n", 1000)
+  let _ = smtp_read_reply(conn, 1000)
+  conn.close()
+  Ok(())
+}
+
+///| Formats and sends a `DraftPayload` over SMTP with strict CRLF and dot-stuffing escaping.
+pub fn ImapSmtpProvider::send_message(
+  self : ImapSmtpProvider,
+  draft : mail_core::DraftPayload,
+) -> Result[SendResult, ProtoError] {
+  let message_id = generate_message_id(draft.draft_id, self.config.account_email)
+  let from = mail_core::Address::new(self.config.account_name, self.config.account_email)
+  let raw_bytes = build_smtp_draft_bytes(from, draft, message_id)?
+  let recipients : Array[String] = []
+  for r in draft.to {
+    recipients.push(r.email)
+  }
+  for r in draft.cc {
+    recipients.push(r.email)
+  }
+  self.send_raw_smtp(self.config.account_email, recipients, raw_bytes)?
+  Ok(SendResult::{ remote_id: draft.draft_id, message_id })
+}

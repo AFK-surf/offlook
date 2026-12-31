@@ -1,0 +1,27 @@
+[package]
+name = "mail_proto"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+json = { std = true }
+rand = { std = true }
+http = { std = true }
+mail_core = { workspace = true }
+email = { workspace = true }
+mime = { workspace = true }
+charset_sniff = { workspace = true }
+encoding = { workspace = true }
+http_client = { workspace = true }
+tls13 = { workspace = true }
+webpki_roots = { workspace = true }
+url = { workspace = true }
+time = { workspace = true }
+base64 = { workspace = true }
+crypto = { workspace = true }
+keyring = { workspace = true }
+tcp = { workspace = true }
+strs = { workspace = true }
+
+[native]
+allow_deps = ["crypto_accel", "keyring", "tcp", "udp"]

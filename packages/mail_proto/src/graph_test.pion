@@ -1,0 +1,357 @@
+///| Real local HTTP server E2E tests for Microsoft Graph Mail API v1.0 client.
+
+import "http"
+import "json"
+import "mail_core"
+
+fn graph_msg1_json(is_read : Bool) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("g-1")),
+    json::field("internetMessageId", json::JsonValue::JStr("<g1@example.org>")),
+    json::field("subject", json::JsonValue::JStr("Quarterly Planning")),
+    json::field("isRead", json::JsonValue::JBool(is_read)),
+    json::field("isDraft", json::JsonValue::JBool(false)),
+    json::field("receivedDateTime", json::JsonValue::JStr("2025-01-01T08:30:00Z")),
+    json::field(
+      "from",
+      json::JsonValue::JObj([
+        json::field(
+          "emailAddress",
+          json::JsonValue::JObj([
+            json::field("name", json::JsonValue::JStr("Maya")),
+            json::field("address", json::JsonValue::JStr("maya@example.org")),
+          ]),
+        ),
+      ]),
+    ),
+    json::field(
+      "toRecipients",
+      json::JsonValue::JArr([
+        json::JsonValue::JObj([
+          json::field(
+            "emailAddress",
+            json::JsonValue::JObj([
+              json::field("name", json::JsonValue::JStr("Lin")),
+              json::field("address", json::JsonValue::JStr("lin@example.com")),
+            ]),
+          ),
+        ]),
+      ]),
+    ),
+    json::field(
+      "body",
+      json::JsonValue::JObj([
+        json::field("contentType", json::JsonValue::JStr("text")),
+        json::field("content", json::JsonValue::JStr("See you at 10:00 UTC.")),
+      ]),
+    ),
+    json::field(
+      "flag",
+      json::JsonValue::JObj([json::field("flagStatus", json::JsonValue::JStr("notFlagged"))]),
+    ),
+  ])
+}
+
+fn graph_msg2_json() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("g-2")),
+    json::field("internetMessageId", json::JsonValue::JStr("<g2@example.org>")),
+    json::field("subject", json::JsonValue::JStr("Re: 发布清单 Release")),
+    json::field("isRead", json::JsonValue::JBool(false)),
+    json::field("isDraft", json::JsonValue::JBool(false)),
+    json::field("sentDateTime", json::JsonValue::JStr("2025-01-01T09:00:00Z")),
+    json::field(
+      "from",
+      json::JsonValue::JObj([
+        json::field(
+          "emailAddress",
+          json::JsonValue::JObj([
+            json::field("name", json::JsonValue::JStr("Alex")),
+            json::field("address", json::JsonValue::JStr("alex@example.net")),
+          ]),
+        ),
+      ]),
+    ),
+    json::field(
+      "body",
+      json::JsonValue::JObj([
+        json::field("contentType", json::JsonValue::JStr("html")),
+        json::field("content", json::JsonValue::JStr("<p>准备就绪，<b>Ready</b>!</p>")),
+      ]),
+    ),
+    json::field("bodyPreview", json::JsonValue::JStr("准备就绪，Ready!")),
+    json::field(
+      "flag",
+      json::JsonValue::JObj([json::field("flagStatus", json::JsonValue::JStr("flagged"))]),
+    ),
+    json::field(
+      "internetMessageHeaders",
+      json::JsonValue::JArr([
+        json::JsonValue::JObj([
+          json::field("name", json::JsonValue::JStr("In-Reply-To")),
+          json::field("value", json::JsonValue::JStr("<g1@example.org>")),
+        ]),
+        json::JsonValue::JObj([
+          json::field("name", json::JsonValue::JStr("References")),
+          json::field("value", json::JsonValue::JStr("<g0@example.org> <g1@example.org>")),
+        ]),
+      ]),
+    ),
+    json::field(
+      "attachments",
+      json::JsonValue::JArr([
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr("gatt-1")),
+          json::field("name", json::JsonValue::JStr("checklist.md")),
+          json::field("contentType", json::JsonValue::JStr("text/markdown")),
+          json::field("size", json::JsonValue::JInt(1024L)),
+          json::field("isInline", json::JsonValue::JBool(false)),
+        ]),
+      ]),
+    ),
+  ])
+}
+
+fn serve_graph_stub(
+  w : World,
+  listener : Int,
+  port : Int,
+  stop : AtomicInt,
+  log_ch : Channel[String],
+) -> Unit {
+  let base = "http://127.0.0.1:" + port.to_string()
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let conn = http::new_conn(fd)
+    match http::conn_read_request_timeout(w, conn, 5000) {
+      Ok(Some(req)) => {
+        let auth = http::header(req, "authorization").unwrap_or("")
+        let resp = if auth != "Bearer graph-tok-1" {
+          stub_http_json(401, "{\"error\":{\"code\":\"InvalidAuthenticationToken\"}}")
+        } else if req.method == "GET" && req.path == "/me/mailFolders/inbox/messages/delta" {
+          let q = http::parse_query(req.query)
+          if q.get("$skiptoken").unwrap_or("") == "page2" {
+            let _ = log_ch.send("DELTA_PAGE2")
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("value", json::JsonValue::JArr([graph_msg2_json()])),
+                  json::field(
+                    "@odata.deltaLink",
+                    json::JsonValue::JStr(
+                      base + "/me/mailFolders/inbox/messages/delta?$deltatoken=dt-200",
+                    ),
+                  ),
+                ]),
+              ),
+            )
+          } else if q.get("$deltatoken").unwrap_or("") == "dt-200" {
+            let _ = log_ch.send("DELTA_INCR")
+            let removed = json::JsonValue::JObj([
+              json::field("id", json::JsonValue::JStr("g-2")),
+              json::field(
+                "@removed",
+                json::JsonValue::JObj([json::field("reason", json::JsonValue::JStr("deleted"))]),
+              ),
+            ])
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("value", json::JsonValue::JArr([graph_msg1_json(true), removed])),
+                  json::field(
+                    "@odata.deltaLink",
+                    json::JsonValue::JStr(
+                      base + "/me/mailFolders/inbox/messages/delta?$deltatoken=dt-201",
+                    ),
+                  ),
+                ]),
+              ),
+            )
+          } else {
+            let _ = log_ch.send("DELTA_PAGE1")
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("value", json::JsonValue::JArr([graph_msg1_json(false)])),
+                  json::field(
+                    "@odata.nextLink",
+                    json::JsonValue::JStr(
+                      base + "/me/mailFolders/inbox/messages/delta?$skiptoken=page2",
+                    ),
+                  ),
+                ]),
+              ),
+            )
+          }
+        } else if req.method == "POST" && req.path == "/me/messages/g-1/move" {
+          let _ = log_ch.send("MOVE:" + req.body)
+          stub_http_json(201, "{\"id\":\"g-1\"}")
+        } else if req.method == "PATCH" && req.path == "/me/messages/g-1" {
+          let _ = log_ch.send("PATCH:" + req.body)
+          stub_http_json(200, "{\"id\":\"g-1\"}")
+        } else if req.method == "POST" && req.path == "/me/sendMail" {
+          let _ = log_ch.send("SENDMAIL:" + req.body)
+          http::HttpResponse::{
+            status: 202,
+            status_text: "Accepted",
+            content_type: "application/json",
+            body: "",
+          }
+        } else {
+          stub_http_json(404, "{\"error\":{\"code\":\"ErrorItemNotFound\"}}")
+        }
+        let _ = http::write_http_response_ka(w, fd, resp, false)
+      }
+      _ => ()
+    }
+    let _ = tcp_close(w, fd)
+  }
+  log_ch.close()
+}
+
+test "microsoft graph delta nextLink pagination, removed items, move/patch, and sendMail e2e" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let log_ch : Channel[String] = Channel::new(32)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_graph_stub(w, listener, port, stop, log_ch)
+    })
+
+    let base_url = "http://127.0.0.1:" + port.to_string()
+    let cfg = GraphConfig::new(
+      "acc-m365",
+      "lin@example.com",
+      "graph-tok-1",
+      account_name="Lin",
+      base_url=base_url,
+    )
+    let provider = MailProvider::Graph(GraphProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // 1. Initial delta automatically follows @odata.nextLink -> gets both pages + @odata.deltaLink
+      let b1 = match provider.sync_delta(None, 50) {
+        Ok(b) => b
+        Err(e) => return Err("graph initial delta failed: " + e.to_string())
+      }
+      check_eq_int(b1.messages.length(), 2, "graph initial 2 msgs across 2 pages")?
+      check_ok(!b1.has_more, "graph reached deltaLink so has_more=false")?
+      let g1 = b1.messages[0]
+      let g2 = b1.messages[1]
+      check_eq_str(g1.id, "g-1", "g1 id")?
+      check_ok(g1.unread, "g1 unread")?
+      check_ok(g1.sent_at_ms > 0L, "g1 RFC3339 timestamp parsed")?
+      check_eq_str(g2.subject, "Re: 发布清单 Release", "g2 CJK subject")?
+      check_ok(g2.starred, "g2 flagged -> starred")?
+      check_eq_str(g2.in_reply_to.unwrap_or(""), "<g1@example.org>", "g2 in_reply_to")?
+      check_eq_int(g2.references.length(), 2, "g2 references count")?
+      check_eq_int(g2.attachments.length(), 1, "g2 attachment count")?
+      check_eq_str(g2.attachments[0].filename, "checklist.md", "g2 attachment filename")?
+      check_ok(g2.body_html.unwrap_or("").contains("准备就绪"), "g2 html body")?
+
+      let expected_delta = base_url + "/me/mailFolders/inbox/messages/delta?$deltatoken=dt-200"
+      check_ok(
+        b1.next_cursor == Some(mail_core::SyncCursor::GraphDelta(expected_delta)),
+        "graph deltaLink saved",
+      )?
+
+      // 2. Second delta using saved deltaLink receives @removed + updated item
+      let b2 = match provider.sync_delta(b1.next_cursor, 50) {
+        Ok(b) => b
+        Err(e) => return Err("graph incremental delta failed: " + e.to_string())
+      }
+      check_eq_int(b2.deleted_ids.length(), 1, "graph removed count")?
+      check_eq_str(b2.deleted_ids[0], "g-2", "graph removed id")?
+      check_eq_int(b2.messages.length(), 1, "graph updated msg count")?
+      check_ok(!b2.messages[0].unread, "g-1 now read")?
+      let expected_delta2 = base_url + "/me/mailFolders/inbox/messages/delta?$deltatoken=dt-201"
+      check_ok(
+        b2.next_cursor == Some(mail_core::SyncCursor::GraphDelta(expected_delta2)),
+        "graph deltaLink advanced to dt-201",
+      )?
+
+      // 3. Move (archive + trash), PATCH (isRead + flag), POST sendMail
+      match provider.archive_message("g-1") {
+        Ok(_) => ()
+        Err(e) => return Err("graph archive failed: " + e.to_string())
+      }
+      match provider.trash_message("g-1") {
+        Ok(_) => ()
+        Err(e) => return Err("graph trash failed: " + e.to_string())
+      }
+      match provider.set_read("g-1", false) {
+        Ok(_) => ()
+        Err(e) => return Err("graph set_read failed: " + e.to_string())
+      }
+      match provider.set_starred("g-1", true) {
+        Ok(_) => ()
+        Err(e) => return Err("graph set_starred failed: " + e.to_string())
+      }
+
+      let draft = mail_core::DraftPayload::{
+        draft_id: "draft-ms-1",
+        account_id: "acc-m365",
+        to: [mail_core::Address::new("Maya", "maya@example.org")],
+        cc: [mail_core::Address::new("Alex", "alex@example.net")],
+        subject: "Re: Quarterly Planning",
+        body_text: "Looks good — ship it!",
+        in_reply_to: Some("<g1@example.org>"),
+      }
+      let sent = match provider.send_message(draft) {
+        Ok(r) => r
+        Err(e) => return Err("graph send_message failed: " + e.to_string())
+      }
+      check_ok(sent.message_id.contains("@example.com>"), "graph sent message_id")?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let logs = drain_channel(log_ch)
+  let mut saw_archive = false
+  let mut saw_trash = false
+  let mut saw_is_read = false
+  let mut saw_flagged = false
+  let mut saw_sendmail = false
+  for entry in logs {
+    if entry.starts_with("MOVE:") && entry.contains("archive") {
+      saw_archive = true
+    }
+    if entry.starts_with("MOVE:") && entry.contains("deleteditems") {
+      saw_trash = true
+    }
+    if entry.starts_with("PATCH:") && entry.contains("\"isRead\":true") {
+      saw_is_read = true
+    }
+    if entry.starts_with("PATCH:") && entry.contains("\"flagStatus\":\"flagged\"") {
+      saw_flagged = true
+    }
+    if entry.starts_with("SENDMAIL:") && entry.contains("maya@example.org") &&
+    entry.contains("alex@example.net") && entry.contains("In-Reply-To") &&
+    entry.contains("<g1@example.org>") {
+      saw_sendmail = true
+    }
+  }
+  expect_test(saw_archive, "graph archive move payload")
+  expect_test(saw_trash, "graph deleteditems move payload")
+  expect_test(saw_is_read, "graph PATCH isRead payload")
+  expect_test(saw_flagged, "graph PATCH flagged payload")
+  expect_test(saw_sendmail, "graph POST sendMail payload with headers")
+}

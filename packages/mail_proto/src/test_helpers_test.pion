@@ -1,0 +1,133 @@
+///| Shared test assertions and cross-platform loopback server helpers for `mail_proto`.
+
+import "http"
+
+fn check_ok(cond : Bool, msg : String) -> Result[Unit, String] {
+  if cond {
+    Ok(())
+  } else {
+    Err("assertion failed: " + msg)
+  }
+}
+
+fn check_eq_str(got : String, want : String, label : String) -> Result[Unit, String] {
+  if got == want {
+    Ok(())
+  } else {
+    Err(label + ": got `" + got + "`, want `" + want + "`")
+  }
+}
+
+fn check_eq_int(got : Int, want : Int, label : String) -> Result[Unit, String] {
+  if got == want {
+    Ok(())
+  } else {
+    Err(label + ": got " + got.to_string() + ", want " + want.to_string())
+  }
+}
+
+fn check_eq_i64(got : Int64, want : Int64, label : String) -> Result[Unit, String] {
+  if got == want {
+    Ok(())
+  } else {
+    Err(label + ": got " + got.to_string() + ", want " + want.to_string())
+  }
+}
+
+fn expect_test(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("assertion failed: " + msg)
+  }
+}
+
+fn unwrap_test_result(res : Result[Unit, String]) -> Unit {
+  match res {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+}
+
+///| Signals a loopback listener accept loop to stop and wakes it cleanly on all platforms.
+fn stub_stop_listener(w : World, port : Int, stop : AtomicInt) -> Unit {
+  stop.store(1)
+  let wake = tcp_connect(w, "127.0.0.1", port)
+  if wake >= 0 {
+    let _ = tcp_close(w, wake)
+  }
+}
+
+///| Writes an entire string over a blocking test socket fd.
+fn stub_write_all(w : World, fd : Int, data : String) -> Bool {
+  let n = data.length()
+  if n == 0 {
+    return true
+  }
+  let mut off = 0
+  while off < n {
+    let slice = if off == 0 { data } else { data.slice(off, n) }
+    let written = tcp_write(w, fd, slice)
+    if written <= 0 {
+      return false
+    }
+    off = off + written
+  }
+  true
+}
+
+///| Stateful line reader over a blocking test socket fd (for IMAP/SMTP wire stubs).
+struct StubLineReader {
+  fd : Int
+  mut buf : String
+}
+
+fn StubLineReader::new(fd : Int) -> StubLineReader {
+  StubLineReader::{ fd, buf: "" }
+}
+
+fn StubLineReader::read_line(self : StubLineReader, w : World) -> Option[String] {
+  while true {
+    let nl = self.buf.index_of("\n")
+    if nl >= 0 {
+      let mut end = nl
+      if end > 0 && self.buf.code_unit_at(end - 1) == 13 {
+        end = end - 1
+      }
+      let line = self.buf.slice(0, end)
+      self.buf = self.buf.slice(nl + 1, self.buf.length())
+      return Some(line)
+    }
+    let chunk = tcp_read(w, self.fd, 4096)
+    if chunk.length() == 0 {
+      if self.buf.length() > 0 {
+        let tail = self.buf
+        self.buf = ""
+        return Some(tail)
+      }
+      return None
+    }
+    self.buf = self.buf + chunk
+  }
+  None
+}
+
+///| Drains all buffered strings sent on a test observation channel.
+fn drain_channel(ch : Channel[String]) -> Array[String] {
+  let out : Array[String] = []
+  while true {
+    match ch.recv() {
+      Some(v) => out.push(v)
+      None => break
+    }
+  }
+  out
+}
+
+///| Builds an HTTP response with custom status and JSON body.
+fn stub_http_json(status : Int, body : String) -> http::HttpResponse {
+  http::HttpResponse::{
+    status,
+    status_text: http::status_text_for(status),
+    content_type: "application/json",
+    body,
+  }
+}
