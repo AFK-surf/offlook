@@ -98,3 +98,9 @@ test "quote boundary check stays fast on deeply nested spans" {
   let res = sanitize_email_html(sb.to_string(), false)
   assert_eq(res.has_collapsed_quote, false)
 }
+
+test "quote lookahead stays linear on 20000 consecutive empty gmail_quote siblings" {
+  let raw = strs::repeat("<p class=\"gmail_quote\"></p>", 20000)
+  let res = sanitize_email_html(raw, false)
+  assert_eq(res.has_collapsed_quote, false)
+}

@@ -46,8 +46,8 @@ struct SanitizeState {
 
 ///| Explicit traversal frame for zero-recursion DOM sanitization.
 enum WalkFrame {
-  /// Process `siblings[idx .. end)` with `(in_quote, ancestor_hidden)`.
-  Range(Array[html::Node], Int, Int, Bool, Bool)
+  /// Process `siblings[idx .. end)` with `(in_quote, ancestor_hidden, no_visible_after)`.
+  Range(Array[html::Node], Int, Int, Bool, Bool, Bool)
   /// Emit closing `</tag>`.
   CloseTag(String)
   /// Pop the top quote StringBuilder and emit `<details class="offlook-quote">` if non-empty.
@@ -89,7 +89,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
   let sb_stack : Array[StringBuilder] = [root_sb]
   let root_children = root.children()
   let stack : Array[WalkFrame] = [
-    WalkFrame::Range(root_children, 0, root_children.length(), false, false),
+    WalkFrame::Range(root_children, 0, root_children.length(), false, false, false),
   ]
 
   while stack.length() > 0 {
@@ -117,12 +117,13 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
           None => ()
         }
       }
-      .Range(siblings, idx, end_idx, in_quote, ancestor_hidden) => {
+      .Range(siblings, idx, end_idx, in_quote, ancestor_hidden, no_visible_after) => {
         if idx >= end_idx {
           continue
         }
         let child = siblings[idx]
         let cur_sb = sb_stack[sb_stack.length() - 1]
+        let mut next_no_visible_after = no_visible_after
 
         // Quote collapsing only triggers outside an existing quote and only when
         // collapsing will not leave the email with zero visible body content.
@@ -133,12 +134,23 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
             } else {
               idx + 1
             }
-            if has_visible_content_outside(
-              state.has_visible_text,
-              siblings,
-              fold_end,
-              end_idx,
-            ) {
+            let visible_outside = if state.has_visible_text {
+              true
+            } else if next_no_visible_after {
+              false
+            } else {
+              let found = has_visible_content_outside(
+                false,
+                siblings,
+                fold_end,
+                end_idx,
+              )
+              if !found {
+                next_no_visible_after = true
+              }
+              found
+            }
+            if visible_outside {
               if fold_end < end_idx {
                 stack.push(
                   WalkFrame::Range(
@@ -147,6 +159,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
                     end_idx,
                     false,
                     ancestor_hidden,
+                    next_no_visible_after,
                   ),
                 )
               }
@@ -159,6 +172,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
                   fold_end,
                   true,
                   ancestor_hidden,
+                  false,
                 ),
               )
               continue
@@ -185,12 +199,23 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
             } else {
               end_idx
             }
-            if has_visible_content_outside(
-              state.has_visible_text,
-              siblings,
-              fold_end,
-              end_idx,
-            ) {
+            let visible_outside = if state.has_visible_text {
+              true
+            } else if next_no_visible_after {
+              false
+            } else {
+              let found = has_visible_content_outside(
+                false,
+                siblings,
+                fold_end,
+                end_idx,
+              )
+              if !found {
+                next_no_visible_after = true
+              }
+              found
+            }
+            if visible_outside {
               if fold_end < end_idx {
                 stack.push(
                   WalkFrame::Range(
@@ -199,6 +224,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
                     end_idx,
                     false,
                     ancestor_hidden,
+                    next_no_visible_after,
                   ),
                 )
               }
@@ -211,6 +237,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
                   fold_end,
                   true,
                   ancestor_hidden,
+                  false,
                 ),
               )
               continue
@@ -227,6 +254,7 @@ pub fn sanitize_html(raw_html : String, options : SanitizeOptions) -> SanitizeRe
               end_idx,
               in_quote,
               ancestor_hidden,
+              next_no_visible_after,
             ),
           )
         }
@@ -370,7 +398,7 @@ fn process_single_node(
       let kids = node.children()
       if kids.length() > 0 {
         stack.push(
-          WalkFrame::Range(kids, 0, kids.length(), in_quote, ancestor_hidden),
+          WalkFrame::Range(kids, 0, kids.length(), in_quote, ancestor_hidden, false),
         )
       }
     }
@@ -414,7 +442,7 @@ fn process_element(
     let kids = node.children()
     if kids.length() > 0 {
       stack.push(
-        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden),
+        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
       )
     }
     return
@@ -426,7 +454,7 @@ fn process_element(
     let kids = node.children()
     if kids.length() > 0 {
       stack.push(
-        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden),
+        WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
       )
     }
     return
@@ -447,7 +475,7 @@ fn process_element(
   let kids = node.children()
   if kids.length() > 0 {
     stack.push(
-      WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden),
+      WalkFrame::Range(kids, 0, kids.length(), in_quote, child_hidden, false),
     )
   }
 }
@@ -908,36 +936,91 @@ fn is_remote_tracking_pixel(
     Some(st) => if style_hides_element(st) { return true }
     None => ()
   }
-  // Extract effective pixel width and height from HTML attributes and inline CSS.
-  let mut w_px : Option[Int] = match raw_width {
-    Some(w) => parse_html_dimension_px(w)
-    None => None
+  // Extract effective width and height classification from HTML attributes and inline CSS.
+  // Relative/non-pixel units (`%`, `em`, `rem`, `pt`, `ex`) count as declared normal dimensions
+  // so e.g. `<img width="100%" height="1">` horizontal dividers are preserved.
+  let mut w_kind = match raw_width {
+    Some(w) => classify_html_dimension(w)
+    None => DimKind::Undeclared
   }
-  let mut h_px : Option[Int] = match raw_height {
-    Some(h) => parse_html_dimension_px(h)
-    None => None
+  let mut h_kind = match raw_height {
+    Some(h) => classify_html_dimension(h)
+    None => DimKind::Undeclared
   }
   match raw_style {
     Some(st) => {
-      let (sw, sh) = extract_style_px_dimensions(st)
+      let (sw, sh) = extract_style_dimensions(st)
       match sw {
-        Some(v) => w_px = Some(v)
-        None => ()
+        .Undeclared => ()
+        v => w_kind = v
       }
       match sh {
-        Some(v) => h_px = Some(v)
-        None => ()
+        .Undeclared => ()
+        v => h_kind = v
       }
     }
     None => ()
   }
   // Conjunction rule: both dimensions <= 1px, OR one <= 1px while the other is undeclared.
-  // Preserves legitimate horizontal dividers like `width="600" height="1"`.
-  match (w_px, h_px) {
-    (Some(w), Some(h)) => w <= 1 && h <= 1
-    (Some(w), None) => w <= 1
-    (None, Some(h)) => h <= 1
-    (None, None) => false
+  // Preserves legitimate horizontal dividers like `width="600" height="1"` or `width="100%" height="1"`.
+  match (w_kind, h_kind) {
+    (.TinyPx, .TinyPx) => true
+    (.TinyPx, .Undeclared) => true
+    (.Undeclared, .TinyPx) => true
+    _ => false
+  }
+}
+
+///| Classification of a declared width/height dimension for tracker-pixel heuristics.
+enum DimKind {
+  Undeclared
+  TinyPx
+  Normal
+}
+
+///| Classify an HTML `width`/`height` attribute:
+///| - `%`, `em`, `ex`, `pt`, `rem`, `vw`, `vh` -> `Normal` (declared, non-1px)
+///| - numeric px value <= 1 -> `TinyPx`; > 1 -> `Normal`
+fn classify_html_dimension(raw : String) -> DimKind {
+  let s = strs::to_ascii_lower(strs::trim_space(raw))
+  let n = s.length()
+  if n == 0 {
+    return DimKind::Undeclared
+  }
+  if s.ends_with("%") ||
+  s.ends_with("em") ||
+  s.ends_with("ex") ||
+  s.ends_with("pt") ||
+  s.ends_with("rem") ||
+  s.ends_with("vw") ||
+  s.ends_with("vh") {
+    return DimKind::Normal
+  }
+  match parse_html_dimension_px(s) {
+    Some(v) => if v <= 1 { DimKind::TinyPx } else { DimKind::Normal }
+    None => DimKind::Undeclared
+  }
+}
+
+///| Classify a CSS length value for tracker heuristics.
+fn classify_css_dimension(raw : String) -> DimKind {
+  let s = strip_css_important(strs::to_ascii_lower(strs::trim_space(raw)))
+  let n = s.length()
+  if n == 0 {
+    return DimKind::Undeclared
+  }
+  if s.ends_with("%") ||
+  s.ends_with("em") ||
+  s.ends_with("ex") ||
+  s.ends_with("pt") ||
+  s.ends_with("rem") ||
+  s.ends_with("vw") ||
+  s.ends_with("vh") {
+    return DimKind::Normal
+  }
+  match parse_css_dimension_px(s) {
+    Some(v) => if v <= 1 { DimKind::TinyPx } else { DimKind::Normal }
+    None => DimKind::Undeclared
   }
 }
 
@@ -1027,24 +1110,24 @@ fn parse_css_dimension_px(raw : String) -> Option[Int] {
   parse_html_dimension_px(num_str)
 }
 
-///| Extract `(width_px, height_px)` from inline CSS `width`/`max-width`/`height`/`max-height`.
-fn extract_style_px_dimensions(raw_style : String) -> (Option[Int], Option[Int]) {
+///| Extract `(width_kind, height_kind)` from inline CSS `width`/`max-width`/`height`/`max-height`.
+fn extract_style_dimensions(raw_style : String) -> (DimKind, DimKind) {
   let decls = split_css_declarations(raw_style)
-  let mut w : Option[Int] = None
-  let mut h : Option[Int] = None
+  let mut w = DimKind::Undeclared
+  let mut h = DimKind::Undeclared
   let mut i = 0
   while i < decls.length() {
     let (prop, css_val) = decls[i]
     let p = strs::to_ascii_lower(strs::trim_space(prop))
     if p == "width" || p == "max-width" {
-      match parse_css_dimension_px(css_val) {
-        Some(v) => w = Some(v)
-        None => ()
+      match classify_css_dimension(css_val) {
+        .Undeclared => ()
+        v => w = v
       }
     } else if p == "height" || p == "max-height" {
-      match parse_css_dimension_px(css_val) {
-        Some(v) => h = Some(v)
-        None => ()
+      match classify_css_dimension(css_val) {
+        .Undeclared => ()
+        v => h = v
       }
     }
     i = i + 1
@@ -1128,13 +1211,45 @@ fn url_looks_like_beacon(cleaned_src : String) -> Bool {
   strs::index_of_from(lower, "google-analytics.com/collect", 0) >= 0
 }
 
+///| Return true if `raw` is an explicit opaque CSS color (not `transparent`, `none`, `inherit`,
+///| `initial`, `unset`, or CSS background position/repeat keywords).
+fn is_opaque_css_color(raw : String) -> Bool {
+  let v = strip_css_important(strs::to_ascii_lower(strs::trim_space(raw)))
+  if v.length() == 0 ||
+  v == "transparent" ||
+  v == "none" ||
+  v == "inherit" ||
+  v == "initial" ||
+  v == "unset" ||
+  v == "revert" ||
+  v == "currentcolor" ||
+  v == "auto" ||
+  v == "center" ||
+  v == "left" ||
+  v == "right" ||
+  v == "top" ||
+  v == "bottom" ||
+  v == "repeat" ||
+  v == "no-repeat" ||
+  v == "cover" ||
+  v == "contain" ||
+  v == "fixed" ||
+  v == "scroll" {
+    return false
+  }
+  is_safe_css_color(v)
+}
+
 ///| Sanitize an inline `style` attribute by whitelisting safe visual properties,
-///| stripping all `url(...)`/escape/script constructs, and applying dark-mode readability rules
-///| (strip bare `color` when no paired `background-color` is present on the same element).
+///| stripping all `url(...)`/escape/script constructs, and applying dark-mode readability rules:
+///| in `dark_mode`, `color` and opaque `background-color` are kept ONLY when paired on the
+///| same element (e.g. a CTA button); standalone `color` or standalone `background-color`
+///| (such as card `<td bgcolor="#ffffff">` or bare `color:#000`) are stripped.
 fn sanitize_inline_style(raw_style : String, state : SanitizeState) -> String {
   let decls = split_css_declarations(raw_style)
   let kept : Array[(String, String)] = []
-  let mut has_bg_color = false
+  let mut has_fg_color = false
+  let mut has_opaque_bg = false
 
   let mut i = 0
   while i < decls.length() {
@@ -1160,29 +1275,40 @@ fn sanitize_inline_style(raw_style : String, state : SanitizeState) -> String {
       i = i + 1
       continue
     }
-    // Map safe solid-color `background: #...` to `background-color` so paired CTA buttons work.
-    if prop == "background" && is_safe_css_color(css_val) {
-      has_bg_color = true
-      kept.push(("background-color", css_val))
+    // Map safe opaque solid-color `background: #...` to `background-color` (never `none`/`center`/`transparent`).
+    if prop == "background" {
+      if is_opaque_css_color(css_val) {
+        has_opaque_bg = true
+        kept.push(("background-color", css_val))
+      }
       i = i + 1
       continue
     }
     if is_allowed_css_property(prop) {
       if prop == "background-color" {
-        has_bg_color = true
+        if is_opaque_css_color(css_val) {
+          has_opaque_bg = true
+        }
+      } else if prop == "color" {
+        if is_opaque_css_color(css_val) {
+          has_fg_color = true
+        }
       }
       kept.push((prop, css_val))
     }
     i = i + 1
   }
 
+  let has_paired_colors = has_fg_color && has_opaque_bg
   let sb = StringBuilder::new()
   let mut j = 0
   while j < kept.length() {
     let (prop, css_val) = kept[j]
-    // Dark mode readability rule: strip bare `color` when no paired `background-color` exists
-    // on the same element so dark text inherits the dark-theme foreground `#EAECEF`.
-    if state.options.dark_mode && prop == "color" && !has_bg_color {
+    // Dark mode readability rule: foreground `color` and opaque `background-color` must appear
+    // as a pair on the same element; otherwise strip both so cards and text inherit dark surface/ink.
+    if state.options.dark_mode &&
+    (prop == "color" || prop == "background-color") &&
+    !has_paired_colors {
       j = j + 1
       continue
     }

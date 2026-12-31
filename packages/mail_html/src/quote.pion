@@ -119,33 +119,40 @@ pub fn is_quote_boundary_text(text : String) -> Bool {
 }
 
 ///| Iteratively collect up to `limit` bytes of descendant text content without allocating
-///| the entire subtree string. Returns `None` immediately if text exceeds `limit` bytes.
+///| the entire subtree string. Enforces a 256-node visit budget and returns `None` immediately
+///| if either text length or node budget is exceeded.
 fn collect_bounded_text(node : html::Node, limit : Int) -> Option[String] {
   let sb = StringBuilder::with_capacity(64)
   let stack : Array[html::Node] = [node]
   let mut total = 0
+  let mut visited = 0
   while stack.length() > 0 {
     let cur = stack.pop()
     match cur {
       None => break
-      Some(n) =>
-      if n.is_text() {
-        match n.text() {
-          Some(t) => {
-            total = total + t.length()
-            if total > limit {
-              return None
-            }
-            sb.write_string(t)
-          }
-          None => ()
+      Some(n) => {
+        visited = visited + 1
+        if visited > 256 {
+          return None
         }
-      } else if n.is_element() || n.is_document() {
-        let children = n.children()
-        let mut i = children.length() - 1
-        while i >= 0 {
-          stack.push(children[i])
-          i = i - 1
+        if n.is_text() {
+          match n.text() {
+            Some(t) => {
+              total = total + t.length()
+              if total > limit {
+                return None
+              }
+              sb.write_string(t)
+            }
+            None => ()
+          }
+        } else if n.is_element() || n.is_document() {
+          let children = n.children()
+          let mut i = children.length() - 1
+          while i >= 0 {
+            stack.push(children[i])
+            i = i - 1
+          }
         }
       }
     }

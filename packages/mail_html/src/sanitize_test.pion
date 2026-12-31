@@ -65,7 +65,22 @@ test "sanitize strips XSS vectors with zero residue" {
   assert_eq(res.blocked_remote_images, 2)
 }
 
-test "sanitize handles 60000 nested divs without stack overflow" {
+test "sanitize handles 500 nested divs iteratively and 60000 nested divs without stack overflow" {
+  let sb500 = StringBuilder::with_capacity(6000)
+  let mut a = 0
+  while a < 500 {
+    sb500.write_string("<div>")
+    a = a + 1
+  }
+  sb500.write_string("deep")
+  let mut b = 0
+  while b < 500 {
+    sb500.write_string("</div>")
+    b = b + 1
+  }
+  let res500 = sanitize_email_html(sb500.to_string(), false)
+  assert_eq(strs::index_of_from(res500.html, "deep", 0) >= 0, true)
+
   let sb = StringBuilder::with_capacity(660000)
   let mut i = 0
   while i < 60000 {
@@ -122,11 +137,12 @@ test "sanitize strips 1x1, hidden, ancestor-hidden, and 1x trackers while preser
   "<div style=\"display:none\"><img src=\"https://track.example.com/nested.jpg\" width=\"100\" height=\"100\"></div>" +
   "<img src=\"https://cdn.example.com/emoji.png\" style=\"width:1em;height:1em\" alt=\"smile\">" +
   "<img src=\"https://cdn.example.com/divider.png\" width=\"600\" height=\"1\" alt=\"divider\">" +
+  "<img src=\"https://cdn.example.com/hr.png\" width=\"100%\" height=\"1\" alt=\"hr\">" +
   "<img src=\"https://cdn.example.com/hero.jpg\" alt=\"Hero\" width=\"600\" height=\"300\">"
 
   let blocked = sanitize_email_html(raw, false)
   assert_eq(blocked.stripped_tracker_count, 8)
-  assert_eq(blocked.blocked_remote_images, 3)
+  assert_eq(blocked.blocked_remote_images, 4)
   assert_eq(strs::index_of_from(blocked.html, "track.example.com", 0), -1)
   assert_eq(strs::index_of_from(blocked.html, "/track/open", 0), -1)
   assert_eq(
@@ -150,6 +166,10 @@ test "sanitize strips 1x1, hidden, ancestor-hidden, and 1x trackers while preser
   )
   assert_eq(
     strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/divider.png\"", 0) >= 0,
+    true,
+  )
+  assert_eq(
+    strs::index_of_from(allowed.html, "src=\"https://cdn.example.com/hr.png\"", 0) >= 0,
     true,
   )
   assert_eq(
@@ -219,4 +239,35 @@ test "sanitize maps legacy bgcolor and font color, and strips bare dark-mode col
   // Paired background-color + color on CTA button is preserved!
   assert_eq(strs::index_of_from(dark.html, "background-color: #2563EB", 0) >= 0, true)
   assert_eq(strs::index_of_from(dark.html, "color: #FFFFFF", 0) >= 0, true)
+}
+
+test "sanitize dark mode strips standalone white card bgcolor and transparent-bg black text while keeping paired CTA" {
+  let card = "<table><tr><td bgcolor=\"#ffffff\"><p style=\"color:#333333\">Order shipped</p></td></tr></table>" +
+  "<span style=\"color:rgb(0,0,0);background-color:transparent\">Google Docs text</span>" +
+  "<div style=\"background:none;color:#111\">No bg</div>" +
+  "<table><tr><td bgcolor=\"#2563EB\" style=\"color:#FFFFFF\">Track Package</td></tr></table>"
+
+  let dark = sanitize_html(
+    card,
+    SanitizeOptions::{
+      allow_remote_images: false,
+      collapse_quotes: true,
+      dark_mode: true,
+    },
+  )
+  // Standalone white card background and standalone dark text are both stripped.
+  assert_eq(strs::index_of_from(dark.html, "background-color: #ffffff", 0), -1)
+  assert_eq(strs::index_of_from(dark.html, "#333333", 0), -1)
+  // `background-color: transparent` does not count as opaque background; black text stripped.
+  assert_eq(strs::index_of_from(dark.html, "rgb(0,0,0)", 0), -1)
+  assert_eq(strs::index_of_from(dark.html, "transparent", 0), -1)
+  // `background: none` is never rewritten into `background-color: none`.
+  assert_eq(strs::index_of_from(dark.html, "background-color: none", 0), -1)
+  assert_eq(strs::index_of_from(dark.html, "#111", 0), -1)
+  // Paired CTA button keeps both colors.
+  assert_eq(strs::index_of_from(dark.html, "background-color: #2563EB", 0) >= 0, true)
+  assert_eq(strs::index_of_from(dark.html, "color: #FFFFFF", 0) >= 0, true)
+  // All text remains intact.
+  assert_eq(strs::index_of_from(dark.html, "Order shipped", 0) >= 0, true)
+  assert_eq(strs::index_of_from(dark.html, "Google Docs text", 0) >= 0, true)
 }

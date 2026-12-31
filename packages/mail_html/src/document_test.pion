@@ -87,3 +87,9 @@ test "render_plain_text handles 500 URLs on one line in linear time" {
   let doc = render_plain_text(sb.to_string(), .Light)
   assert_eq(strs::count(doc.html, "data-offlook-href="), 500)
 }
+
+test "render_plain_text handles 20000 invalid mailto tokens in linear time" {
+  let line = strs::repeat("mailto:abc ", 20000)
+  let doc = render_plain_text(line, .Light)
+  assert_eq(strs::index_of_from(doc.html, "<a ", 0), -1)
+}

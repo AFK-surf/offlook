@@ -384,14 +384,23 @@ fn write_autolinked_plain_line(sb : StringBuilder, line : String) -> Unit {
       }
     }
 
-    // Reject bare `mailto:` (must contain a non-empty `local@domain`) and bare `http(s)://`.
+    // Reject bare `mailto:` (must contain a non-empty `local@domain` within `[addr_start, end)`)
+    // and bare `http(s)://`. Bounded byte scan guarantees O(N) even on 20,000 invalid `mailto:` tokens.
     let valid = if !is_external {
       let addr_start = best + 7
       if end <= addr_start + 2 {
         false
       } else {
-        let at_idx = strs::index_of_from(line, "@", addr_start)
-        at_idx > addr_start && at_idx + 1 < end
+        let mut found_at = false
+        let mut k = addr_start + 1
+        while k + 1 < end {
+          if line.code_unit_at(k) == 64 {
+            found_at = true
+            break
+          }
+          k = k + 1
+        }
+        found_at
       }
     } else {
       end > best + min_payload_offset
