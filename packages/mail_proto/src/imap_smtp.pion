@@ -1265,3 +1265,85 @@ pub fn ImapSmtpProvider::send_message(
   self.send_raw_smtp(self.config.account_email, recipients, raw_bytes)?
   Ok(SendResult::{ remote_id: draft.draft_id, message_id })
 }
+
+///| Verifies IMAP credentials and mailbox access via real `LOGIN` + `SELECT INBOX` + `LOGOUT`.
+pub fn ImapSmtpProvider::verify_connection(self : ImapSmtpProvider) -> Result[Unit, ProtoError] {
+  let sess = imap_connect_and_select(self.config)?
+  sess.logout_and_close()
+  Ok(())
+}
+
+///| Fetches an attachment on demand via `UID FETCH <uid> (UID BODY.PEEK[])` and RFC 5322 MIME extraction.
+pub fn ImapSmtpProvider::fetch_attachment(
+  self : ImapSmtpProvider,
+  remote_msg_id : String,
+  attachment_id : String,
+) -> Result[Bytes, ProtoError] {
+  let (expected_uv, uid) = parse_imap_message_id(remote_msg_id)?
+  let sess = imap_connect_and_select(self.config)?
+  match ImapSmtpProvider::imap_verify_uidvalidity(sess, expected_uv) {
+    Ok(_) => ()
+    Err(e) => {
+      sess.logout_and_close()
+      return Err(e)
+    }
+  }
+  let tag = sess.next_tag()
+  match sess.conn.write_string(tag + " UID FETCH " + uid.to_string() + " (UID BODY.PEEK[])\r\n", sess.timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      sess.conn.close()
+      return Err(e)
+    }
+  }
+  let ok_prefix = tag + " OK"
+  let no_prefix = tag + " NO"
+  let bad_prefix = tag + " BAD"
+  let mut raw_msg : Option[Bytes] = None
+  while true {
+    let line = match sess.conn.read_line(sess.timeout_ms) {
+      Ok(l) => l
+      Err(e) => {
+        sess.conn.close()
+        return Err(e)
+      }
+    }
+    if line.starts_with(ok_prefix) {
+      break
+    }
+    if line.starts_with(no_prefix) || line.starts_with(bad_prefix) {
+      sess.logout_and_close()
+      return Err(ProtoError::Protocol("IMAP UID FETCH attachment failed: " + line))
+    }
+    match imap_parse_literal_size(line) {
+      Some(lit_len) => {
+        let max_lit = if self.config.max_literal_bytes > 0 && self.config.max_literal_bytes <= MAX_LITERAL_BYTES {
+          self.config.max_literal_bytes
+        } else {
+          MAX_LITERAL_BYTES
+        }
+        if lit_len > max_lit {
+          let _ = sess.conn.discard_exact(lit_len, sess.timeout_ms)
+          let _ = sess.conn.read_line(sess.timeout_ms)
+          sess.logout_and_close()
+          return Err(ProtoError::Protocol("IMAP message exceeds max_literal_bytes"))
+        }
+        let body_bytes = match sess.conn.read_exact(lit_len, sess.timeout_ms) {
+          Ok(b) => b
+          Err(e) => {
+            sess.conn.close()
+            return Err(e)
+          }
+        }
+        let _ = sess.conn.read_line(sess.timeout_ms)
+        raw_msg = Some(body_bytes)
+      }
+      None => ()
+    }
+  }
+  sess.logout_and_close()
+  match raw_msg {
+    Some(raw) => extract_rfc5322_attachment_bytes(raw, remote_msg_id, attachment_id)
+    None => Err(ProtoError::NotFound("IMAP message not found: " + remote_msg_id))
+  }
+}

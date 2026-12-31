@@ -207,8 +207,29 @@ test "AttachmentCache refuses symlink traversal on get, exists, and put" {
           panic("expected put to refuse symlinked account dir")
         }
       }
+      match cache.delete_account("acc-dirlink") {
+        Err(StoreError::Io(_)) => ()
+        _ => {
+          cleanup_temp_dir(dir)
+          cleanup_temp_dir(outside_dir)
+          panic("expected delete_account to refuse symlinked account dir")
+        }
+      }
+      // Verify outside_file was NOT deleted.
+      match fs_ops::read_under_nofollow(outside_dir, "secret.txt") {
+        Ok(ur) => assert(ur.data.as_view().to_string() == "outside-secret")
+        Err(_) => panic("outside_file should still exist after refused delete_account")
+      }
     }
     Err(_) => ()
+  }
+  match cache.delete_account("../x") {
+    Err(StoreError::InvalidInput(_)) => ()
+    _ => {
+      cleanup_temp_dir(dir)
+      cleanup_temp_dir(outside_dir)
+      panic("expected delete_account('../x') to return InvalidInput")
+    }
   }
   cleanup_temp_dir(dir)
   cleanup_temp_dir(outside_dir)

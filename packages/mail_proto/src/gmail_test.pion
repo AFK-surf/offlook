@@ -448,6 +448,8 @@ test "gmail rest multi-page list & history sync, 404 full_reset, remote_id valid
         subject: "Re: 项目进展 / Progress",
         body_text: "Confirmed — 邮件协议层已经端到端打通。",
         in_reply_to: Some("<m1@example.org>"),
+        references: [],
+        ical_reply: None,
       }
       let send_res = match provider.send_message(draft) {
         Ok(r) => r

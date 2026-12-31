@@ -1,0 +1,152 @@
+///| System notification, dock/taskbar badge, and external URL safety bridge for Offlook.
+///| Production uses Invar's native `hostapi::notice_*` / `set_badge` / `open_url`;
+///| E2E tests inject `MockNotifier` to assert exact notification counts, tags, cancellations, and opens.
+
+import "hostapi"
+import "strs"
+
+///| Recorded notification payload for deterministic E2E assertions.
+#derive(Eq)
+pub struct ShownNotice {
+  pub channel : String
+  pub tag : String
+  pub title : String
+  pub body : String
+  pub opens : String
+  pub silent : Bool
+}
+
+///| Strictly permits only `http://`, `https://`, and `mailto:` external links.
+///| Rejects `javascript:`, `file:`, `data:`, `blob:`, control characters, and empty strings.
+pub fn is_allowed_external_url(raw : String) -> Bool {
+  let s = raw.trim()
+  if s == "" || s.length() > 4096 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 32 || c == 127 {
+      return false
+    }
+    i = i + 1
+  }
+  let lower = strs::to_ascii_lower(s)
+  if lower.starts_with("https://") && s.length() > 8 {
+    return true
+  }
+  if lower.starts_with("http://") && s.length() > 7 {
+    return true
+  }
+  if lower.starts_with("mailto:") && s.length() > 7 && s.contains("@") {
+    return true
+  }
+  false
+}
+
+///| Pure Send-clean notification queue owned by `AppBackend` (works identically in background
+///| worker threads, which relay queued notices to the render thread, and in deterministic E2E tests).
+pub struct NoticeSink {
+  pub shown : Array[ShownNotice]
+  pub cancelled : Array[String]
+  pub opened_urls : Array[String]
+  pub mut badge : Int
+  pub mut pending_opened : String
+}
+
+pub fn NoticeSink::new() -> NoticeSink {
+  NoticeSink::{
+    shown: [],
+    cancelled: [],
+    opened_urls: [],
+    badge: 0,
+    pending_opened: "",
+  }
+}
+
+///| Simulates the user clicking an OS notification that carries `opens = thread_id`.
+pub fn NoticeSink::simulate_open(self : NoticeSink, thread_id : String) -> Unit {
+  self.pending_opened = thread_id
+}
+
+pub fn NoticeSink::show_notice(
+  self : NoticeSink,
+  tag : String,
+  title : String,
+  body : String,
+  opens : String,
+  silent~ : Bool = false,
+) -> Unit {
+  self.shown.push(ShownNotice::{
+    channel: "Offlook",
+    tag,
+    title,
+    body,
+    opens,
+    silent,
+  })
+}
+
+pub fn NoticeSink::cancel_notice(self : NoticeSink, tag : String) -> Unit {
+  if tag.trim() == "" {
+    return
+  }
+  self.cancelled.push(tag)
+}
+
+pub fn NoticeSink::poll_opened(self : NoticeSink) -> String {
+  let s = self.pending_opened
+  self.pending_opened = ""
+  s
+}
+
+pub fn NoticeSink::set_badge(self : NoticeSink, unread : Int) -> Unit {
+  self.badge = if unread < 0 { 0 } else { unread }
+}
+
+pub fn NoticeSink::open_external_url(self : NoticeSink, raw_url : String) -> Bool {
+  if !is_allowed_external_url(raw_url) {
+    return false
+  }
+  self.opened_urls.push(raw_url.trim())
+  true
+}
+
+///| Render-thread native `hostapi` notification and URL dispatcher.
+pub fn host_show_notice(
+  tag : String,
+  title : String,
+  body : String,
+  opens : String,
+  silent~ : Bool = false,
+) -> Unit {
+  hostapi::notice_show(
+    channel="Offlook",
+    tag=tag,
+    title=title,
+    body=body,
+    opens=opens,
+    silent=silent,
+  )
+}
+
+pub fn host_cancel_notice(tag : String) -> Unit {
+  if tag.trim() != "" {
+    hostapi::notice_cancel(tag)
+  }
+}
+
+pub fn host_poll_opened() -> String {
+  hostapi::notice_opened()
+}
+
+pub fn host_set_badge(unread : Int) -> Unit {
+  hostapi::set_badge(if unread < 0 { 0 } else { unread })
+}
+
+pub fn host_open_external_url(raw_url : String) -> Bool {
+  if !is_allowed_external_url(raw_url) {
+    return false
+  }
+  hostapi::open_url(raw_url.trim())
+}

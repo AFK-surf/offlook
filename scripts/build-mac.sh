@@ -7,16 +7,16 @@ cd "$root"
 
 mkdir -p out/Release out/build
 PIONC="${PIONC:-pionc}"
-"$PIONC" build --release cmd/mail_app -o out/Release/Mail
-echo "build-mac.sh: out/Release/Mail"
+"$PIONC" build --release cmd/mail_app -o out/Release/Offlook
+echo "build-mac.sh: out/Release/Offlook"
 
 ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/cmd/mail_app/pion.toml" | head -n 1)
 ver="${ver:-0.1.0}"
-app="$root/out/build/Mail.app"
+app="$root/out/build/Offlook.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$root/out/Release/Mail" "$app/Contents/MacOS/Mail"
-chmod 755 "$app/Contents/MacOS/Mail"
+cp "$root/out/Release/Offlook" "$app/Contents/MacOS/Offlook"
+chmod 755 "$app/Contents/MacOS/Offlook"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,10 +24,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>Mail</string>
-  <key>CFBundleIdentifier</key><string>surf.afk.Mail</string>
+  <key>CFBundleDisplayName</key><string>Offlook</string>
+  <key>CFBundleExecutable</key><string>Offlook</string>
+  <key>CFBundleIdentifier</key><string>surf.afk.offlook</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Mail</string>
+  <key>CFBundleName</key><string>Offlook</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${ver}</string>
   <key>CFBundleVersion</key><string>${ver}</string>
@@ -38,8 +39,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "$app"
-rm -f "$root/out/build/Mail-mac.zip"
-python3 - "$app" "$root/out/build/Mail-mac.zip" <<'PY'
+rm -f "$root/out/build/Offlook-mac.zip"
+python3 - "$app" "$root/out/build/Offlook-mac.zip" <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -58,4 +59,4 @@ with zipfile.ZipFile(sys.argv[2], "w") as archive:
                 entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
                 archive.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED)
 PY
-echo "build-mac.sh: out/build/Mail.app, out/build/Mail-mac.zip ($(wc -c < "$root/out/build/Mail-mac.zip") bytes)"
+echo "build-mac.sh: out/build/Offlook.app, out/build/Offlook-mac.zip ($(wc -c < "$root/out/build/Offlook-mac.zip") bytes)"

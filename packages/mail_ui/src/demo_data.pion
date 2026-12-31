@@ -52,6 +52,7 @@ pub fn demo_mailbox() -> DemoMailbox {
       provider: .Gmail,
       cursor: Some(.GmailHistory("10482")),
       status: .Idle,
+      muted: false,
     },
     mail_core::Account::{
       id: "acct-outlook",
@@ -60,6 +61,7 @@ pub fn demo_mailbox() -> DemoMailbox {
       provider: .Outlook,
       cursor: Some(.GraphDelta("delta-92")),
       status: .Idle,
+      muted: false,
     },
   ]
 
@@ -82,6 +84,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "review-2",
@@ -101,6 +105,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "review-3",
@@ -120,6 +126,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "invite-1",
@@ -144,6 +152,7 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "text/calendar",
           size_bytes: 2048L,
           inline: false,
+          content_id: None,
         },
         mail_core::Attachment::{
           id: "att-checkout-notes",
@@ -151,6 +160,7 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/pdf",
           size_bytes: 184320L,
           inline: false,
+          content_id: None,
         },
       ],
       invite: Some(mail_core::CalendarInvite::{
@@ -162,6 +172,8 @@ pub fn demo_mailbox() -> DemoMailbox {
         organizer: priya,
         status: .NeedsAction,
       }),
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "news-1",
@@ -181,6 +193,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "logo-1",
@@ -200,6 +214,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "logo-2",
@@ -224,6 +240,7 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/zip",
           size_bytes: 4404019L,
           inline: false,
+          content_id: None,
         },
         mail_core::Attachment::{
           id: "att-brand-pdf",
@@ -231,9 +248,12 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/pdf",
           size_bytes: 1153433L,
           inline: false,
+          content_id: None,
         },
       ],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "hike-1",
@@ -253,6 +273,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "inv12-1",
@@ -277,9 +299,12 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/pdf",
           size_bytes: 88064L,
           inline: false,
+          content_id: None,
         },
       ],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "contract-1",
@@ -304,9 +329,12 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
           size_bytes: 319488L,
           inline: false,
+          content_id: None,
         },
       ],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "lunch-1",
@@ -326,6 +354,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "trip-1",
@@ -345,6 +375,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "tokens-1",
@@ -364,6 +396,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "photos-1",
@@ -383,6 +417,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "inv11-1",
@@ -407,9 +443,12 @@ pub fn demo_mailbox() -> DemoMailbox {
           content_type: "application/pdf",
           size_bytes: 87040L,
           inline: false,
+          content_id: None,
         },
       ],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
     mail_core::Message::{
       id: "sent1-1",
@@ -429,6 +468,8 @@ pub fn demo_mailbox() -> DemoMailbox {
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     },
   ]
 
@@ -1166,6 +1207,8 @@ pub fn build_demo_state(
           starred: false,
           attachments: [],
           invite: None,
+          ical_raw: None,
+          is_bulk: false,
         }
         let updated : Array[mail_core::Message] = []
         for m in messages_ref.v {
@@ -1275,10 +1318,10 @@ pub fn build_demo_state(
           _ => ()
         }
       }
-      .RespondInvite(msg_id, uid, status) => {
+      .RespondInvite(aid, msg_id, uid, status) => {
         let updated : Array[mail_core::Message] = []
         for m in messages_ref.v {
-          if m.id == msg_id {
+          if m.account_id == aid && m.id == msg_id {
             match m.invite {
               Some(inv) if inv.uid == uid => {
                 updated.push(mail_core::Message::{ ..m, invite: Some(mail_core::CalendarInvite::{ ..inv, status }) })
@@ -1300,6 +1343,18 @@ pub fn build_demo_state(
         if toast_text != "" {
           emit(.Toast(toast_text))
         }
+      }
+      .SetAccountMuted(aid, muted) => {
+        let updated : Array[mail_core::Account] = []
+        for a in accounts_ref.v {
+          if a.id == aid {
+            updated.push(mail_core::Account::{ ..a, muted })
+          } else {
+            updated.push(a)
+          }
+        }
+        accounts_ref.v = updated
+        emit(.SnapshotUpdated(make_snap()))
       }
     }
   })

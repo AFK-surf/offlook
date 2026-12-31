@@ -461,6 +461,7 @@ test "Single-account view hides provider badges and multi-account same provider 
       display_name: "Alex Work",
       status: .Idle,
       cursor: None,
+      muted: false,
     },
     mail_core::Account::{
       id: "g2",
@@ -469,6 +470,7 @@ test "Single-account view hides provider badges and multi-account same provider 
       display_name: "Alex Home",
       status: .Idle,
       cursor: None,
+      muted: false,
     },
     mail_core::Account::{
       id: "o1",
@@ -477,6 +479,7 @@ test "Single-account view hides provider badges and multi-account same provider 
       display_name: "Alex Org",
       status: .Idle,
       cursor: None,
+      muted: false,
     },
   ]
   if account_badge_label(two_gmail_accts, "g1") != "alex.work" {
@@ -544,7 +547,9 @@ test "Account binding async state machine: IMAP form -> Connecting -> Failed -> 
   state.add_dialog.close()
   step_frames(t)
   state.open_manage_accounts()
-  step_frames(t)
+  for _ in 0..<40 {
+    t.frame()
+  }
   assert_contains_text(t, "管理账号")
   t.tap_text("移除")
   step_frames(t)
@@ -626,7 +631,7 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
     theme_mode=ThemeMode::Light,
     observer=fn(c) {
       match c {
-        .RespondInvite(_, _, st) => rsvp_cmds.push(st)
+        .RespondInvite(_, _, _, st) => rsvp_cmds.push(st)
         _ => ()
       }
     },
@@ -901,6 +906,7 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
     provider: .Gmail,
     cursor: None,
     status: .Idle,
+    muted: false,
   }
   let msgs : Array[mail_core::Message] = []
   let mut i = 0
@@ -926,6 +932,8 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
       starred: false,
       attachments: [],
       invite: None,
+      ical_raw: None,
+      is_bulk: false,
     })
     i = i + 1
   }
@@ -1004,5 +1012,30 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
     panic("expected list_scroll to scroll back up after 20 K presses (\{scroll_after_k} vs \{scroll_after_j})")
   }
   assert_row_in_viewport("Thread Item 05")
+  t.dispose()
+}
+
+test "ManageAccounts per-account mute switch emits SetAccountMuted and updates snapshot" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light, observer=fn(c) { cmds.push(c) })
+  let t = ui::Tester::tree(fn(root : view::View) { MailAppView(root, state, body_slot=demo_body_slot()) }, w=1440.0, h=900.0)
+  step_frames(t)
+
+  state.open_manage_accounts()
+  for _ in 0..<40 {
+    t.frame()
+  }
+  assert_contains_text(t, "管理账号")
+  assert_contains_text(t, "通知")
+  desktop_audit::assert_desktop_native(t, label="offlook-manage-accounts")
+
+  let first_id = state.snapshot.untracked().accounts[0].id
+  state.set_account_muted(first_id, true)
+  let _ = state.drain_worker()
+  step_frames(t)
+  assert_contains_text(t, "已静音")
+  if !state.snapshot.untracked().accounts[0].muted {
+    panic("expected first account to be muted after SetAccountMuted")
+  }
   t.dispose()
 }

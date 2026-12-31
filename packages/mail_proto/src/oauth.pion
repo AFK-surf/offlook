@@ -673,3 +673,107 @@ pub fn ensure_valid_token(
   store.save_token(cfg.provider_id, account_id, refreshed)?
   Ok(refreshed)
 }
+
+///| User profile metadata returned by Google UserInfo or Microsoft Graph `/me`.
+#derive(Eq)
+pub struct OAuthProfile {
+  pub email : String
+  pub display_name : String
+}
+
+///| Fetches the authenticated Google user's email and display name via `/oauth2/v2/userinfo`.
+pub fn fetch_google_profile(
+  access_token : String,
+  tls : TlsOptions,
+  base_url~ : String = "https://www.googleapis.com",
+  timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+) -> Result[OAuthProfile, ProtoError] {
+  if access_token.trim() == "" {
+    return Err(ProtoError::Auth("access_token must not be empty"))
+  }
+  let full_url = strs::trim_suffix(base_url, "/") + "/oauth2/v2/userinfo"
+  let _ = validate_http_endpoint(full_url)?
+  let req = http_client::ClientRequest::new(
+    "GET",
+    full_url,
+    [
+      http_client::Header::new("Authorization", "Bearer " + access_token),
+      http_client::Header::new("Accept", "application/json"),
+    ],
+    Bytes::new(0),
+  )
+  let resp = http_execute(req, timeout_ms, tls)?
+  if resp.status == 401 || resp.status == 403 {
+    return Err(ProtoError::Auth("Google profile rejected token (HTTP " + resp.status.to_string() + ")"))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid Google profile JSON: " + e))
+  }
+  let email = match json::obj_get(doc, "email") {
+    Some(v) => json::as_str(v).unwrap_or("").trim()
+    None => ""
+  }
+  if email == "" {
+    return Err(ProtoError::Parse("Google profile missing email"))
+  }
+  let display_name = match json::obj_get(doc, "name") {
+    Some(v) => json::as_str(v).unwrap_or("").trim()
+    None => ""
+  }
+  Ok(OAuthProfile::{ email, display_name: if display_name != "" { display_name } else { email } })
+}
+
+///| Fetches the authenticated Microsoft user's email and display name via Graph `/me`.
+pub fn fetch_microsoft_profile(
+  access_token : String,
+  tls : TlsOptions,
+  base_url~ : String = "https://graph.microsoft.com/v1.0",
+  timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+) -> Result[OAuthProfile, ProtoError] {
+  if access_token.trim() == "" {
+    return Err(ProtoError::Auth("access_token must not be empty"))
+  }
+  let full_url = strs::trim_suffix(base_url, "/") + "/me"
+  let _ = validate_http_endpoint(full_url)?
+  let req = http_client::ClientRequest::new(
+    "GET",
+    full_url,
+    [
+      http_client::Header::new("Authorization", "Bearer " + access_token),
+      http_client::Header::new("Accept", "application/json"),
+    ],
+    Bytes::new(0),
+  )
+  let resp = http_execute(req, timeout_ms, tls)?
+  if resp.status == 401 || resp.status == 403 {
+    return Err(ProtoError::Auth("Microsoft profile rejected token (HTTP " + resp.status.to_string() + ")"))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid Microsoft profile JSON: " + e))
+  }
+  let mail = match json::obj_get(doc, "mail") {
+    Some(v) => json::as_str(v).unwrap_or("").trim()
+    None => ""
+  }
+  let upn = match json::obj_get(doc, "userPrincipalName") {
+    Some(v) => json::as_str(v).unwrap_or("").trim()
+    None => ""
+  }
+  let email = if mail != "" { mail } else { upn }
+  if email == "" {
+    return Err(ProtoError::Parse("Microsoft profile missing mail/userPrincipalName"))
+  }
+  let display_name = match json::obj_get(doc, "displayName") {
+    Some(v) => json::as_str(v).unwrap_or("").trim()
+    None => ""
+  }
+  Ok(OAuthProfile::{ email, display_name: if display_name != "" { display_name } else { email } })
+}

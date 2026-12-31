@@ -347,6 +347,14 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         self.last_undo_toast_id.v = None
       }
     }
+    .SendFailed(draft_id, err) => {
+      match self.take_pending_send(draft_id) {
+        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.is_reply, thread_id=rec.thread_id)
+        None => ()
+      }
+      let msg = if err.trim() != "" { "发送失败：" + err } else { "发送失败，草稿已保留" }
+      let _ = self.notices.show(fn() { msg }, kind=desktop_ui::ToastKind::Danger, ms=5000.0, id="offlook-error")
+    }
     .Toast(msg) => {
       if msg.trim() != "" {
         let _ = self.notices.show(fn() { msg }, ms=3000.0, id="offlook-toast")
@@ -822,6 +830,13 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   self.ensure_message_expanded(last.id)
   let reply_to = reply_recipients(snap)
   self.draft_seq.v = self.draft_seq.v + 1
+  let reply_refs : Array[String] = []
+  for r in last.references {
+    reply_refs.push(r)
+  }
+  if last.message_id != "" && !reply_refs.contains(last.message_id) {
+    reply_refs.push(last.message_id)
+  }
   let draft = mail_core::DraftPayload::{
     draft_id: "reply-\{self.draft_seq.v}",
     account_id: last.account_id,
@@ -830,6 +845,8 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
     subject: if last.subject.starts_with("Re:") { last.subject } else { "Re: " + last.subject },
     body_text: body,
     in_reply_to: Some(last.message_id),
+    references: reply_refs,
+    ical_reply: None,
   }
   self.record_pending_send(draft, tid, true)
   self.reply_drafts.remove(tid)
@@ -987,6 +1004,11 @@ pub fn MailUiState::clear_search(self : MailUiState) -> Unit {
   if self.snapshot.untracked().search_text != "" {
     self.emit(.SetSearch(""))
   }
+}
+
+///| Sets per-account notification mute toggle via `AppCommand::SetAccountMuted`.
+pub fn MailUiState::set_account_muted(self : MailUiState, account_id : String, muted : Bool) -> Unit {
+  self.emit(.SetAccountMuted(account_id, muted))
 }
 
 ///| Looks up an account by ID from the current snapshot.

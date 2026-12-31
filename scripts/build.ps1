@@ -7,7 +7,7 @@ param(
     [switch]$Test
 )
 
-# Builds Mail (pure Pion + Invar) into out\<Configuration>\mail.exe.
+# Builds Offlook (pure Pion + Invar) into out\<Configuration>\offlook.exe and out\build\Offlook-win.zip.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $appPkg = Join-Path $root "cmd\mail_app"
@@ -135,7 +135,10 @@ if ($LASTEXITCODE -ne 0) { throw "failed to build CC wrapper" }
 & $ClangBin -O2 -DIS_CXX $wrapSrc -o $cxxWrap
 if ($LASTEXITCODE -ne 0) { throw "failed to build CXX wrapper" }
 
-$exeOut = Join-Path $outDir "mail.exe"
+$exeOut = Join-Path $outDir "offlook.exe"
+$buildDir = Join-Path $root "out\build"
+New-Item -ItemType Directory -Force $buildDir | Out-Null
+$zipOut = Join-Path $buildDir "Offlook-win.zip"
 $cmdFile = Join-Path $root "out\build-$Configuration.cmd"
 $buildLog = Join-Path $root "out\build-$Configuration.log"
 $relFlag = if ($Configuration -eq "Release") { "--release" } else { "" }
@@ -144,6 +147,8 @@ $testLine = if ($Test) {
     @"
 @"$Pionc" test . >> "$buildLog" 2>&1
 @if errorlevel 1 exit /b %ERRORLEVEL%
+@"$Pionc" test cmd\mail_app >> "$buildLog" 2>&1
+@if errorlevel 1 exit /b %ERRORLEVEL%
 "@
 } else { "" }
 @"
@@ -151,6 +156,7 @@ $testLine = if ($Test) {
 @set "CC=$ccWrap"
 @set "CXX=$cxxWrap"
 @set "PION_WIN_ABI=msvc"
+@set "INVAR_APP_ID=surf.afk.offlook"
 $icfLine
 $qbeLine
 @cd /d "$root"
@@ -170,5 +176,36 @@ if ($p.ExitCode -ne 0) {
     }
     throw "build failed (exit $($p.ExitCode)); full log in $buildLog"
 }
+
+# Embed RT_RCDATA "INVAR_ENV" PE resource so Invar's Windows host reads AppUserModelID & app name at runtime.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class OfflookPeRes {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr lpType, string lpName, ushort wLanguage, byte[] lpData, uint cbData);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
+}
+"@
+$envBytes = [System.Text.Encoding]::UTF8.GetBytes("INVAR_APP_ID=surf.afk.offlook`nINVAR_APP_NAME=Offlook`n")
+$hUpd = [OfflookPeRes]::BeginUpdateResourceW($exeOut, $false)
+if ($hUpd -eq [IntPtr]::Zero) {
+    throw "BeginUpdateResourceW failed for $exeOut (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+}
+$okRes = [OfflookPeRes]::UpdateResourceW($hUpd, [IntPtr]10, "INVAR_ENV", [uint16]1033, $envBytes, [uint32]$envBytes.Length)
+if (-not $okRes) {
+    [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
+    throw "UpdateResourceW(INVAR_ENV) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+}
+if (-not [OfflookPeRes]::EndUpdateResourceW($hUpd, $false)) {
+    throw "EndUpdateResourceW failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+}
+
+if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+Compress-Archive -Path $exeOut -DestinationPath $zipOut -Force
 $size = (Get-Item $exeOut).Length
-Write-Host "build.ps1: $exeOut ($size bytes)"
+$zipSize = (Get-Item $zipOut).Length
+Write-Host "build.ps1: $exeOut ($size bytes), $zipOut ($zipSize bytes)"

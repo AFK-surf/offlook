@@ -138,14 +138,35 @@ jobs:
             echo "pionc: bootstrapped (${{ steps.pion.outputs.miss-reason }})"
           fi
 
-      - name: Build mail.exe and test
+      - name: Build offlook.exe and test
         timeout-minutes: 3
         shell: pwsh
         run: |
           .\mail\scripts\build.ps1 -Test
           Select-String -Path mail\out\build-Release.log -Pattern '^test result:'
-          $exe = Get-Item mail\out\Release\mail.exe
-          "mail.exe: $($exe.Length) bytes, sha256 $((Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())"
+          $exe = Get-Item mail\out\Release\offlook.exe
+          "offlook.exe: $($exe.Length) bytes, sha256 $((Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())"
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PeResCheck {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr FindResourceW(IntPtr hModule, string lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool FreeLibrary(IntPtr hLibModule);
+          }
+          "@
+          $hMod = [PeResCheck]::LoadLibraryExW($exe.FullName, [IntPtr]::Zero, 2)
+          if ($hMod -eq [IntPtr]::Zero) { throw "LoadLibraryExW failed on $($exe.FullName)" }
+          try {
+            $hRes = [PeResCheck]::FindResourceW($hMod, "INVAR_ENV", [IntPtr]10)
+            if ($hRes -eq [IntPtr]::Zero) { throw "Missing RT_RCDATA INVAR_ENV resource in $($exe.FullName)" }
+            "Verified RT_RCDATA INVAR_ENV resource in offlook.exe"
+          } finally {
+            [void][PeResCheck]::FreeLibrary($hMod)
+          }
 
       - name: Pack pionc CAS before save
         id: pack-cas
@@ -166,8 +187,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: Mail-windows
-          path: mail/out/Release/mail.exe
+          name: Offlook-windows
+          path: mail/out/build/Offlook-win.zip
           if-no-files-found: error
 
       - name: Check 60s duration target

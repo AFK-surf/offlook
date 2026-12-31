@@ -9,6 +9,13 @@ rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
 
 [[package]]
+name = "charset_sniff"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:charset_sniff-v0.1.2"
+rev = "0b87feadc004d098a56cd9682bb22ac28b1876e6"
+subdir = "packages/charset_sniff"
+
+[[package]]
 name = "collections"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:04d1d823c800a49b6dc95b742e73762a448621b4"
@@ -21,6 +28,13 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:04d1d823c800a49b6dc95b742e73762a448621b4"
 rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
 subdir = "packages/color"
+
+[[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:crypto-v0.8.15"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+subdir = "packages/crypto"
 
 [[package]]
 name = "desktop_audit"
@@ -51,11 +65,39 @@ rev = "0b95a828c11f27b4aa6c4a826bf0c60f34662067"
 subdir = "packages/dmath"
 
 [[package]]
+name = "email"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:email-v0.1.9"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/email"
+
+[[package]]
+name = "encoding"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:encoding-v0.1.2"
+rev = "944191f30c2484dddc83ae485f1e29927b75690c"
+subdir = "packages/encoding"
+
+[[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:flate-v0.1.18"
 rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
+
+[[package]]
+name = "fs_ops"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:fs_ops-v0.5.2"
+rev = "31673035bf09dafdb8c0bfeaa246623be30b7851"
+subdir = "packages/fs_ops"
+
+[[package]]
+name = "fts"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:fts-v0.2.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/fts"
 
 [[package]]
 name = "halt"
@@ -93,6 +135,27 @@ rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
 subdir = "packages/hostapi"
 
 [[package]]
+name = "html"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:html-v0.1.3"
+rev = "23dffbdb952c6be803c558fa4fd556b36f4680cf"
+subdir = "packages/html"
+
+[[package]]
+name = "http_client"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:http_client-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/http_client"
+
+[[package]]
+name = "ical"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:ical-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/ical"
+
+[[package]]
 name = "icons"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:04d1d823c800a49b6dc95b742e73762a448621b4"
@@ -112,6 +175,20 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:jpeg-v0.1.2"
 rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/jpeg"
+
+[[package]]
+name = "keyring"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:keyring-v0.3.2"
+rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
+subdir = "packages/keyring"
+
+[[package]]
+name = "mime"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:mime-v0.3.3"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/mime"
 
 [[package]]
 name = "motion"
@@ -156,11 +233,25 @@ rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
 subdir = "packages/signals"
 
 [[package]]
+name = "sqlite"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:sqlite-v0.5.2"
+rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
+subdir = "packages/sqlite"
+
+[[package]]
 name = "strs"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:strs-v0.1.2"
 rev = "606ebf15e6a0d51823e2d4e1fc7d5d545583868e"
 subdir = "packages/strs"
+
+[[package]]
+name = "tcp"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:tcp-v0.1.6"
+rev = "0db4ce292fc3be8917246f92a12a32ecc1bd5719"
+subdir = "packages/tcp"
 
 [[package]]
 name = "text"
@@ -175,6 +266,20 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:thumbhash-v0.1.1"
 rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/thumbhash"
+
+[[package]]
+name = "time"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:time-v0.2.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+subdir = "packages/time"
+
+[[package]]
+name = "tls13"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:tls13-v0.6.16"
+rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1"
+subdir = "packages/tls13"
 
 [[package]]
 name = "ui"
@@ -224,3 +329,10 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:webp-v0.2.6"
 rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/webp"
+
+[[package]]
+name = "webpki_roots"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:webpki_roots-v0.1.0"
+rev = "2874ea885f598c96ae3162c4e026130906aa378b"
+subdir = "packages/webpki_roots"

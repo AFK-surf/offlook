@@ -139,3 +139,16 @@ pub fn MailProvider::send_message(
     ImapSmtp(p) => p.send_message(draft)
   }
 }
+
+///| Fetches raw attachment bytes on demand for `remote_msg_id` and `attachment_id`.
+pub fn MailProvider::fetch_attachment(
+  self : MailProvider,
+  remote_msg_id : String,
+  attachment_id : String,
+) -> Result[Bytes, ProtoError] {
+  match self {
+    Gmail(p) => p.fetch_attachment(remote_msg_id, attachment_id)
+    Graph(p) => p.fetch_attachment(remote_msg_id, attachment_id)
+    ImapSmtp(p) => p.fetch_attachment(remote_msg_id, attachment_id)
+  }
+}

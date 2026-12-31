@@ -373,7 +373,7 @@ fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_10, desktop_tokens::sp_8, desktop_tokens::sp_10)))
+      .padding(view::Live::Is((0.0, desktop_tokens::sp_10, 0.0, desktop_tokens::sp_10)))
       .gap(desktop_tokens::sp_12)
       .radius(view::Live::By(fn() { desktop_tokens::theme(row).corner(desktop_tokens::r_m) }))
       .ground(view::Live::By(fn() {
@@ -894,7 +894,7 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
               }
               let choose = fn(next_st : mail_core::RsvpStatus) {
                 state.set_editing_rsvp(m.id, false)
-                state.emit(.RespondInvite(m.id, uid, next_st))
+                state.emit(.RespondInvite(m.account_id, m.id, uid, next_st))
               }
               let _ = slot.box(fn(row : view::View) -> Unit {
                 let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)

@@ -1,0 +1,147 @@
+///| Native OAuth2 PKCE browser login orchestration powered by Invar `hostapi::browser_login`.
+///| Zero hand-rolled loopback HTTP servers: uses `bl.redirect`, `bl.open(url)`, `bl.back()`, `bl.end()`.
+
+import "hostapi"
+import "mail_proto"
+import "mail_ui"
+import "strs"
+
+///| Verified authorization code ready for background token exchange + profile fetch.
+pub struct OAuthCodeReady {
+  pub kind : mail_ui::AddAccountKind
+  pub code : String
+  pub code_verifier : String
+  pub client_id : String
+  pub redirect_uri : String
+  pub attempt_seq : Int
+}
+
+struct ActiveBrowserLogin {
+  bl : hostapi::BrowserLogin
+  kind : mail_ui::AddAccountKind
+  pkce : mail_proto::PkceChallenge
+  client_id : String
+  attempt_seq : Int
+}
+
+///| Render-thread state for an in-flight OAuth2 browser sign-in.
+pub struct OAuthFlow {
+  mut active : Option[ActiveBrowserLogin]
+}
+
+pub fn OAuthFlow::new() -> OAuthFlow {
+  OAuthFlow::{ active: None }
+}
+
+///| Resolves the OAuth client_id from form override or environment (`OFFLOOK_GOOGLE_CLIENT_ID` /
+///| `OFFLOOK_MICROSOFT_CLIENT_ID`), returning a clear Chinese guidance error when both are missing.
+pub fn resolve_oauth_client_id(
+  kind : mail_ui::AddAccountKind,
+  custom_client_id : String,
+  env_get : (String) -> String,
+) -> Result[String, String] {
+  let custom = custom_client_id.trim()
+  if custom != "" {
+    return Ok(custom)
+  }
+  let (env_key, label) = match kind {
+    .Google => ("OFFLOOK_GOOGLE_CLIENT_ID", "Google")
+    .Microsoft => ("OFFLOOK_MICROSOFT_CLIENT_ID", "Microsoft")
+    .Imap => return Err("IMAP 账号无需 OAuth Client ID")
+  }
+  let from_env = env_get(env_key).trim()
+  if from_env != "" {
+    return Ok(from_env)
+  }
+  Err(
+    "未配置 \{label} OAuth Client ID：请展开「自定义 Client ID」填写，或设置环境变量 \{env_key}，也可以改用「应用专用密码 (IMAP)」登录。",
+  )
+}
+
+///| Starts an OAuth2 PKCE browser sign-in using `hostapi::browser_login(path="/callback")`.
+pub fn OAuthFlow::start(
+  self : OAuthFlow,
+  world : World,
+  kind : mail_ui::AddAccountKind,
+  custom_client_id : String,
+  attempt_seq : Int,
+) -> Result[Unit, String] {
+  self.cancel()
+  let client_id = match resolve_oauth_client_id(kind, custom_client_id, fn(k) { hostapi::env(k) }) {
+    Ok(id) => id
+    Err(msg) => return Err(msg)
+  }
+  let bl = match hostapi::browser_login(path="/callback") {
+    Some(b) => b
+    None => return Err("无法启动本地回环授权监听，请检查系统防火墙或改用应用专用密码 (IMAP)。")
+  }
+  let pkce = match mail_proto::pkce_generate(world) {
+    Ok(p) => p
+    Err(e) => {
+      bl.end()
+      return Err("生成 OAuth PKCE 密钥失败：" + e.to_string())
+    }
+  }
+  let tls = mail_proto::TlsOptions::from_world(world)
+  let cfg = match kind {
+    .Google => mail_proto::OAuthConfig::google(client_id, bl.redirect, tls)
+    .Microsoft => mail_proto::OAuthConfig::microsoft(client_id, bl.redirect, tls)
+    .Imap => {
+      bl.end()
+      return Err("不支持使用 OAuth 流程连接 IMAP")
+    }
+  }
+  let auth_url = cfg.authorization_url(pkce)
+  let _ = bl.open(auth_url)
+  self.active = Some(ActiveBrowserLogin::{ bl, kind, pkce, client_id, attempt_seq })
+  Ok(())
+}
+
+///| Polls the active `BrowserLogin::back()` callback; validates `state` in constant time on return.
+///| Returns `Ok(Some(OAuthCodeReady))` when authorization succeeded, `Ok(None)` while still waiting,
+///| or `Err((attempt_seq, reason))` if the provider returned an error or state mismatch.
+pub fn OAuthFlow::poll(self : OAuthFlow) -> Result[Option[OAuthCodeReady], (Int, String)] {
+  let act = match self.active {
+    Some(a) => a
+    None => return Ok(None)
+  }
+  match act.bl.back() {
+    None => Ok(None)
+    Some(cb_url) => {
+      let redirect_uri = act.bl.redirect
+      act.bl.end()
+      self.active = None
+      match mail_proto::parse_authorization_response(cb_url, act.pkce.state) {
+        Ok(code) =>
+        Ok(
+          Some(
+            OAuthCodeReady::{
+              kind: act.kind,
+              code,
+              code_verifier: act.pkce.code_verifier,
+              client_id: act.client_id,
+              redirect_uri,
+              attempt_seq: act.attempt_seq,
+            },
+          ),
+        )
+        Err(e) => Err((act.attempt_seq, "授权回调校验失败：" + e.to_string()))
+      }
+    }
+  }
+}
+
+///| Cancels any in-flight browser login immediately and closes the loopback listener (`bl.end()`).
+pub fn OAuthFlow::cancel(self : OAuthFlow) -> Unit {
+  match self.active {
+    Some(a) => {
+      a.bl.end()
+      self.active = None
+    }
+    None => ()
+  }
+}
+
+pub fn OAuthFlow::is_active(self : OAuthFlow) -> Bool {
+  self.active is Some(_)
+}

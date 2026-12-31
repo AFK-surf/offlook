@@ -153,6 +153,7 @@ struct GmailBodyAcc {
   mut text : String
   mut has_text : Bool
   mut html : Option[String]
+  mut ical_raw : Option[String]
   attachments : Array[mail_core::Attachment]
 }
 
@@ -194,7 +195,21 @@ fn gmail_walk_payload(
     }
     None => ""
   }
-  if filename != "" || att_id != "" {
+  let cid = match gmail_header_value(part, "Content-ID") {
+    Some(raw_cid) => normalize_header_cid(raw_cid)
+    None => None
+  }
+  let fname_lower = strs::to_ascii_lower(filename)
+  if acc.ical_raw is None && body_data != "" && (mime_type == "text/calendar" || fname_lower.ends_with(".ics")) {
+    let raw_bytes = gmail_decode_b64url(body_data)
+    let cs = gmail_extract_charset(part)
+    let ct_hdr = gmail_header_value(part, "Content-Type")
+    let cal_txt = decode_body_bytes(raw_bytes, cs, ct_hdr)
+    if cal_txt.trim() != "" {
+      acc.ical_raw = Some(cal_txt)
+    }
+  }
+  if filename != "" || att_id != "" || cid is Some(_) {
     let decoded_name = mime::decode_rfc2047(filename).unwrap_or(filename)
     let id = if att_id != "" {
       att_id
@@ -214,6 +229,7 @@ fn gmail_walk_payload(
       content_type: if mime_type != "" { mime_type } else { "application/octet-stream" },
       size_bytes: resolved_size,
       inline: gmail_is_inline_part(part),
+      content_id: cid,
     })
   } else if body_data != "" {
     let raw_bytes = gmail_decode_b64url(body_data)
@@ -348,7 +364,20 @@ fn parse_gmail_message_json(
       None => ()
     }
   }
-  let acc = GmailBodyAcc::{ text: "", has_text: false, html: None, attachments: [] }
+  let mut is_bulk = false
+  match gmail_header_value(payload, "List-Unsubscribe") {
+    Some(v) => if is_bulk_header("List-Unsubscribe", v) { is_bulk = true }
+    None => ()
+  }
+  match gmail_header_value(payload, "Precedence") {
+    Some(v) => if is_bulk_header("Precedence", v) { is_bulk = true }
+    None => ()
+  }
+  match gmail_header_value(payload, "Auto-Submitted") {
+    Some(v) => if is_bulk_header("Auto-Submitted", v) { is_bulk = true }
+    None => ()
+  }
+  let acc = GmailBodyAcc::{ text: "", has_text: false, html: None, ical_raw: None, attachments: [] }
   gmail_walk_payload(id, payload, acc)
   if !acc.has_text {
     match json::obj_get(doc, "snippet") {
@@ -374,6 +403,8 @@ fn parse_gmail_message_json(
     starred,
     attachments: acc.attachments,
     invite: None,
+    ical_raw: acc.ical_raw,
+    is_bulk,
   }
   Ok((msg, history_id))
 }
@@ -805,4 +836,37 @@ pub fn GmailProvider::send_message(
     None => draft.draft_id
   }
   Ok(SendResult::{ remote_id, message_id })
+}
+
+///| Downloads raw attachment bytes from `/gmail/v1/users/me/messages/{id}/attachments/{attId}`.
+pub fn GmailProvider::fetch_attachment(
+  self : GmailProvider,
+  remote_msg_id : String,
+  attachment_id : String,
+) -> Result[Bytes, ProtoError] {
+  let safe_msg = validate_gmail_remote_id(remote_msg_id)?
+  let safe_att = validate_gmail_remote_id(attachment_id)?
+  let path = "/gmail/v1/users/me/messages/" +
+  url::percent_encode(safe_msg, url::EncodeSet::Component) +
+  "/attachments/" +
+  url::percent_encode(safe_att, url::EncodeSet::Component)
+  let resp = self.gmail_request("GET", path, "")?
+  if resp.status == 404 {
+    return Err(ProtoError::NotFound("gmail attachment not found: " + attachment_id))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid gmail attachment JSON: " + e))
+  }
+  match json::obj_get(doc, "data") {
+    Some(v) =>
+    match json::as_str(v) {
+      Some(s) => Ok(gmail_decode_b64url(s))
+      None => Err(ProtoError::Parse("gmail attachment data is not a string"))
+    }
+    None => Err(ProtoError::Parse("gmail attachment JSON missing data field"))
+  }
 }

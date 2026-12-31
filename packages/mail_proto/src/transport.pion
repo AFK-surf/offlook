@@ -1,6 +1,7 @@
 ///| Shared non-blocking TCP, TLS 1.3 (webpki_roots), HTTP/1.1 client driver,
 ///| CSPRNG entropy helper, and RFC 5322 / MIME / CJK decoding utilities.
 
+import "base64"
 import "charset_sniff"
 import "crypto"
 import "email"
@@ -901,6 +902,7 @@ pub fn http_execute(
     max_retries: 0,
     max_redirects: 0,
     request_timeout_ms: effective_timeout.to_int64(),
+    max_body_bytes: 50331648,
   }
   let client = http_client::HttpClient::new(cfg)
   let headers : Array[http_client::Header] = []
@@ -1125,8 +1127,33 @@ pub fn parse_rfc5322_address_list(raw : String) -> Array[mail_core::Address] {
   }
 }
 
+///| Normalizes a `Content-ID` header value by trimming whitespace and surrounding `<...>`.
+pub fn normalize_header_cid(raw : String) -> Option[String] {
+  let mut s = raw.trim()
+  if s.length() >= 2 && s.code_unit_at(0) == 60 && s.code_unit_at(s.length() - 1) == 62 {
+    s = s.slice(1, s.length() - 1).trim()
+  }
+  if s == "" { None } else { Some(s) }
+}
+
+///| Returns `true` when an RFC 5322 header indicates bulk/mailing-list/automated mail.
+pub fn is_bulk_header(name : String, value : String) -> Bool {
+  if strs::eq_ignore_ascii_case(name, "List-Unsubscribe") {
+    return value.trim() != ""
+  }
+  if strs::eq_ignore_ascii_case(name, "Precedence") {
+    let v = strs::to_ascii_lower(value.trim())
+    return v == "bulk" || v == "list" || v == "junk"
+  }
+  if strs::eq_ignore_ascii_case(name, "Auto-Submitted") {
+    let v = strs::to_ascii_lower(value.trim())
+    return v == "auto-generated" || v.starts_with("auto-generated;") || v == "auto-replied"
+  }
+  false
+}
+
 ///| Parses raw RFC 5322 bytes into a `mail_core::Message` using `email`, `mime`,
-///| `charset_sniff`, and `encoding` (handling UTF-8, GBK, CJK subjects, and attachments).
+///| `charset_sniff`, and `encoding` (handling UTF-8, GBK, CJK subjects, cid:, `.ics`, and bulk headers).
 pub fn parse_rfc5322_message(
   raw : Bytes,
   remote_id : String,
@@ -1182,14 +1209,28 @@ pub fn parse_rfc5322_message(
     Some(r) => split_message_references(r)
     None => []
   }
+  let mut is_bulk = false
+  match parsed.header("List-Unsubscribe") {
+    Some(v) => if is_bulk_header("List-Unsubscribe", v) { is_bulk = true }
+    None => ()
+  }
+  match parsed.header("Precedence") {
+    Some(v) => if is_bulk_header("Precedence", v) { is_bulk = true }
+    None => ()
+  }
+  match parsed.header("Auto-Submitted") {
+    Some(v) => if is_bulk_header("Auto-Submitted", v) { is_bulk = true }
+    None => ()
+  }
   let sent_at_ms = match parsed.date() {
     Ok(Some(d)) => d.timestamp * 1000L
     _ => 0L
   }
-  // Walk MIME leaf parts ourselves with charset_sniff + encoding so GBK/CJK bodies decode accurately.
+  // Walk MIME leaf parts ourselves with charset_sniff + encoding so GBK/CJK bodies and text/calendar decode accurately.
   let mut body_text = ""
   let mut has_plain = false
   let mut body_html : Option[String] = None
+  let mut ical_raw : Option[String] = None
   let stack : Array[email::MimePart] = [parsed.root]
   while stack.length() > 0 {
     let cur = stack[stack.length() - 1]
@@ -1201,12 +1242,19 @@ pub fn parse_rfc5322_message(
         i = i - 1
       }
     } else {
+      let ct_lower = strs::to_ascii_lower(cur.content_type)
+      let fname_lower = strs::to_ascii_lower(cur.filename.unwrap_or(""))
+      if ical_raw is None && (ct_lower == "text/calendar" || fname_lower.ends_with(".ics")) {
+        let cal_txt = decode_body_bytes(cur.body, cur.charset, None)
+        if cal_txt.trim() != "" {
+          ical_raw = Some(cal_txt)
+        }
+      }
       let is_att = match cur.content_disposition {
         Some(d) => strs::eq_ignore_ascii_case(d, "attachment")
         None => false
       }
       if !is_att {
-        let ct_lower = strs::to_ascii_lower(cur.content_type)
         if ct_lower == "text/plain" && !has_plain {
           body_text = decode_body_bytes(cur.body, cur.charset, None)
           has_plain = true
@@ -1230,12 +1278,17 @@ pub fn parse_rfc5322_message(
       None => att.filename
     }
     let decoded_name = mime::decode_rfc2047(name).unwrap_or(name)
+    let cid = match att.content_id {
+      Some(c) => normalize_header_cid(c)
+      None => None
+    }
     attachments.push(mail_core::Attachment::{
       id: remote_id + ":att:" + idx.to_string(),
       filename: decoded_name,
       content_type: att.content_type,
       size_bytes: att.body.length().to_int64(),
       inline: false,
+      content_id: cid,
     })
     idx = idx + 1
   }
@@ -1245,12 +1298,17 @@ pub fn parse_rfc5322_message(
       None => inl.filename
     }
     let decoded_name = mime::decode_rfc2047(name).unwrap_or(name)
+    let cid = match inl.content_id {
+      Some(c) => normalize_header_cid(c)
+      None => None
+    }
     attachments.push(mail_core::Attachment::{
       id: remote_id + ":inline:" + idx.to_string(),
       filename: decoded_name,
       content_type: inl.content_type,
       size_bytes: inl.body.length().to_int64(),
       inline: true,
+      content_id: cid,
     })
     idx = idx + 1
   }
@@ -1272,7 +1330,45 @@ pub fn parse_rfc5322_message(
     starred,
     attachments,
     invite: None,
+    ical_raw,
+    is_bulk,
   })
+}
+
+///| Extracts raw attachment bytes matching `attachment_id` (or normalized `content_id`) from an RFC 5322 message.
+pub fn extract_rfc5322_attachment_bytes(
+  raw : Bytes,
+  remote_id : String,
+  attachment_id : String,
+) -> Result[Bytes, ProtoError] {
+  let parsed = match email::parse_message(raw) {
+    Ok(m) => m
+    Err(e) => return Err(ProtoError::Parse("rfc5322 parse failed: " + e.to_string()))
+  }
+  let mut idx = 0
+  for att in parsed.attachments() {
+    let id = remote_id + ":att:" + idx.to_string()
+    if id == attachment_id {
+      return Ok(att.body)
+    }
+    idx = idx + 1
+  }
+  for inl in parsed.inline_parts() {
+    let id = remote_id + ":inline:" + idx.to_string()
+    if id == attachment_id {
+      return Ok(inl.body)
+    }
+    match inl.content_id {
+      Some(c) =>
+      match normalize_header_cid(c) {
+        Some(nc) => if nc == attachment_id { return Ok(inl.body) }
+        None => ()
+      }
+      None => ()
+    }
+    idx = idx + 1
+  }
+  Err(ProtoError::NotFound("attachment not found in RFC 5322 message: " + attachment_id))
 }
 
 ///| Generates a deterministic RFC 5322 Message-ID for an outgoing draft.
@@ -1289,15 +1385,153 @@ pub fn generate_message_id(draft_id : String, from_email : String) -> String {
   "<" + clean_id + "." + monotonic_ms().to_string() + "@" + domain + ">"
 }
 
+fn wrap_base64_76(b64 : String) -> String {
+  let n = b64.length()
+  let sb = StringBuilder::with_capacity(n + (n / 76) * 2 + 4)
+  let mut i = 0
+  while i < n {
+    let end = if i + 76 < n { i + 76 } else { n }
+    sb.write_string(b64.slice(i, end))
+    sb.write_string("\r\n")
+    i = end
+  }
+  sb.to_string()
+}
+
+fn validate_no_header_crlf(s : String, field : String) -> Result[Unit, ProtoError] {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 13 || c == 10 || c == 0 {
+      return Err(ProtoError::InvalidInput("CR/LF/NUL rejected in " + field))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn encode_rfc2047_subject(subj : String) -> String {
+  let mut has_non_ascii = false
+  let mut i = 0
+  while i < subj.length() {
+    let c = subj.code_unit_at(i)
+    if c >= 128 || c < 32 {
+      has_non_ascii = true
+      break
+    }
+    i = i + 1
+  }
+  if !has_non_ascii {
+    return subj
+  }
+  "=?UTF-8?B?" + base64::encode(subj.to_bytes()) + "?="
+}
+
+fn build_references_header(in_reply_to : Option[String], references : Array[String]) -> Option[String] {
+  let out : Array[String] = []
+  for r in references {
+    let t = r.trim()
+    if t != "" && !out.contains(t) {
+      out.push(t)
+    }
+  }
+  match in_reply_to {
+    Some(p) => {
+      let t = p.trim()
+      if t != "" && !out.contains(t) {
+        out.push(t)
+      }
+    }
+    None => ()
+  }
+  if out.is_empty() { None } else { Some(out.join(" ")) }
+}
+
 ///| Builds a standards-compliant RFC 5322 MIME byte message (with `Date`, `Message-ID`,
-///| `In-Reply-To`/`References`, and <= 76-col base64 UTF-8 body ensuring <= 998-byte lines)
-///| shared across Gmail REST, Microsoft Graph MIME `sendMail`, and SMTP submission.
+///| `In-Reply-To`/`References`, RFC 5545 `text/calendar; method=REPLY` when `draft.ical_reply` is set,
+///| and <= 76-col base64 UTF-8 body ensuring <= 998-byte lines) shared across Gmail, Graph, and SMTP.
 pub fn build_draft_mime(
   from : mail_core::Address,
   draft : mail_core::DraftPayload,
   message_id : String,
   now_unix_secs : Int64,
 ) -> Result[Bytes, ProtoError] {
+  let _ = validate_no_header_crlf(message_id, "Message-ID")?
+  let _ = validate_no_header_crlf(draft.subject, "Subject")?
+  match draft.in_reply_to {
+    Some(parent) => {
+      let _ = validate_no_header_crlf(parent, "In-Reply-To")?
+    }
+    None => ()
+  }
+  for r in draft.references {
+    let _ = validate_no_header_crlf(r, "References")?
+  }
+  let refs_hdr = build_references_header(draft.in_reply_to, draft.references)
+  match draft.ical_reply {
+    Some(ics_raw) if ics_raw.trim() != "" => {
+      let from_mb = match email::Mailbox::new(from.name, from.email) {
+        Ok(m) => m
+        Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
+      }
+      let to_list : Array[String] = []
+      for r in draft.to {
+        let mb = match email::Mailbox::new(r.name, r.email) {
+          Ok(m) => m
+          Err(e) => return Err(ProtoError::InvalidConfig("invalid To address: " + e.to_string()))
+        }
+        to_list.push(mb.format())
+      }
+      let cc_list : Array[String] = []
+      for r in draft.cc {
+        let mb = match email::Mailbox::new(r.name, r.email) {
+          Ok(m) => m
+          Err(e) => return Err(ProtoError::InvalidConfig("invalid Cc address: " + e.to_string()))
+        }
+        cc_list.push(mb.format())
+      }
+      let boundary = "offlook-ical-" + monotonic_ms().to_string()
+      let sb = StringBuilder::with_capacity(ics_raw.length() * 2 + 512)
+      sb.write_string("From: " + from_mb.format() + "\r\n")
+      if !to_list.is_empty() {
+        sb.write_string("To: " + to_list.join(", ") + "\r\n")
+      }
+      if !cc_list.is_empty() {
+        sb.write_string("Cc: " + cc_list.join(", ") + "\r\n")
+      }
+      sb.write_string("Subject: " + encode_rfc2047_subject(draft.subject) + "\r\n")
+      let ts = if now_unix_secs > 0L { now_unix_secs } else { 0L }
+      match email::EmailDate::from_timestamp(ts, 0) {
+        Ok(d) => sb.write_string("Date: " + d.format() + "\r\n")
+        Err(_) => ()
+      }
+      sb.write_string("Message-ID: " + message_id + "\r\n")
+      match draft.in_reply_to {
+        Some(parent) if parent.trim() != "" =>
+        sb.write_string("In-Reply-To: " + parent.trim() + "\r\n")
+        _ => ()
+      }
+      match refs_hdr {
+        Some(rh) => sb.write_string("References: " + rh + "\r\n")
+        None => ()
+      }
+      sb.write_string("MIME-Version: 1.0\r\n")
+      sb.write_string("Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n\r\n")
+      // Part 1: text/plain summary
+      sb.write_string("--" + boundary + "\r\n")
+      sb.write_string("Content-Type: text/plain; charset=\"utf-8\"\r\n")
+      sb.write_string("Content-Transfer-Encoding: base64\r\n\r\n")
+      sb.write_string(wrap_base64_76(base64::encode(draft.body_text.to_bytes())))
+      // Part 2: text/calendar; charset="utf-8"; method=REPLY
+      sb.write_string("--" + boundary + "\r\n")
+      sb.write_string("Content-Type: text/calendar; charset=\"utf-8\"; method=REPLY\r\n")
+      sb.write_string("Content-Transfer-Encoding: base64\r\n\r\n")
+      sb.write_string(wrap_base64_76(base64::encode(ics_raw.to_bytes())))
+      sb.write_string("--" + boundary + "--\r\n")
+      return Ok(sb.to_string().to_bytes())
+    }
+    _ => ()
+  }
   let from_mb = match email::Mailbox::new(from.name, from.email) {
     Ok(m) => m
     Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
@@ -1329,8 +1563,12 @@ pub fn build_draft_mime(
   match draft.in_reply_to {
     Some(parent) =>
     if parent.trim() != "" {
-      bld = bld.header("In-Reply-To", parent.trim()).header("References", parent.trim())
+      bld = bld.header("In-Reply-To", parent.trim())
     }
+    None => ()
+  }
+  match refs_hdr {
+    Some(rh) => bld = bld.header("References", rh)
     None => ()
   }
   match bld.build() {

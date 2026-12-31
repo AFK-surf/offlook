@@ -8,8 +8,8 @@
 2. `packages/mail_ui` — **Invar + `invar-ui` (`desktop_ui`) presentation layer**.
    - Renders `MailboxSnapshot`, emits `AppCommand`, and is verified headlessly via `ui::Tester`.
    - Zero blocking IO on the render thread.
-3. `cmd/mail_app` — **Thin desktop entry point** (macOS & Windows).
-   - Installs `host`, sets up the window (`1280×800`, title `"Mail"`), and wires `mail_ui::app_root`.
+3. `cmd/mail_app` — **Offlook desktop entry point** (macOS `Offlook.app` & Windows `offlook.exe`, bundle/app ID `surf.afk.offlook`).
+   - Dual-thread `ui::Worker::pair` runtime wiring `mail_store`, `mail_html`, `mail_proto`, `mail_ui`, `NativeView::site`, `hostapi::browser_login`, and native notifications.
    - Kept outside `[workspace].members` so Linux CI runs pure + UI tests without compiling GTK4.
 
 ## Fast Local Verification (10–30s)
