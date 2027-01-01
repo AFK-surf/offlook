@@ -29,6 +29,9 @@ pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind 
 ///| - Matte deep charcoal front tray with smooth curved U-notch and machined bevel highlight
 pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) -> Unit {
   let s = if w < h { w } else { h }
+  if s <= 0.0 {
+    return
+  }
   let ox = (w - s) * 0.5
   let oy = (h - s) * 0.5
   let k = 0.55228475
@@ -41,11 +44,13 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.round_rect(0.0, 0.0, s, s, tile_r)
   pen.fill_linear(0.0, 0.0, 0.0, s, [(0.0, 0xFAF9F5FFL), (1.0, 0xECEAE3FFL)])
 
-  // Subtle 0.5pt hairline rim (prevents alabaster from melting into white cards or dark surfaces)
-  let rim_inset = 0.5
+  // Subtle 0.5pt hairline rim (clamped on tiny canvases so inset stays strictly in-bounds)
+  let hair_w = if s * 0.012 < 0.5 { s * 0.012 } else { 0.5 }
+  let rim_inset = hair_w
+  let rim_r = if tile_r > rim_inset { tile_r - rim_inset } else { 0.0 }
   pen.begin()
-  pen.round_rect(rim_inset, rim_inset, s - rim_inset * 2.0, s - rim_inset * 2.0, tile_r - rim_inset)
-  pen.stroke(if dark { 0xFFFFFF28L } else { 0x00000018L }, width=0.5)
+  pen.round_rect(rim_inset, rim_inset, s - rim_inset * 2.0, s - rim_inset * 2.0, rim_r)
+  pen.stroke(if dark { 0xFFFFFF28L } else { 0x00000018L }, width=hair_w)
 
   // Shared tray dimensions
   let cx = s * 0.5
@@ -114,7 +119,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.fill_linear(0.0, -bc_h * 0.5, 0.0, bc_h * 0.5, [(0.0, 0xF3F0E6FFL), (1.0, 0xE6E1D3FFL)])
   pen.begin()
   pen.round_rect(-bc_w * 0.5, -bc_h * 0.5, bc_w, bc_h, bc_r)
-  pen.stroke(0x00000014L, width=0.5)
+  pen.stroke(0x00000014L, width=hair_w)
   pen.restore()
 
   // 4b. Subtle drop shadow from main card onto back card
@@ -135,7 +140,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.fill_linear(0.0, mc_y0, 0.0, mc_y1, [(0.0, 0xFFFFFFFFL), (1.0, 0xF3F2EEFFL)])
   pen.begin()
   pen.round_rect(mc_x0, mc_y0, mc_w, mc_h, mc_r)
-  pen.stroke(0x00000012L, width=0.5)
+  pen.stroke(0x00000012L, width=hair_w)
 
   // 4d. Signature International Orange top-right corner accent (concentric with mc_r)
   let ora_leg = s * 0.074
@@ -158,6 +163,9 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   let nr_out = cx + nx_out
 
   // Subtle ambient occlusion shadow just above the U-notch onto the white card
+  let max_stroke = s * 0.04
+  let ao_raw = if s * 0.016 > 0.8 { s * 0.016 } else { 0.8 }
+  let ao_w = if ao_raw < max_stroke { ao_raw } else { max_stroke }
   pen.begin()
   pen.move_to(tray_x0 + s * 0.01, tray_y_top - s * 0.004)
   pen.line_to(nl_out, tray_y_top - s * 0.004)
@@ -165,7 +173,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.line_to(nr_in, notch_y - s * 0.004)
   pen.cubic_to(nr_in + cp_dx, notch_y - s * 0.004, nr_out - cp_dx, tray_y_top - s * 0.004, nr_out, tray_y_top - s * 0.004)
   pen.line_to(tray_x1 - s * 0.01, tray_y_top - s * 0.004)
-  pen.stroke(0x00000018L, width=if s * 0.016 > 0.8 { s * 0.016 } else { 0.8 })
+  pen.stroke(0x00000018L, width=ao_w)
 
   // Main front tray silhouette
   pen.begin()
@@ -183,7 +191,8 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.fill_linear(0.0, tray_y_top, 0.0, tray_y_bot, [(0.0, 0x373D47FFL), (0.55, 0x262B34FFL), (1.0, 0x1B1F27FFL)])
 
   // Subtle machined bevel highlight along the top shoulders and U-notch curve
-  let lip_w = if s * 0.018 > 0.8 { s * 0.018 } else { 0.8 }
+  let lip_raw = if s * 0.018 > 0.8 { s * 0.018 } else { 0.8 }
+  let lip_w = if lip_raw < max_stroke { lip_raw } else { max_stroke }
   let lip_off = lip_w * 0.45
   pen.begin()
   pen.move_to(tray_x0 + s * 0.008, tray_y_top + lip_off)
@@ -194,7 +203,8 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.line_to(tray_x1 - s * 0.008, tray_y_top + lip_off)
   pen.stroke(0x5E6778B8L, width=lip_w)
 
-  let crest_w = if s * 0.008 > 0.5 { s * 0.008 } else { 0.5 }
+  let crest_raw = if s * 0.008 > 0.5 { s * 0.008 } else { 0.5 }
+  let crest_w = if crest_raw < max_stroke * 0.5 { crest_raw } else { max_stroke * 0.5 }
   let crest_off = crest_w * 0.5
   pen.begin()
   pen.move_to(tray_x0 + s * 0.008, tray_y_top + crest_off)

@@ -54,24 +54,20 @@ def _sdf_trapezoid_round(
     r: float,
 ) -> float:
     """Analytic SDF for a symmetric vertical trapezoid with rounded corners of radius `r`."""
-    # Shrink by r, compute exact SDF to inner trapezoid, then subtract r.
+    # Compute the exact outward normal from the full unrounded trapezoid height so the
+    # rounded outer boundary passes through (hw_top, y_top) and (hw_bot, y_bot) with 0 offset.
+    full_h = y_bot - y_top
     yt = y_top + r
     yb = y_bot - r
     h = yb - yt
-    if h <= 1e-6:
-        return _sdf_round_rect(px, py, cx, (y_top + y_bot) * 0.5, hw_bot, (y_bot - y_top) * 0.5, r)
-    # Inset side half-widths perpendicular to the slanted edge
+    if h <= 1e-6 or full_h <= 1e-6:
+        return _sdf_round_rect(px, py, cx, (y_top + y_bot) * 0.5, hw_bot, max(0.0, full_h * 0.5), r)
     dhw = hw_bot - hw_top
-    edge_len = math.hypot(dhw, h)
-    # Normal pointing outward: (h, -dhw) / edge_len
-    nx = h / edge_len
+    edge_len = math.hypot(dhw, full_h)
+    nx = full_h / edge_len
     ny = -dhw / edge_len
-    # Shift half-width inward by r / nx along x at y_top and y_bot
-    # Actually exact inset of a line: offset along outward normal by -r means
-    # at y = yt, the inner side x is hw_top - (r - ny * r) / nx
-    inset_x = r * (1.0 + ny) / nx if nx > 1e-6 else r
-    r1 = max(0.0, hw_top - inset_x)
-    r2 = max(0.0, hw_bot - r * (1.0 - ny) / nx if nx > 1e-6 else hw_bot - r)
+    r1 = max(0.0, hw_top - (r * (1.0 + ny) / nx if nx > 1e-6 else r))
+    r2 = max(0.0, hw_bot - (r * (1.0 - ny) / nx if nx > 1e-6 else r))
 
     ax = abs(px - cx)
     # Distance to top segment (0..r1, yt)
@@ -130,6 +126,8 @@ def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
     When `mac_inset=True`, applies standard macOS icon-grid breathing room (~8.5% per side)
     so the squircle sits visually balanced alongside Apple system icons in Dock & Finder.
     """
+    if size <= 0:
+        raise ValueError(f"size must be positive, got {size}")
     pad = size * 0.085 if mac_inset else 0.0
     s = size - 2.0 * pad
     cx = size * 0.5
@@ -359,8 +357,9 @@ def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
 
                 # --- Layer 2: Back perspective tray shell & dark interior cavity ---
                 if in_back_y:
-                    # Upper slanted shell meets the straight front lower body with zero gap
-                    if py <= tray_y_front_top + s * 0.01:
+                    # Upper slanted shell reaches exact tray_hw_bot at y = tray_y_front_top
+                    # and hands off cleanly to the vertical front box with 0px seam offset.
+                    if py <= tray_y_front_top:
                         d_back = _sdf_trapezoid_round(
                             px, py, cx, back_y_top, tray_y_front_top + back_ext_y,
                             back_hw_top, back_hw_bot_ext, back_r,
@@ -588,6 +587,8 @@ def main() -> int:
 
     if not args.png and not args.icns and not args.ico:
         parser.error("specify at least one of --png, --icns, or --ico")
+    if args.png and args.size <= 0:
+        parser.error("--size must be a positive integer")
 
     if args.png:
         args.png.parent.mkdir(parents=True, exist_ok=True)
