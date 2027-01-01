@@ -4,9 +4,61 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {resolve, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {buildInfo, validKey} from './build-info.mjs'
+import {validatePE} from './sign-win.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 export const platforms = ['macos-arm64','windows-x64']
+
+export function resolvePlatforms(raw) {
+  const value = (raw || 'both').trim()
+  if (value === 'both') return [...platforms]
+  if (platforms.includes(value)) return [value]
+  throw Error('Invalid platforms selection: ' + raw)
+}
+
+export function installerInfo(info, platform) {
+  if (platform === 'macos-arm64') {
+    return {input: 'macos-arm64.dmg', file: 'Offlook-' + info.version + '-macos-arm64.dmg'}
+  }
+  if (platform === 'windows-x64') {
+    return {input: 'windows-x64-setup.exe', file: 'Offlook-Setup-' + info.version + '-windows-x64.exe'}
+  }
+  throw Error('Unsupported platform: ' + platform)
+}
+
+export function checkInstaller(file, platform) {
+  const bytes = readFileSync(file)
+  if (!bytes.length) throw Error('Empty installer: ' + file)
+  if (platform === 'windows-x64') {
+    validatePE(file)
+    return bytes
+  }
+  if (platform === 'macos-arm64') {
+    if (bytes.length < 512 || bytes.subarray(bytes.length - 512, bytes.length - 508).toString('ascii') !== 'koly') {
+      throw Error('Invalid UDIF DMG trailer: ' + file)
+    }
+    return bytes
+  }
+  throw Error('Unsupported platform: ' + platform)
+}
+
+export function buildReleaseNotes(info, selected, inherited = []) {
+  const lines = ['## Downloads', '']
+  if (selected.includes('macos-arm64')) {
+    lines.push('- **macOS (Apple Silicon)**: `Offlook-' + info.version + '-macos-arm64.dmg` — open the disk image and drag Offlook to Applications.')
+  }
+  if (selected.includes('windows-x64')) {
+    lines.push('- **Windows (x64)**: `Offlook-Setup-' + info.version + '-windows-x64.exe` — per-user installer (no administrator privileges required).')
+  }
+  if (inherited.length) {
+    lines.push('')
+    for (const item of inherited) {
+      lines.push('- Carried forward signed `' + item.platform + '` auto-update archive `' + item.file + '` (v' + item.version + ', build ' + item.build + ') so `/releases/latest` remains continuous.')
+    }
+  }
+  lines.push('', 'Signed `.zip` archives are used by the built-in auto-updater. Checksums for all installers and update archives are in `SHA256SUMS.txt`.')
+  return lines.join('\n')
+}
 
 // Only rehearsal packages use the per-run public nonce. It never protects a real feed.
 export function rehearsal(env) {
@@ -15,8 +67,20 @@ export function rehearsal(env) {
   }
   const seed = createHash('sha256').update('offlook-dry-run:'+env.OFFLOOK_TEST_NONCE).digest('base64')
   return {GITHUB_SHA:env.GITHUB_SHA, OFFLOOK_VERSION:env.OFFLOOK_VERSION, OFFLOOK_BUILD_NUMBER:env.OFFLOOK_BUILD_NUMBER,
+    OFFLOOK_PLATFORMS:env.OFFLOOK_PLATFORMS || 'both',
     OFFLOOK_UPDATE_SIGNING_KEY:seed, OFFLOOK_UPDATE_PUBLIC_KEY:signingKey(seed).active,
     OFFLOOK_UPDATE_NEXT_PUBLIC_KEY:'',OFFLOOK_FEED_BASE:'https://offlook.invalid'}
+}
+
+export function publicKeyInfo(base64Raw) {
+  if (!base64Raw || !validKey(base64Raw)) throw Error('Expected a 32-byte base64 Ed25519 public key')
+  const raw = Buffer.from(base64Raw, 'base64')
+  const publicKey = createPublicKey({
+    format: 'der',
+    type: 'spki',
+    key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw])
+  })
+  return {publicKey, active: base64Raw, id: digest(raw).slice(0, 16)}
 }
 
 export function signingKey(seed) {
@@ -42,6 +106,46 @@ export function makeFeed(info, platform, bytes, key) {
   if (!verify(null,payload,key.publicKey,signature)) throw Error('Invalid release signature')
   return {version,versionCode:build,channel,file,sha256,size,
     signed:{key:key.id,release:payload.toString('base64'),signature:signature.toString('base64')}}
+}
+
+export function verifyManifestAndZip(manifest, zipBytes, platform, trustedPubkeys) {
+  if (!manifest || typeof manifest !== 'object' || !manifest.signed || typeof manifest.signed !== 'object') {
+    throw Error('Malformed inherited manifest for ' + platform)
+  }
+  const {key: keyId, release: releaseB64, signature: sigB64} = manifest.signed
+  if (typeof keyId !== 'string' || typeof releaseB64 !== 'string' || typeof sigB64 !== 'string') {
+    throw Error('Incomplete signature block in inherited manifest for ' + platform)
+  }
+  const pub = trustedPubkeys.get(keyId)
+  if (!pub) throw Error('Inherited manifest for ' + platform + ' signed by untrusted key: ' + keyId)
+  const payloadBuf = Buffer.from(releaseB64, 'base64')
+  const sigBuf = Buffer.from(sigB64, 'base64')
+  if (sigBuf.length !== 64 || !verify(null, payloadBuf, pub.publicKey, sigBuf)) {
+    throw Error('Invalid Ed25519 signature on inherited manifest for ' + platform)
+  }
+  let signedPayload
+  try {
+    signedPayload = JSON.parse(payloadBuf.toString('utf8'))
+  } catch {
+    throw Error('Invalid JSON payload in inherited manifest for ' + platform)
+  }
+  const fileRe = platform === 'windows-x64'
+    ? /^Offlook-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-windows-x64-build\d{2,}\.zip$/
+    : /^Offlook-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-macos-arm64\.zip$/
+  if (signedPayload.kind !== 'desktop' ||
+      signedPayload.channel !== 'stable' || manifest.channel !== 'stable' ||
+      typeof signedPayload.version !== 'string' || manifest.version !== signedPayload.version ||
+      !Number.isSafeInteger(signedPayload.build) || signedPayload.build < 1 || manifest.versionCode !== signedPayload.build ||
+      typeof signedPayload.file !== 'string' || manifest.file !== signedPayload.file || !fileRe.test(signedPayload.file) ||
+      typeof signedPayload.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(signedPayload.sha256) || manifest.sha256 !== signedPayload.sha256 ||
+      !Number.isSafeInteger(signedPayload.size) || signedPayload.size < 1 || manifest.size !== signedPayload.size) {
+    throw Error('Inherited manifest field mismatch for ' + platform)
+  }
+  const buf = Buffer.isBuffer(zipBytes) ? zipBytes : Buffer.from(zipBytes)
+  if (buf.length !== signedPayload.size || digest(buf) !== signedPayload.sha256) {
+    throw Error('Inherited archive hash or size mismatch for ' + signedPayload.file)
+  }
+  return signedPayload
 }
 
 const inspectZip = `
@@ -79,93 +183,188 @@ function github(env) {
   const gh = (...args) => execFileSync('gh',['release',...args,'--repo',repo],{
     timeout:180000, stdio:'inherit',env:{PATH:env.PATH, HOME:env.HOME, GH_TOKEN:env.GH_TOKEN}
   })
+  async function request(path, asset=false, timeoutMs=30000) {
+    const response = await fetch('https://api.github.com/repos/'+repo+'/'+path,{
+      headers:{Authorization:'Bearer '+env.GH_TOKEN, Accept:asset?'application/octet-stream':'application/vnd.github+json'},
+      signal:AbortSignal.timeout(timeoutMs)
+    })
+    if (!asset && response.status === 404) return null
+    if (!response.ok) throw Error('GitHub read failed: '+response.status)
+    return response
+  }
   return {
     async get(path, asset=false) {
-      const response = await fetch('https://api.github.com/repos/'+repo+'/'+path,{
-        headers:{Authorization:'Bearer '+env.GH_TOKEN, Accept:asset?'application/octet-stream':'application/vnd.github+json'},
-        signal:AbortSignal.timeout(30000)
-      })
-      if (!asset && response.status === 404) return null
-      if (!response.ok) throw Error('GitHub read failed: '+response.status)
-      return response.json()
+      const response = await request(path, asset)
+      return response ? response.json() : null
+    },
+    async getBytes(path) {
+      const response = await request(path, true, 120000)
+      return Buffer.from(await response.arrayBuffer())
     },
     gh
   }
 }
 
-// The by-tag endpoint omits unpublished drafts. Older drafts may be past page one.
-async function listedRelease(client,tag) {
+// The by-tag endpoint omits unpublished drafts. Older drafts and releases may be past page one.
+async function listAllReleases(client) {
+  const all = []
   for (let page=1; ; page++) {
     const releases = await client.get('releases?per_page=100'+(page===1?'':'&page='+page))
-    const match = releases.find(r=>r.tag_name===tag)
-    if (match || releases.length<100) return match
+    if (!Array.isArray(releases)) break
+    all.push(...releases)
+    if (releases.length < 100) break
   }
+  return all
 }
 
-async function publishDraft(client,info,out,archives,feeds) {
+function findLatestPlatformFeed(liveReleases, platform) {
+  const feedName = 'latest-' + platform + '.json'
+  for (const rel of liveReleases) {
+    const asset = (rel.assets || []).find(a => a.name === feedName)
+    if (asset) return {release: rel, asset, feedName}
+  }
+  return null
+}
+
+function buildTrustedPubkeys(info) {
+  const map = new Map()
+  for (const raw of [info.updateKeys.active, info.updateKeys.next]) {
+    if (!raw) continue
+    const pub = publicKeyInfo(raw)
+    map.set(pub.id, pub)
+  }
+  return map
+}
+
+async function publishDraft(client,info,out,installers,archives,feeds,sums,selected) {
   const tag = 'v'+info.version
-  if (await client.get('releases/tags/'+tag) || await listedRelease(client,tag)) {
+  const allReleases = await listAllReleases(client)
+  if (await client.get('releases/tags/'+tag) || allReleases.find(r=>r.tag_name===tag)) {
     throw Error('Release or draft already exists: '+tag)
   }
   const ref = await client.get('git/ref/tags/'+tag)
   if (ref && (await client.get('commits/'+tag))?.sha !== info.buildSha) throw Error('Tag points to another commit')
+
   const latest = await client.get('releases/latest')
-  if (latest) {
-    for (const name of feeds) {
-      const asset = latest.assets.find(a=>a.name===name)
-      if (!asset) continue
-      const previous = await client.get('releases/assets/'+asset.id,true)
-      if (!Number.isSafeInteger(previous.versionCode) || previous.versionCode < 1 || previous.versionCode >= info.build) {
-        throw Error('Build must increase for '+name)
-      }
+  const liveReleases = []
+  const seenTags = new Set()
+  const addLive = rel => {
+    if (!rel || rel.draft || rel.prerelease) return
+    const key = rel.tag_name || String(rel.id)
+    if (seenTags.has(key)) return
+    seenTags.add(key)
+    liveReleases.push(rel)
+  }
+  addLive(latest)
+  for (const rel of allReleases) addLive(rel)
+
+  // Enforce strictly increasing versionCode against each selected platform's most recent published feed across all pages.
+  for (const platform of selected) {
+    const found = findLatestPlatformFeed(liveReleases, platform)
+    if (!found) continue
+    const previous = await client.get('releases/assets/'+found.asset.id, true)
+    if (!Number.isSafeInteger(previous?.versionCode) || previous.versionCode < 1 || previous.versionCode >= info.build) {
+      throw Error('Build must increase for '+found.feedName)
     }
   }
+
+  // Carry forward verified auto-update archive + manifest for any unselected platform that has a live history
+  // so switching --latest never breaks auto-updates for the other platform.
+  const uploadArchives = [...archives]
+  const uploadFeeds = [...feeds]
+  const uploadSums = [...sums]
+  const inherited = []
+  const unselected = platforms.filter(p => !selected.includes(p))
+  if (unselected.length) {
+    const trustedPubkeys = buildTrustedPubkeys(info)
+    for (const other of unselected) {
+      const found = findLatestPlatformFeed(liveReleases, other)
+      if (!found) continue
+      const prevManifest = await client.get('releases/assets/'+found.asset.id, true)
+      if (!prevManifest || typeof prevManifest.file !== 'string') {
+        throw Error('Malformed inherited manifest for '+other)
+      }
+      const zipAsset = (found.release.assets || []).find(a => a.name === prevManifest.file)
+      if (!zipAsset) throw Error('Inherited release missing archive asset: '+prevManifest.file)
+      const zipBytes = client.getBytes
+        ? await client.getBytes('releases/assets/'+zipAsset.id)
+        : await client.get('releases/assets/'+zipAsset.id, true)
+      const verified = verifyManifestAndZip(prevManifest, zipBytes, other, trustedPubkeys)
+      if (uploadArchives.includes(verified.file) || installers.includes(verified.file)) {
+        throw Error('Inherited archive collides with release asset: '+verified.file)
+      }
+      writeFileSync(join(out, verified.file), Buffer.isBuffer(zipBytes) ? zipBytes : Buffer.from(zipBytes))
+      writeFileSync(join(out, found.feedName), JSON.stringify(prevManifest)+'\n')
+      uploadArchives.push(verified.file)
+      uploadFeeds.push(found.feedName)
+      uploadSums.push(verified.sha256+'  '+verified.file)
+      inherited.push({platform: other, version: verified.version, build: verified.build, file: verified.file})
+    }
+  }
+
+  writeFileSync(join(out,'SHA256SUMS.txt'),uploadSums.join('\n')+'\n')
+
   const files = names => names.map(name=>join(out,name))
-  client.gh('create',tag,'--draft','--target',info.buildSha,'--title','Offlook '+info.version,'--notes','Signed desktop builds for macOS arm64 and Windows x64.')
+  const notes = buildReleaseNotes(info, selected, inherited)
+  client.gh('create',tag,'--draft','--target',info.buildSha,'--title','Offlook '+info.version,'--notes',notes)
   try {
-    client.gh('upload',tag,...files([...archives,'SHA256SUMS.txt']))
-    client.gh('upload',tag,...files(feeds))
+    client.gh('upload',tag,...files([...installers,...uploadArchives,'SHA256SUMS.txt']))
+    client.gh('upload',tag,...files(uploadFeeds))
     client.gh('edit',tag,'--draft=false','--latest')
   } catch (err) {
     // An edit can succeed on GitHub even when the response times out.
     try {
-      if ((await listedRelease(client,tag))?.draft) client.gh('delete',tag,'--yes')
+      const refreshed = await listAllReleases(client)
+      if (refreshed.find(r=>r.tag_name===tag)?.draft) client.gh('delete',tag,'--yes')
     } catch {
       console.warn('Could not clean up draft '+tag)
     }
     throw err
   }
+  return {archives: uploadArchives, feeds: uploadFeeds, inherited}
 }
 
 export async function publish(env, dir, dryRun, client) {
   if (dryRun) env = rehearsal(env)
   else if (env.PUBLISH !== 'true' || env.OFFLOOK_TEST_NONCE) throw Error('Explicit production publishing required')
+  const selected = resolvePlatforms(env.OFFLOOK_PLATFORMS)
   const info = buildInfo(env)
   const key = signingKey(env.OFFLOOK_UPDATE_SIGNING_KEY)
   if (!info.feedBase || key.active !== info.updateKeys.active) throw Error('Feed base and matching public key required')
   const out = join(dir,dryRun?'dry-run':'release')
   mkdirSync(out,{recursive:true})
-  const archives = [], feeds = [], sums = []
-  for (const platform of platforms) {
+  const installers = [], archives = [], feeds = [], sums = []
+  for (const platform of selected) {
     const file = join(dir,platform+'.zip')
     checkArchive(file,platform,info,key)
+    const inst = installerInfo(info, platform)
+    const instBytes = checkInstaller(join(dir, inst.input), platform)
     const bytes = readFileSync(file)
     const feed = makeFeed(info,platform,bytes,key)
     const latest = 'latest-'+platform+'.json'
-    if (!dryRun) writeFileSync(join(out,feed.file),bytes)
+    if (!dryRun) {
+      writeFileSync(join(out,inst.file),instBytes)
+      writeFileSync(join(out,feed.file),bytes)
+    }
     writeFileSync(join(out,latest),JSON.stringify(feed)+'\n')
+    installers.push(inst.file)
     archives.push(feed.file)
     feeds.push(latest)
+    sums.push(digest(instBytes)+'  '+inst.file)
     sums.push(feed.sha256+'  '+feed.file)
   }
   writeFileSync(join(out,'SHA256SUMS.txt'),sums.join('\n')+'\n')
-  if (!dryRun) await publishDraft(client ?? github(env), info,out,archives,feeds)
-  const summary = {dryRun,version:info.version,build:info.build,keyId:key.id,archives,feeds}
+  let published = {archives, feeds, inherited: []}
+  if (!dryRun) published = await publishDraft(client ?? github(env), info,out,installers,archives,feeds,sums,selected)
+  const summary = {
+    dryRun, version:info.version, build:info.build, platforms:selected, keyId:key.id,
+    installers, archives:published.archives, feeds:published.feeds, inherited:published.inherited
+  }
   writeFileSync(join(out,'summary.json'),JSON.stringify(summary,null,2)+'\n')
   return summary
 }
 
-if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const mode = process.argv[2]
   if (!['--dry-run','--publish'].includes(mode)) throw Error('Expected --dry-run or --publish')
   console.log(await publish(process.env,resolve('out/archives'),mode==='--dry-run'))

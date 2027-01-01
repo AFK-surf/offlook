@@ -11,14 +11,16 @@ for arg in "$@"; do
   esac
 done
 fail() { echo "$1" >&2; exit 1; }
+if ! $required; then
+  echo "Dry run (--require-signing not set), keeping ad hoc signature"
+  exit 0
+fi
 if [[ -n ${MAC_DEVELOPER_P12_B64:-} && -n ${MAC_DEVELOPER_P12_PASSWORD:-} && -n ${MAC_SIGNING_SHA1:-} ]]; then
   use_p12=true
 elif [[ -n ${MACOS_DEVELOPER_ID_KEYCHAIN_B64_1:-} && -n ${MACOS_DEVELOPER_ID_KEYCHAIN_B64_2:-} && -n ${KEYCHAIN_PASSWORD_AFK:-} ]]; then
   use_p12=false
 else
-  if $required; then fail "Missing Developer ID P12, password and SHA1 or complete split keychain credentials"; fi
-  echo "Dry run without Developer ID credentials, keeping ad hoc signature"
-  exit 0
+  fail "Missing Developer ID P12, password and SHA1 or complete split keychain credentials"
 fi
 if $notarize; then
   [[ -n ${ASC_PRIVATE_KEY_B64:-} && -n ${ASC_KEY_ID:-} && -n ${ASC_ISSUER_ID:-} ]] || fail "Missing ASC notarization credentials"
@@ -91,24 +93,47 @@ if [[ -f "$bin/offlook-cli" ]]; then sign "$bin/offlook-cli"; fi
 sign "$bin/OfflookDesktop"
 sign "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-if $notarize; then
-  ditto -c -k --keepParent "$app" "$tmp/submit.zip"
-  auth=(--key "$tmp/AuthKey.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
-  rc=0
-  xcrun notarytool submit "$tmp/submit.zip" --wait --timeout 8m "${auth[@]}" --output-format json > "$tmp/result.json" || rc=$?
-  status=$(plutil -extract status raw "$tmp/result.json" 2>/dev/null || true)
+notarize_submit() {
+  local target="$1"
+  local result_file="$2"
+  local rc=0
+  xcrun notarytool submit "$target" --wait --timeout 8m "${auth[@]}" --output-format json > "$result_file" || rc=$?
+  local status
+  status=$(plutil -extract status raw "$result_file" 2>/dev/null || true)
   if [[ "$rc" != 0 || "$status" != Accepted ]]; then
-    id=$(plutil -extract id raw "$tmp/result.json" 2>/dev/null || true)
+    local id
+    id=$(plutil -extract id raw "$result_file" 2>/dev/null || true)
     if [[ "$id" =~ ^[a-fA-F0-9-]{36}$ ]]; then
       xcrun notarytool log "$id" "${auth[@]}" >&2 || true
     fi
-    fail "Notarization failed (${status:-unknown}, exit $rc)"
+    fail "Notarization failed for $(basename "$target") (${status:-unknown}, exit $rc)"
   fi
+}
+if $notarize; then
+  ditto -c -k --keepParent "$app" "$tmp/submit.zip"
+  auth=(--key "$tmp/AuthKey.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+  notarize_submit "$tmp/submit.zip" "$tmp/result.json"
   xcrun stapler staple "$app"
   if [[ -f "$app/Contents/CodeResources" ]]; then chmod 0644 "$app/Contents/CodeResources"; fi
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"
 fi
+# Clear stale unsigned/ad-hoc artifacts before writing signed outputs so a failed run never leaves mixed states.
+out_dir="$(dirname "$app")"
+rm -f "$out_dir/Offlook-mac.zip" "$out_dir/Offlook-mac.dmg"
 # The published ZIP must contain the final signature and, if requested, the ticket.
 ditto -c -k --keepParent "$app" "$tmp/Offlook-mac.zip"
-mv "$tmp/Offlook-mac.zip" "$(dirname "$app")/Offlook-mac.zip"
+
+# Build the user-facing DMG from the signed/stapled .app, then sign and notarize the DMG itself.
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+bash "$script_dir/build-dmg.sh" "$app" "$tmp/Offlook-mac.dmg"
+codesign --keychain "$kc" --timestamp --force --sign "$identity" "$tmp/Offlook-mac.dmg"
+codesign --verify --verbose=2 "$tmp/Offlook-mac.dmg"
+if $notarize; then
+  notarize_submit "$tmp/Offlook-mac.dmg" "$tmp/dmg-result.json"
+  xcrun stapler staple "$tmp/Offlook-mac.dmg"
+  xcrun stapler validate "$tmp/Offlook-mac.dmg"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$tmp/Offlook-mac.dmg"
+fi
+mv -f "$tmp/Offlook-mac.zip" "$out_dir/Offlook-mac.zip"
+mv -f "$tmp/Offlook-mac.dmg" "$out_dir/Offlook-mac.dmg"
