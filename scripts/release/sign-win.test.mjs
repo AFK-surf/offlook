@@ -21,7 +21,7 @@ test('scan every PE, including nested executables, reject malformed inputs', t =
 })
 
 const env = {CERTUM_SIMPLYSIGN_USER:'demo@example.com',CERTUM_SIMPLYSIGN_TOTP_SECRET:'otpauth://totp/test?secret=ab-cd',
-  OFFLOOK_JSIGN_JAR:'test.jar',OFFLOOK_UPDATE_SIGNING_KEY:'private',Path:'bin'}
+  GH_TOKEN:'fixture',OFFLOOK_JSIGN_JAR:'test.jar',OFFLOOK_UPDATE_SIGNING_KEY:'private',Path:'bin'}
 const valid = {status:'Valid',timestamp:true,publisher:PUBLISHER}
 const report = row => ({status:0,stdout:JSON.stringify([row])})
 

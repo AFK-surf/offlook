@@ -87,9 +87,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
+          key: pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock', 'offlook/cmd/offlook_updater/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
           restore-keys: |
-            pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-
+            pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock', 'offlook/cmd/offlook_updater/pion.lock') }}-
             pion-cas-windows-${{ env.PION_SHA }}-
 
       - name: Set up MSYS2 (pionc bootstrap)
@@ -177,7 +177,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         timeout-minutes: 1
         shell: bash
-        run: python -I offlook/.github/scripts/pack_ci_cas.py offlook/pion.lock offlook/cmd/mail_app/pion.lock
+        run: python -I offlook/.github/scripts/pack_ci_cas.py offlook/pion.lock offlook/cmd/mail_app/pion.lock offlook/cmd/offlook_updater/pion.lock
 
       - name: Save pionc CAS
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pack-cas.outputs.ok == 'true'
@@ -186,7 +186,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
+          key: pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock', 'offlook/cmd/offlook_updater/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
 
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3

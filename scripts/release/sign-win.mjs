@@ -39,7 +39,7 @@ export function credentials(env) {
 
 export function childEnv(env) {
   return Object.fromEntries(Object.entries(env).filter(([k]) =>
-    !/^(CERTUM_|OFFLOOK_|MAC_DEVELOPER_|MACOS_|ASC_|CLOUDFLARE_|PSModulePath|KEYCHAIN_)/i.test(k)))
+    !/^(CERTUM_|OFFLOOK_|MAC_DEVELOPER_|MACOS_|ASC_|PSModulePath|KEYCHAIN_)|_(TOKEN|ACCOUNT_ID)$/i.test(k)))
 }
 
 export function verify(files, env = process.env, run = spawnSync) {

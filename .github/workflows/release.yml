@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: offlook-r2-release
+  group: offlook-release
   cancel-in-progress: false
 
 env:
@@ -58,6 +58,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Require release tags to point into main history
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -68,9 +72,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUILD: ${{ inputs.build_number }}
-          OFFLOOK_UPDATE_SIGNING_KEY: ${{ secrets.OFFLOOK_UPDATE_SIGNING_KEY }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}
 
       - name: Check 60s duration target
         if: always()
@@ -247,6 +249,8 @@ jobs:
           if (( seconds > 60 )); then echo "::warning title=CI duration > 60s::Took ${seconds}s"; fi
 
   publish:
+    permissions:
+      contents: write
     needs: [prepare, build-macos, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
@@ -273,24 +277,22 @@ jobs:
           pattern: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-*
           merge-multiple: true
           path: out/archives
-      - if: env.PUBLISH == 'true'
-        run: npm install --global --ignore-scripts wrangler@4.177.0
-      - name: Check both archives, sign feeds and publish last
+      - name: Verify both archives and publish the complete draft
         env:
-          OFFLOOK_UPDATE_SIGNING_KEY: ${{ secrets.OFFLOOK_UPDATE_SIGNING_KEY }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          OFFLOOK_RELEASES_BUCKET: ${{ vars.OFFLOOK_RELEASES_BUCKET || secrets.OFFLOOK_RELEASES_BUCKET || 'offlook-releases' }}
+          GH_TOKEN: ${{ env.PUBLISH == 'true' && github.token || '' }}
+          OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}
         run: |
           if [[ "$PUBLISH" == true ]]; then
-            node scripts/release/publish-r2-release.mjs --publish
+            node scripts/release/publish-release.mjs --publish
           else
-            node scripts/release/publish-r2-release.mjs --dry-run
+            node scripts/release/publish-release.mjs --dry-run
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-manifests
-          path: out/archives/*/*.json
+          path: |
+            out/archives/*/*.json
+            out/archives/*/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Check 60s duration target

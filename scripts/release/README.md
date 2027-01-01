@@ -1,16 +1,29 @@
-# Desktop releases
+# Desktop releases on GitHub
 
-Run **Release Offlook** from main. Enter a three-part version and a positive build number greater than both live builds. A vX.Y.Z tag publishes immediately using 200 plus the workflow run number. After a manual release with a larger build, use manual publishing until the counter catches up.
+Run **Release Offlook** from main. Enter a three-part version and a positive build number higher than both live builds. Leave `publish_release` off for a rehearsal. A push of a `vX.Y.Z` tag publishes a commit from main history using 200 plus the workflow run number. If a previous manual build is higher, continue using manual publishing until the counter catches up.
 
-Keep the GitHub environment named `release` restricted to main and v* tags. Configure these values there.
+## Configuration
 
-- Set `OFFLOOK_PUBLIC_RELEASE_BASE_URL` to the public HTTPS bucket root, `OFFLOOK_UPDATE_PUBLIC_KEY` to the base64 Ed25519 public key and secret `OFFLOOK_UPDATE_SIGNING_KEY` to its base64 32-byte seed. For rotation, ship `OFFLOOK_UPDATE_NEXT_PUBLIC_KEY` first and allow existing clients to adopt it before changing signers.
-- Set secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for object reads and writes. The bucket defaults to `offlook-releases`. Override with `OFFLOOK_RELEASES_BUCKET`.
+Restrict the GitHub environment `release` to main and `v*` tags.
+
+- Set `OFFLOOK_UPDATE_PUBLIC_KEY` to the base64 Ed25519 public key and secret `OFFLOOK_UPDATE_SIGNING_KEY` to its base64 32-byte seed. For rotation, ship `OFFLOOK_UPDATE_NEXT_PUBLIC_KEY` first and allow clients to adopt it before changing signers.
+- The feed defaults to `https://github.com/AFK-surf/offlook/releases/latest/download`. Only override `OFFLOOK_PUBLIC_RELEASE_BASE_URL` for an HTTPS endpoint serving the same flat asset names.
 - Set `CERTUM_SIMPLYSIGN_USER` and `CERTUM_SIMPLYSIGN_TOTP_SECRET` for Authenticode. An optional `OFFLOOK_WIN_SIGN_PUBLISHER` overrides the expected certificate common name.
 - For Developer ID use `MAC_DEVELOPER_P12_B64`, `MAC_DEVELOPER_P12_PASSWORD`, `MAC_SIGNING_SHA1` and the existing notarization key (`ASC_PRIVATE_KEY_B64`, `ASC_KEY_ID`, `ASC_ISSUER_ID`). The legacy split keychain is also supported.
 
-By default the run signs Windows, allows ad hoc macOS builds when credentials are absent and uploads only dry-run artifacts to Actions. Missing update configuration selects disposable test keys and an unreachable feed. Never distribute rehearsal builds. Publishing requires both platform signatures, notarization and production credentials.
+## Publication
 
-The workflow is the single writer. It checks existing objects directly on R2 before writing. Both ZIPs and the Windows copy ending in -buildNN.zip (required by the host) precede either latest feed. Each feed changes in one object write. R2 does not switch two keys transactionally. After a partial upload, use a new version and higher build.
+Publishing requires both platform signatures and macOS notarization. Only the publish job has repository write permission. It uses the built-in GitHub token. The job checks both ZIPs against their expected metadata and keys, rejects existing releases and checks both available manifests on the latest stable release for increasing build numbers.
 
-Local packages default to version 0.2.0, build 200 and updates disabled. Set `OFFLOOK_VERSION`, `OFFLOOK_BUILD_NUMBER`, `OFFLOOK_FEED_BASE` and the public keys before building. With both platform ZIPs under `out/archives` named macos-arm64.zip and windows-x64.zip, run `node scripts/release/publish-r2-release.mjs --dry-run` to verify metadata and generate signed manifests locally.
+The job creates a draft for the build commit and uploads the following assets in order.
+
+1. `Offlook-<version>-macos-arm64.zip`, `Offlook-<version>-windows-x64-build<NN>.zip` and `SHA256SUMS.txt`. The Windows host reads the trial build number from the ZIP name.
+2. `latest-macos-arm64.json` and `latest-windows-x64.json`. Each signed manifest names the ZIP beside it.
+
+One final edit publishes the draft as latest. If an upload fails, inspect and discard the incomplete draft before retrying. Never publish it manually or replace a published asset.
+
+## Rehearsals
+
+By default the workflow signs Windows and allows ad hoc macOS builds when credentials are absent. Every rehearsal uses a fresh test key and `https://offlook.invalid`, even with production credentials configured. Only Actions artifacts are uploaded. Never distribute rehearsal packages.
+
+Local builds normally disable updates. To rehearse, export `PUBLISH=false` and a fresh `OFFLOOK_TEST_NONCE` from `openssl rand -hex 32` for both builds and the dry run. Run `node scripts/release/configure-build.mjs` with `GITHUB_ENV` pointing to an empty temporary file and export its values before building. Place the two ZIPs under `out/archives` as `macos-arm64.zip` and `windows-x64.zip`. Run `node scripts/release/publish-release.mjs --dry-run` to check the archives and generate the signed manifests locally.

@@ -28,27 +28,59 @@ team=${APPLE_TEAM_ID:-D9AAN3VJK8}
 app="$(cd "$(dirname "$0")/../.." && pwd)/out/build/Offlook.app"
 tmp=$(mktemp -d)
 kc="$tmp/sign.keychain-db"
+orig_kcs=()
+restore=false
 cleanup() {
-  security delete-keychain "$kc" >/dev/null 2>&1 || true
+  local rc=$?
+  if $restore && ! security list-keychains -d user -s ${orig_kcs[@]+"${orig_kcs[@]}"}; then
+    echo "Could not restore keychain search list" >&2
+    rc=1
+  fi
+  if [[ -f "$kc" ]] && ! security delete-keychain "$kc"; then rc=1; fi
   rm -rf "$tmp"
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# create-keychain may itself change the search list.
+security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$tmp/search-list"
+while IFS= read -r path; do
+  [[ -z "$path" ]] || orig_kcs+=("$path")
+done < "$tmp/search-list"
+restore=true
 if $use_p12; then
   password=$(openssl rand -hex 32)
   security create-keychain -p "$password" "$kc"
-  security unlock-keychain -p "$password" "$kc"
   printf %s "$MAC_DEVELOPER_P12_B64" | base64 -D > "$tmp/sign.p12"
-  security import "$tmp/sign.p12" -k "$kc" -P "$MAC_DEVELOPER_P12_PASSWORD" -T /usr/bin/codesign
 else
   password=$KEYCHAIN_PASSWORD_AFK
   printf %s "$MACOS_DEVELOPER_ID_KEYCHAIN_B64_1" "$MACOS_DEVELOPER_ID_KEYCHAIN_B64_2" | base64 -D > "$kc"
-  security unlock-keychain -p "$password" "$kc"
+fi
+security unlock-keychain -p "$password" "$kc"
+security list-keychains -d user -s "$kc" ${orig_kcs[@]+"${orig_kcs[@]}"}
+if $use_p12; then
+  security import "$tmp/sign.p12" -k "$kc" -P "$MAC_DEVELOPER_P12_PASSWORD" -T /usr/bin/codesign
 fi
 security set-keychain-settings -lut 1800 "$kc"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$kc" >/dev/null
-identity=$(security find-identity -v -p codesigning "$kc" |
-  awk -v team="($team)" -v id="${MAC_SIGNING_SHA1:-}" '/Developer ID Application:/ && index($0,team) && (!id || toupper(id)==$2) {print $2}')
+find_identity() {
+  security find-identity -v -p codesigning "$kc" |
+    awk -v team="($team)" -v id="${MAC_SIGNING_SHA1:-}" '/Developer ID Application:/ && index($0,team) && (!id || toupper(id)==$2) {print $2}'
+}
+identity=$(find_identity)
+if [[ -z "$identity" ]]; then
+  for cert in DeveloperIDCA DeveloperIDG2CA; do
+    curl --fail --silent --show-error --max-time 15 "https://www.apple.com/certificateauthority/$cert.cer" -o "$tmp/$cert.cer"
+    security import "$tmp/$cert.cer" -k "$kc" >/dev/null
+  done
+  identity=$(find_identity)
+fi
 [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || fail "Expected one matching Developer ID Application identity"
+if $notarize; then
+  printf %s "$ASC_PRIVATE_KEY_B64" | base64 -D > "$tmp/AuthKey.p8"
+fi
+umask 022
 sign() {
   codesign --keychain "$kc" --options runtime --timestamp --force --sign "$identity" "$1"
 }
@@ -60,12 +92,20 @@ sign "$bin/OfflookDesktop"
 sign "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 if $notarize; then
-  printf %s "$ASC_PRIVATE_KEY_B64" | base64 -D > "$tmp/AuthKey.p8"
   ditto -c -k --keepParent "$app" "$tmp/submit.zip"
-  xcrun notarytool submit "$tmp/submit.zip" --wait --timeout 8m --key "$tmp/AuthKey.p8" \
-    --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --output-format json > "$tmp/result.json"
-  [[ $(plutil -extract status raw "$tmp/result.json") == Accepted ]] || fail "Notarization was not accepted"
+  auth=(--key "$tmp/AuthKey.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+  rc=0
+  xcrun notarytool submit "$tmp/submit.zip" --wait --timeout 8m "${auth[@]}" --output-format json > "$tmp/result.json" || rc=$?
+  status=$(plutil -extract status raw "$tmp/result.json" 2>/dev/null || true)
+  if [[ "$rc" != 0 || "$status" != Accepted ]]; then
+    id=$(plutil -extract id raw "$tmp/result.json" 2>/dev/null || true)
+    if [[ "$id" =~ ^[a-fA-F0-9-]{36}$ ]]; then
+      xcrun notarytool log "$id" "${auth[@]}" >&2 || true
+    fi
+    fail "Notarization failed (${status:-unknown}, exit $rc)"
+  fi
   xcrun stapler staple "$app"
+  if [[ -f "$app/Contents/CodeResources" ]]; then chmod 0644 "$app/Contents/CodeResources"; fi
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"
 fi

@@ -1,6 +1,6 @@
 // Exercise both manifest paths with a fresh, in-memory signing key on every Pion test run.
 import {randomBytes} from 'node:crypto'
-import {signingKey,makeFeed,platforms} from './publish-r2-release.mjs'
+import {signingKey,makeFeed,platforms} from './publish-release.mjs'
 const key = signingKey(randomBytes(32).toString('base64'))
 const meta = {version:'0.3.0',build:300,channel:'stable'}
 const result = {key:key.active}

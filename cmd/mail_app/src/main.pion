@@ -187,7 +187,7 @@ pub fn main(world : World) -> Int {
   let ms_secret = hostapi::env("OFFLOOK_MICROSOFT_CLIENT_SECRET").trim()
   let _ = fs_ops::mkdir_p(data_dir, mode=448)
   let (worker, ctx) : (ui::Worker[WorkerReq, WorkerResp], ui::WorkerCtx[WorkerReq, WorkerResp]) =
-    ui::Worker::pair()
+  ui::Worker::pair()
 
   // Spawn dedicated background worker thread owning SQLite + Keyring + Network IO.
   // Never touches render-thread `hostapi`; relays OS notifications back via `WorkerResp`.
@@ -392,7 +392,6 @@ pub fn main(world : World) -> Int {
       },
       callbacks=cbs,
     )
-    ui::after_drawn_frame(fn(){ hostapi::update_mark_ready() })
     match updates {
       Some(cfg) => start_updates(app_world,cfg,root,state)
       None => ()
@@ -401,11 +400,15 @@ pub fn main(world : World) -> Int {
     state_ref.v = Some(state)
 
     // Bind worker responses to render thread.
+    let marked_ready = signals::ref_new(false)
     worker.bind_in(root, fn(resp : WorkerResp) -> Unit {
       match resp {
         .Event(raw) =>
         match decode_event(raw) {
-          Some(ev) => state.apply_event(ev)
+          Some(ev) => {
+            state.apply_event(ev)
+            mark_ready_after_snapshot(ev, marked_ready)
+          }
           None => ()
         }
         .AddConnecting(seq, label) => state.set_add_account_step(.Connecting(label), attempt_seq=seq)
@@ -522,8 +525,20 @@ pub fn main(world : World) -> Int {
   0
 }
 
+// Require the local database and its first rendered snapshot, independent of network sync.
+fn mark_ready_after_snapshot(ev : mail_core::AppEvent, marked_ready : signals::Ref[Bool]) -> Unit {
+  if !marked_ready.v && ev is .SnapshotUpdated(_) {
+    marked_ready.v = true
+    ui::after_drawn_frame(fn() { hostapi::update_mark_ready() })
+  }
+}
+
+fn executable_dir(exe : String) -> String {
+  let mut i=exe.length()
+  while i>0 && exe.code_unit_at(i-1)!=47 && exe.code_unit_at(i-1)!=92{i=i-1}
+  exe.slice(0,i)
+}
+
 fn companion_path(exe:String,windows:Bool)->String{
- let mut i=exe.length()
- while i>0 && exe.code_unit_at(i-1)!=47 && exe.code_unit_at(i-1)!=92{i=i-1}
- exe.slice(0,i)+if windows{"offlook-cli.exe"}else{"offlook"}
+  executable_dir(exe)+if windows{"offlook-cli.exe"}else{"offlook"}
 }
