@@ -11,7 +11,12 @@ Checks:
 from pathlib import Path
 import re
 import sys
-import tomllib
+import json
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -102,21 +107,66 @@ def check_workflows():
     return errors
 
 
+def read_manifest(path):
+    text = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(text)
+
+    # Apple's Python 3.9 lacks tomllib. Accept only the single-line inline
+    # tables and string arrays used by the dependency sections in this repo.
+    result = {}
+    section = ""
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            section = line.strip("[] ")
+            continue
+        if section not in ("workspace.dependencies", "dependencies", "dev-dependencies", "native"):
+            continue
+        key, _, value = line.partition("=")
+        value = re.sub(r'([{,])\s*([\w-]+)\s*=', r'\1"\2":', value)
+        try:
+            result.setdefault(section, {})[key.strip()] = json.loads(value)
+        except ValueError as exc:
+            raise ValueError(f"{path.relative_to(ROOT)}:{lineno}: unsupported manifest entry") from exc
+    if "workspace.dependencies" in result:
+        result["workspace"] = {"dependencies": result.pop("workspace.dependencies")}
+    return result
+
+
 def check_cli():
-    """The CLI must stay local, including dependencies of sibling packages."""
-    allowed = {"json", "os", "fs", "mail_core", "mail_store", "mail_html", "fs_ops",
-               "strs", "sqlite", "fts", "html", "ical", "url", "base64"}
+    """Follow all local workspace edges, allowing only known offline leaves."""
+    workspace = read_manifest(ROOT / "pion.toml")["workspace"]["dependencies"]
+    allowed_external = {"fs_ops", "strs", "sqlite", "fts", "html", "ical", "url", "base64"}
+    pending = [ROOT / "cmd/offlook_cli/pion.toml"]
+    visited = set()
     errors = []
-    for path in [ROOT / "cmd/offlook_cli/pion.toml", *(
-            ROOT / "packages" / pkg / "pion.toml" for pkg in ("mail_core", "mail_store", "mail_html"))]:
-        manifest = tomllib.loads(path.read_text())
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        rel = path.relative_to(ROOT)
+        manifest = read_manifest(path)
         for group in ("dependencies", "dev-dependencies"):
             for name, src in manifest.get(group, {}).items():
-                if name not in allowed or not (src == {"workspace": True} or src == {"std": True}):
-                    errors.append(f"{path.name}: unexpected CLI dependency {name}")
+                if src == {"std": True} and name in {"json", "os", "fs"}:
+                    continue
+                if src == {"workspace": True}:
+                    target = workspace.get(name, {})
+                    if "path" in target:
+                        child = (ROOT / target["path"] / "pion.toml").resolve()
+                        if child.is_relative_to(ROOT) and child.is_file():
+                            pending.append(child)
+                            continue
+                    elif name in allowed_external and target.get("subdir") == "packages/" + name:
+                        continue
+                errors.append(f"{rel}: unexpected CLI dependency {name}")
         for name in manifest.get("native", {}).get("allow_deps", []):
             if name not in {"sqlite", "fs_ops"}:
-                errors.append(f"unexpected native CLI dependency {name}")
+                errors.append(f"{rel}: unexpected native CLI dependency {name}")
     return errors
 
 

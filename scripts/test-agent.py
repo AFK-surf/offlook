@@ -83,6 +83,38 @@ def exercise(binary, root):
     assert db.execute("SELECT count(*) FROM outbox").fetchone() == (0,)
     assert db.execute("SELECT count(*) FROM agent_drafts WHERE actor='Codex'").fetchone() == (2,)
     assert db.execute("SELECT value FROM runtime_meta WHERE key='external_change_seq'").fetchone() == ("9",)
+    # An empty line is not a request. EOF also terminates the last non-empty line.
+    ping = json.dumps(dict(jsonrpc="2.0", id=7, method="ping"))
+    replies = subprocess.check_output(
+        [binary, "mcp", "--data-dir", root], input="\n\r\n" + ping + "\r\n \n" + ping,
+        text=True, timeout=5)
+    assert [json.loads(line) for line in replies.splitlines()] == [
+        {"id": 7, "jsonrpc": "2.0", "result": {}}] * 2
+    assert cli("status", "--data-dir", str(root) + "\\")["accounts"][0]["id"] == "a"
+
+    def addresses(*emails):
+        return json.dumps([{"name": "", "email": email} for email in emails])
+
+    db.execute("UPDATE messages SET thread_id='team',to_json=?,cc_json=?,references_json=? WHERE id='0'",
+               (addresses("lin@example.com", "kenji@example.com"),
+                addresses("KENJI@example.com", "maya@example.org"), '["","<0@example.com>"]'))
+    db.execute("UPDATE messages SET thread_id='team',folder='archive',from_email='LIN@example.com',"
+               "sent_at_ms=2000 WHERE id='1'")
+    db.execute("UPDATE messages SET from_email='Lin@example.com',message_id='',to_json=?,cc_json=? WHERE id='2'",
+               (addresses("kai@example.com"), addresses("lin@example.com", "kenji@example.com")))
+    db.commit()
+
+    def reply_headers(tid):
+        draft_id = cli("draft", "--reply", tid, "--body", "Thanks")["draft_id"]
+        to, cc, parent, refs = db.execute(
+            "SELECT to_json,cc_json,in_reply_to,references_json FROM agent_drafts WHERE id=?",
+            (draft_id,)).fetchone()
+        return ([a["email"] for a in json.loads(to)], [a["email"] for a in json.loads(cc)],
+                parent, json.loads(refs))
+
+    assert reply_headers("team") == (["kai@example.com", "kenji@example.com"], ["maya@example.org"],
+                                     "<0@example.com>", ["<0@example.com>"])
+    assert reply_headers("t2") == (["kai@example.com"], ["kenji@example.com"], "", [])
     db.close()
 
 

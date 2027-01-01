@@ -136,7 +136,7 @@ pub struct MailUiState {
   pub agent_dialog:desktop_ui::DialogHost
   pub cli_path:signals::Ref[String]
   agent_fields:Map[String,ui::Field]
-  review_request:signals::Signal[Int]
+  review_request:signals::Signal[String]
   pub manage_dialog : desktop_ui::DialogHost
   pub confirm_remove_dialog : desktop_ui::AlertDialogHost
   pub notices : desktop_ui::SonnerHost
@@ -264,7 +264,7 @@ fn make_state_core(
     agent_dialog:desktop_ui::DialogHost::new(),
     cli_path:ui::ref_new("offlook"),
     agent_fields:Map::new(),
-    review_request:signals::signal(0),
+    review_request:signals::signal(""),
     manage_dialog: desktop_ui::DialogHost::new(),
     confirm_remove_dialog: desktop_ui::AlertDialogHost::new(),
     notices: desktop_ui::SonnerHost::new(key="offlook-notices"),
@@ -844,25 +844,10 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   }
   let last = msgs[msgs.length() - 1]
   self.ensure_message_expanded(last.id)
-  let reply_to = reply_recipients(snap)
   self.draft_seq.v = self.draft_seq.v + 1
-  let reply_refs : Array[String] = []
-  for r in last.references {
-    reply_refs.push(r)
-  }
-  if last.message_id != "" && !reply_refs.contains(last.message_id) {
-    reply_refs.push(last.message_id)
-  }
-  let draft = mail_core::DraftPayload::{
-    draft_id: "reply-\{self.draft_seq.v}",
-    account_id: last.account_id,
-    to: reply_to,
-    cc: [],
-    subject: if last.subject.starts_with("Re:") { last.subject } else { "Re: " + last.subject },
-    body_text: body,
-    in_reply_to: Some(last.message_id),
-    references: reply_refs,
-    ical_reply: None,
+  let draft = match mail_core::reply_draft(msgs, snap.accounts, "reply-\{self.draft_seq.v}", body) {
+    Some(d) => d
+    None => return
   }
   self.record_pending_send(draft, tid, true)
   self.reply_drafts.remove(tid)

@@ -4,7 +4,6 @@ import "fs"
 import "fs_ops"
 import "mail_store"
 import "mail_core"
-import "strs"
 
 fn param_schema(kind:String)->json::JsonValue{
   match kind {
@@ -63,7 +62,7 @@ fn run(name:String,v:json::JsonValue,dir:String,actor_name:String,now:Int64)->Re
     match fs_ops::mkdir_p(dir,mode=448){Ok(_)=>() Err(e)=>return Err(e.message())}
     // Reopen on every tool call so a long-lived MCP process sees the latest App sync.
     let hydrate=name=="search" && !mail_core::parse_query(str(v,"query")).terms.is_empty()
-    let store=match mail_store::MailStore::open(strs::trim_suffix(dir,"/")+"/offlook.db",external=true,hydrate=hydrate){
+    let store=match mail_store::MailStore::open(mail_core::data_path(dir, "offlook.db"),external=true,hydrate=hydrate){
       Ok(s)=>s Err(e)=>return Err(e.message())
     }
     let result=(op.execute)(Context::{store,dir,actor:actor_name,now},v)
@@ -106,25 +105,37 @@ fn rpc(line:String,dir:String,actor_name:String,now:Int64)->String{
   json::stringify(.JObj([json::field("jsonrpc",.JStr("2.0")),json::field("id",id),json::field("result",result)]))
 }
 
-fn serve(w:World,dir:String,actor_name:String)->Int{
-  let mut line=StringBuilder::new()
-  while true{
-    let bytes=match os::stdin_read(w,16384){Ok(Some(b))=>b Ok(None)=>break Err(_)=>return 1}
-    let mut start=0
-    let mut i=0
-    while i<bytes.length(){
-      if bytes[i].to_int()==10{
-        line.write_string(bytes.slice(start,i).to_string())
-        let reply=rpc(line.to_string(),dir,actor_name,clock_now_ms(w))
-        if reply!=""{if os::stdout_write_str(w,reply+"\n") is Err(_){return 1}}
-        line=StringBuilder::new()
-        start=i+1
-      }
-      i=i+1
+fn serve(w : World, dir : String, actor_name : String) -> Int {
+  let respond = fn(line : String) -> Bool {
+    if line.trim() == "" {
+      return true
     }
-    line.write_string(bytes.slice(start,bytes.length()).to_string())
+    let reply = rpc(line, dir, actor_name, clock_now_ms(w))
+    reply == "" || os::stdout_write_str(w, reply + "\n") is Ok(_)
   }
-  0
+  let mut line = StringBuilder::new()
+  while true {
+    let bytes = match os::stdin_read(w, 16384) {
+      Ok(Some(b)) => b
+      Ok(None) => break
+      Err(_) => return 1
+    }
+    let mut start = 0
+    let mut i = 0
+    while i < bytes.length() {
+      if bytes[i].to_int() == 10 {
+        line.write_string(bytes.slice(start, i).to_string())
+        if !respond(line.to_string()) {
+          return 1
+        }
+        line = StringBuilder::new()
+        start = i + 1
+      }
+      i = i + 1
+    }
+    line.write_string(bytes.slice(start, bytes.length()).to_string())
+  }
+  if respond(line.to_string()) { 0 } else { 1 }
 }
 
 fn cli(w:World,args:Array[String])->Result[Int,String]{

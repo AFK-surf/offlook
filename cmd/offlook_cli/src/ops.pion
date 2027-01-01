@@ -2,7 +2,6 @@ import "json"
 import "mail_store"
 import "mail_core"
 import "mail_html"
-import "strs"
 
 struct Context {
   store:mail_store::MailStore
@@ -134,30 +133,51 @@ fn mark(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreEr
 
 fn draft(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
   let tid=str(v,"reply")
-  let mut to=str(v,"to").trim()
-  let mut subject=str(v,"subject")
-  let mut account=str(v,"account")
-  let mut parent:Option[String]=None
-  let refs:Array[String]=[]
-  if tid!=""{
-    if account!="" || to!="" || subject!=""{return Err(.InvalidInput("reply cannot override headers"))}
-    let ms=c.store.thread_messages(tid)?
-    let m=ms[ms.length()-1]
-    account=m.account_id
-    to=m.from.email
-    if m.folder==.Sent && !m.to.is_empty(){to=m.to[0].email}
-    subject=if strs::to_ascii_lower(m.subject).starts_with("re:"){m.subject}else{"Re: "+m.subject}
-    parent=Some(m.message_id)
-    for r in m.references{refs.push(r)}
-    refs.push(m.message_id)
-  }else{
-    if account.trim()==""{return Err(.InvalidInput("missing account"))}
-    account=account_id(c,account)?
-    if subject.trim()==""{return Err(.InvalidInput("missing subject"))}
+  let to = str(v, "to").trim()
+  let subject = str(v, "subject")
+  let account = str(v, "account")
+  let body = str(v, "body")
+  if body.trim() == "" {
+    return Err(.InvalidInput("missing body"))
   }
-  if !to.contains("@") || to.contains(",") || to.contains(";") || str(v,"body").trim()==""{return Err(.InvalidInput("expected one recipient and a body"))}
-  for h in [to,subject]{if h.contains("\r") || h.contains("\n"){return Err(.InvalidInput("invalid header"))}}
-  let d=mail_core::DraftPayload::{draft_id:"",account_id:account,to:[mail_core::Address::new("",to)],cc:[],subject,body_text:str(v,"body"),in_reply_to:parent,references:refs,ical_reply:None}
+  let d = if tid != "" {
+    if account != "" || to != "" || subject != "" {
+      return Err(.InvalidInput("reply cannot override headers"))
+    }
+    let messages = c.store.thread_messages(tid)?
+    match mail_core::reply_draft(messages, c.store.list_accounts()?, "", body) {
+      Some(reply) => reply
+      None => return Err(.InvalidInput("no reply recipient or account"))
+    }
+  } else {
+    if account.trim() == "" || subject.trim() == "" {
+      return Err(.InvalidInput("missing account or subject"))
+    }
+    mail_core::DraftPayload::{
+      draft_id: "", account_id: account_id(c, account)?, to: [mail_core::Address::new("", to)],
+      cc: [], subject, body_text: body, in_reply_to: None, references: [], ical_reply: None,
+    }
+  }
+  for group in [d.to, d.cc] {
+    for addr in group {
+      if !addr.email.contains("@") || addr.email.contains(",") || addr.email.contains(";") {
+        return Err(.InvalidInput("invalid recipient"))
+      }
+      for value in [addr.name, addr.email] {
+        if value.contains("\r") || value.contains("\n") {
+          return Err(.InvalidInput("invalid header"))
+        }
+      }
+    }
+  }
+  if d.subject.contains("\r") || d.subject.contains("\n") {
+    return Err(.InvalidInput("invalid subject"))
+  }
+  for id in d.references {
+    if id.contains("\r") || id.contains("\n") {
+      return Err(.InvalidInput("invalid reference"))
+    }
+  }
   let id=c.store.create_agent_draft(tid,actor(c,v),d,c.now)?
   Ok(.JObj([json::field("draft_id",.JStr(id)),json::field("status",.JStr("pending")),json::field("message",.JStr("已保存待确认草稿，需在 Offlook App 中确认发送"))]))
 }

@@ -1,0 +1,38 @@
+test "reply skips own inbox or archived follow-ups and deduplicates addresses and references" {
+  let accounts = [Account::{id:"a", email:"Lin@example.com", display_name:"Work", provider:.Gmail,
+    cursor:None, status:.Idle, muted:false}]
+  let own = Address::new("Me", "LIN@example.com")
+  let maya = Address::new("Maya", "maya@example.org")
+  let kenji = Address::new("Kenji", "kenji@example.com")
+  let kai = Address::new("Kai", "kai@example.org")
+  let incoming = Message::{
+    ..sample_msg("1", "a", "<m>", from=maya),
+    to: [own, kenji, maya],
+    cc: [Address::new("", "KENJI@example.com"), kai, own],
+    references: ["", "<a>", "<a>", "<m>"],
+  }
+  let follow = Message::{ ..sample_msg("2", "a", "  ", from=own), to:[kai], cc:[kenji, own] }
+  for folder in [FolderKind::Archive, FolderKind::Inbox] {
+    let messages = [incoming, Message::{ ..follow, folder }]
+    let draft = match reply_draft(messages, accounts, "", "reply") {
+      Some(d) => d
+      None => panic("missing reply")
+    }
+    assert(draft.to == [maya, kenji])
+    assert(draft.cc == [kai])
+    assert(draft.in_reply_to == Some("<m>"))
+    assert(draft.references == ["<a>", "<m>"])
+  }
+  let only_own = [Message::{ ..follow, to:[maya] }, follow]
+  let reply = match reply_draft(only_own, accounts, "", "reply") {
+    Some(d) => d
+    None => panic("missing self follow-up")
+  }
+  assert(reply.to == [kai] && reply.cc == [kenji])
+  assert(reply.in_reply_to == None && reply.references.is_empty())
+}
+
+test "database paths normalize trailing separators" {
+  assert(data_path("C:\\mail\\/", "offlook.db") == "C:\\mail/offlook.db")
+  assert(data_path("/", "offlook.db") == "/offlook.db")
+}

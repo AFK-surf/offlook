@@ -1,0 +1,80 @@
+///| Use the same reply headers for interactive replies and pending Agent drafts.
+///| Messages are in chronological order. Folder membership never proves authorship.
+pub fn reply_draft(
+  messages : Array[Message],
+  accounts : Array[Account],
+  draft_id : String,
+  body_text : String,
+) -> Option[DraftPayload] {
+  if messages.is_empty() {
+    return None
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let account_id = messages[messages.length() - 1].account_id
+  let mut known = false
+  for account in accounts {
+    let email = ascii_lower(account.email.trim())
+    if email != "" {
+      seen.set(email, true)
+      if account.id == account_id {
+        known = true
+      }
+    }
+  }
+  if !known {
+    return None
+  }
+  let mut i = messages.length() - 1
+  while i >= 0 {
+    let sender = ascii_lower(messages[i].from.email.trim())
+    if sender != "" && !seen.contains(sender) {
+      break
+    }
+    i = i - 1
+  }
+  let parent = messages[if i >= 0 { i } else { messages.length() - 1 }]
+  let to : Array[Address] = []
+  let cc : Array[Address] = []
+  let add = fn(addr : Address, target : Array[Address]) {
+    let key = ascii_lower(addr.email.trim())
+    if key != "" && !seen.contains(key) {
+      seen.set(key, true)
+      target.push(Address::new(addr.name, addr.email.trim()))
+    }
+  }
+  if i >= 0 {
+    add(parent.from, to)
+  }
+  for addr in parent.to {
+    add(addr, to)
+  }
+  for addr in parent.cc {
+    add(addr, cc)
+  }
+  if to.is_empty() && cc.is_empty() {
+    return None
+  }
+
+  let mid = parent.message_id.trim()
+  let refs : Array[String] = []
+  for raw in parent.references {
+    let id = raw.trim()
+    if id != "" && id != mid && !refs.contains(id) {
+      refs.push(id)
+    }
+  }
+  if mid != "" {
+    refs.push(mid)
+  }
+  let subject = if ascii_lower(parent.subject).starts_with("re:") {
+    parent.subject
+  } else {
+    "Re: " + parent.subject
+  }
+  Some(DraftPayload::{
+    draft_id, account_id, to, cc, subject, body_text,
+    in_reply_to: if mid == "" { None } else { Some(mid) },
+    references: refs,
+    ical_reply: None,
+  })
+}

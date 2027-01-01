@@ -126,8 +126,10 @@ pub fn main(world : World) -> Int {
    if !film::picture(fn(root:view::View){
     let state=mail_ui::MailUiState::demo(theme_mode=.Light)
     let snap=state.snapshot.untracked()
-    let m=snap.active_messages[snap.active_messages.length()-1]
-    let d=mail_core::DraftPayload::{draft_id:"agent-1",account_id:m.account_id,to:[m.from],cc:[],subject:m.subject,body_text:"收到，谢谢！周四下午三点我会准时参加。",in_reply_to:Some(m.message_id),references:[m.message_id],ical_reply:None}
+    let d = match mail_core::reply_draft(snap.active_messages, snap.accounts, "agent-1", "收到，谢谢！周四下午三点我会准时参加。") {
+      Some(reply) => reply
+      None => panic("missing demo recipients")
+    }
     let a=mail_core::AgentDraft::{thread_id:snap.selected_thread_id.unwrap_or(""),actor:"Claude",draft:d}
     state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{..snap,pending_drafts:[a]}))
     state.cli_path.v="/Applications/Offlook.app/Contents/MacOS/offlook"

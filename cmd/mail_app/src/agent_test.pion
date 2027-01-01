@@ -40,11 +40,34 @@ test "external WAL mark, undo, draft review, signed cancel and unsigned or modif
  assert(b.snapshot(now).threads[0].unread_count==1)
  let draft=mail_core::DraftPayload::{account_id:"a",draft_id:"",to:[mail_core::Address::new("","kai@example.com")],cc:[],subject:"Re: Hi",body_text:"test",in_reply_to:Some("<m@example.com>"),references:["<m@example.com>"],ical_reply:None}
  if binary!=""{cli(["draft","--reply","t","--body","test"])}else{assert(client.create_agent_draft("t","Claude",draft,now) is Ok(_))}
+ // A later mark overwrites external_event, but the new draft must still be announced.
+ if binary != "" {
+   cli(["mark", "--star", "t"])
+ } else {
+   assert(client.mark_external(["t"], "star", "Claude", now) is Ok(_))
+ }
  b.tick(now+2000L,emit)
+ assert(events[events.length() - 1] == .DraftReady("Claude 起草了 1 封草稿"))
  let ready=events[events.length()-2]
  assert(decode_event(encode_event(ready))==Some(ready))
  let a=match ready{.SnapshotUpdated(s)=>s.pending_drafts[0] _=>panic("missing pending draft")}
  let id=a.draft.draft_id
+ let mark = match ready { .SnapshotUpdated(s) => s.pending_undo_id _ => None }
+ assert(mark is Some(_))
+ b.handle_command(.TriggerUndo(mark), now + 2001L, emit)
+ for origin in [mail_core::FolderKind::Archive, mail_core::FolderKind::Sent] {
+   b.handle_command(.SelectFolder(origin), now + 2010L, emit)
+   assert(b.snapshot(now).threads.is_empty())
+   b.handle_command(.ReviewAgentDraft(id), now + 2020L, emit)
+   let review = match events[events.length() - 1] {
+     .SnapshotUpdated(s) => s
+     _ => panic("missing review snapshot")
+   }
+   assert(review.active_folder == .Inbox)
+   assert(review.selected_thread_id == Some("t") && review.active_account_id == Some("a"))
+   // The top bar enables its five actions only for a selection present in threads.
+   assert(review.threads.length() == 1 && Some(review.threads[0].thread_id) == review.selected_thread_id)
+ }
  assert(b.store.list_outbox()==Ok([]))
  let confirm=mail_core::AppCommand::ConfirmAgentDraft(id,"edited")
  assert(decode_command(encode_command(confirm))==Some(confirm))

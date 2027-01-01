@@ -1215,6 +1215,7 @@ test "agent review card, send intent and setup dialog pass desktop audit"{
   t.tap_text("查看")
   step_frames(t)
   assert(cmds.contains(.ReviewAgentDraft("agent-1")))
+  assert(state.review_request.untracked() == "")
   let f=match state.agent_fields.get("agent-1"){Some(x)=>x None=>panic("missing editor")}
   assert(f.text()=="Thanks!")
   f.set("edited")
@@ -1243,4 +1244,10 @@ test "agent review card, send intent and setup dialog pass desktop audit"{
   step_frames(t)
   assert(t.clipboard().contains("codex mcp add offlook"))
   t.dispose()
+}
+
+test "Windows setup command quotes paths for cmd and PowerShell" {
+  let path = "C:\\Program Files\\Offlook\\offlook-cli.exe"
+  assert(agent_command(path, 1) == "codex mcp add offlook -- \"" + path + "\" mcp --actor Codex")
+  assert(agent_command("C:\\a\"b.exe", 0).contains("\"C:\\a\\\"b.exe\""))
 }

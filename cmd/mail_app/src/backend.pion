@@ -440,8 +440,8 @@ pub fn AppBackend::open(
   google_client_secret~ : String = "",
   microsoft_client_secret~ : String = "",
 ) -> Result[AppBackend, String] {
-  let db_path = strs::trim_suffix(data_dir, "/") + "/offlook.db"
-  let cache_dir = strs::trim_suffix(data_dir, "/") + "/attachments"
+  let db_path = mail_core::data_path(data_dir, "offlook.db")
+  let cache_dir = mail_core::data_path(data_dir, "attachments")
   let store = match mail_store::MailStore::open(db_path) {
     Ok(s) => s
     Err(e) => return Err("无法打开本地邮件数据库：" + e.message())
@@ -1598,6 +1598,15 @@ pub fn AppBackend::handle_command(
     .ReviewAgentDraft(id)=>{
      for a in self.previews{
       if a.draft.draft_id==id{
+       if a.thread_id != "" {
+         match self.store.thread_messages(a.thread_id) {
+           Ok(messages) => self.active_folder = messages[messages.length() - 1].folder
+           Err(_) => {
+             emit(.ErrorRaised("找不到草稿对应的会话"))
+             return
+           }
+         }
+       }
        self.active_account_id=Some(a.draft.account_id)
        self.search_text=""
        self.selected_thread_id=Some(if a.thread_id==""{id}else{a.thread_id})
@@ -1799,17 +1808,35 @@ fn AppBackend::queue_signed(self:AppBackend,draft:mail_core::DraftPayload,previe
       }
     }
 
-fn AppBackend::poll_external(self:AppBackend,now:Int64,emit:(mail_core::AppEvent)->Unit)->Unit{
- if self.last_heartbeat==0L || now-self.last_heartbeat>=2000L || now<self.last_heartbeat {
-  if self.store.put_meta("app_heartbeat_ms",now.to_string()) is Ok(_){self.last_heartbeat=now}
- }
- let seq=self.store.timestamp("external_change_seq")
- if seq==self.last_external || seq==0L{return}
- self.last_external=seq
- let event=json::parse(self.store.meta("external_event").unwrap_or("")).unwrap_or(.JNull)
- let snap=self.snapshot(now)
- emit(.SnapshotUpdated(snap))
- if j_str(event,"kind")=="draft"{
-  emit(.DraftReady(j_str(event,"actor")+" 起草了 "+j_i64(event,"count").to_string()+" 封草稿"))
- }
+fn AppBackend::poll_external(
+  self : AppBackend,
+  now : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Unit {
+  if self.last_heartbeat == 0L || now - self.last_heartbeat >= 2000L || now < self.last_heartbeat {
+    if self.store.put_meta("app_heartbeat_ms", now.to_string()) is Ok(_) {
+      self.last_heartbeat = now
+    }
+  }
+  let seq = self.store.timestamp("external_change_seq")
+  if seq == self.last_external || seq == 0L {
+    return
+  }
+  self.last_external = seq
+  // Several writes can land in one tick. A mark can overwrite the last draft event.
+  let known : Map[String, Bool] = Map::new()
+  for a in self.previews {
+    known.set(a.draft.draft_id, true)
+  }
+  let snap = self.snapshot(now)
+  emit(.SnapshotUpdated(snap))
+  let counts : Map[String, Int] = Map::new()
+  for a in snap.pending_drafts {
+    if !known.contains(a.draft.draft_id) {
+      counts.set(a.actor, counts.get(a.actor).unwrap_or(0) + 1)
+    }
+  }
+  for actor in counts.keys() {
+    emit(.DraftReady(actor + " 起草了 " + counts.get(actor).unwrap_or(0).to_string() + " 封草稿"))
+  }
 }

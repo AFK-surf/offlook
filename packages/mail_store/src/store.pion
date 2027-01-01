@@ -4381,11 +4381,19 @@ pub fn MailStore::requeue_send_retry(
   trusted_retry~:Option[(OutboxItem,(String)->String)]=None,
 ) -> Result[Unit, StoreError] {
   // Use the previously verified item, never re-sign a payload reloaded from disk.
-  let mac=match trusted_retry {
-    Some((item,sign))=>sign(outbox_fields(item.id,item.account_id,item.draft.draft_id.trim(),encode_draft(item.draft),next_send_after_ms,item.created_at_ms,attempts))
-    None=>""
+  let (payload, mac) = match trusted_retry {
+    Some((item, sign)) => {
+      let raw = encode_draft(item.draft)
+      let fields = outbox_fields(item.id, item.account_id, item.draft.draft_id.trim(), raw,
+        next_send_after_ms, item.created_at_ms, attempts)
+      (raw, sign(fields))
+    }
+    None => ("", "")
   }
-  let _=query_text(self.db,"UPDATE outbox SET state='pending',send_after_ms=?,attempts=?,last_error=?,auth_mac=? WHERE id=? AND state='sending'",[next_send_after_ms.to_string(),attempts.to_string(),last_error,mac,outbox_id])?
+  let _ = query_text(self.db,
+    "UPDATE outbox SET state='pending',send_after_ms=?,attempts=?,last_error=?,auth_mac=?," +
+    "draft_json=COALESCE(NULLIF(?,''),draft_json) WHERE id=? AND state='sending'",
+    [next_send_after_ms.to_string(), attempts.to_string(), last_error, mac, payload, outbox_id])?
   Ok(())
 }
 

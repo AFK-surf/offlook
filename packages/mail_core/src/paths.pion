@@ -26,3 +26,12 @@ pub fn data_dir(os_kind:String,env:(String)->String)->String{
   }
   ".offlook-data"
 }
+
+///| Share database and cache path construction across desktop and CLI platforms.
+pub fn data_path(dir : String, name : String) -> String {
+  let mut end = dir.length()
+  while end > 0 && (dir.code_unit_at(end - 1) == 47 || dir.code_unit_at(end - 1) == 92) {
+    end = end - 1
+  }
+  dir.slice(0, end) + "/" + name
+}

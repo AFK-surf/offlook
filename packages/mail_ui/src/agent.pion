@@ -17,7 +17,7 @@ fn MailUiState::review_first(self:MailUiState)->Unit{
   let drafts=self.snapshot.untracked().pending_drafts
   if !drafts.is_empty(){
     self.close_reply()
-    self.review_request.set(self.review_request.untracked()+1)
+    self.review_request.set(drafts[0].draft.draft_id)
     self.emit(.ReviewAgentDraft(drafts[0].draft.draft_id))
   }
 }
@@ -54,10 +54,12 @@ fn agent_card(parent:view::View,state:MailUiState,a:mail_core::AgentDraft)->Unit
   }
   let _=desktop_ui::Surface(parent,kind=.Field,radius=.Step(.Ml),children=fn(box){
     let _=box.fills_across(.Is(true)).padding(.Is((desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12))).gap(desktop_tokens::sp_8).edge(.By(fn(){(desktop_tokens::hair_w,desktop_tokens::theme(box).hair)}))
-    box.reacts(fn(){state.review_request.get()},fn(n){
-      let pending=state.snapshot.untracked().pending_drafts
-      if n>0 && !pending.is_empty() && pending[0].draft.draft_id==d.draft_id{box.tree.show_in_sight(box.id())}
-    },at_start=true)
+    box.reacts(fn() { state.review_request.get() }, fn(target) {
+      if target == d.draft_id {
+        box.tree.show_in_sight(box.id())
+        state.review_request.set("")
+      }
+    }, at_start=true)
     let _=desktop_ui::Label(box,text=fn(){"✎ "+a.actor+" 起草，等你确认"},style=.Footnote,ink=.Secondary)
     let _=desktop_ui::Label(box,text=fn(){"收件人  "+join_email_list(d.to)+if d.cc.is_empty(){""}else{"  抄送  "+join_email_list(d.cc)}},style=.Footnote,ink=.Secondary,lines=.Wrap)
     let _=desktop_ui::Textarea(box,field~,placeholder=fn(){"写邮件"},label=fn(){"草稿正文"},rows=4,max_rows=12,size=.M,on_submit=fn(_){state.confirm_agent(a,field)})
@@ -72,7 +74,11 @@ fn agent_card(parent:view::View,state:MailUiState,a:mail_core::AgentDraft)->Unit
 }
 
 fn agent_command(path:String,index:Int)->String{
-  let exe=if path.contains("\\"){ "'"+path.replace("'","''")+"'" }else{ "'"+path.replace("'","'\\''")+"'" }
+  let exe = if path.contains("\\") || path.ends_with(".exe") {
+    "\"" + path.replace("\"", "\\\"") + "\""
+  } else {
+    "'" + path.replace("'", "'\\''") + "'"
+  }
   match index{
     0=>"claude mcp add offlook -- "+exe+" mcp --actor Claude"
     1=>"codex mcp add offlook -- "+exe+" mcp --actor Codex"

@@ -11,7 +11,6 @@ mail_core = { workspace = true }
 mail_html = { workspace = true }
 mail_store = { workspace = true }
 fs_ops = { workspace = true }
-strs = { workspace = true }
 
 [native]
 allow_deps = ["fs_ops", "sqlite"]
