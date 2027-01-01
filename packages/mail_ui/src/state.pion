@@ -77,6 +77,49 @@ pub struct PendingSendRecord {
   pub is_reply : Bool
 }
 
+///| Compose dialog mode isolating New Mail drafts from Expanded Reply & Forward flows.
+#derive(Eq)
+pub enum ComposeMode {
+  NewMail
+  Reply(String, String, Option[String], Array[String], Array[mail_core::Address])
+  Forward(String, String)
+}
+
+///| Preserved New Mail draft snapshot so expanding a reply or forwarding never clobbers `C`.
+pub struct SavedNewMailDraft {
+  pub account_id : String
+  pub to : String
+  pub subject : String
+  pub body : String
+}
+
+///| Canonical per-thread draft key scoped by `(account_id, thread_id)`.
+pub fn thread_draft_key(account_id : String, thread_id : String) -> String {
+  "\{account_id}\n\{thread_id}"
+}
+
+fn folder_query_token(folder : mail_core::FolderKind) -> String {
+  match folder {
+    .Inbox => "inbox"
+    .Drafts => "drafts"
+    .Sent => "sent"
+    .Archive => "archive"
+    .Trash => "trash"
+  }
+}
+
+fn snapshot_owner_for(snap : mail_core::MailboxSnapshot, tid : String) -> Option[(String, String)] {
+  for t in snap.threads {
+    if t.thread_id == tid {
+      return Some((t.account_id, t.thread_id))
+    }
+  }
+  if !snap.active_messages.is_empty() {
+    return Some((snap.active_messages[0].account_id, tid))
+  }
+  None
+}
+
 ///| Update banner status driven by `cmd/mail_app/src/updates.pion`.
 #derive(Eq)
 pub enum UpdateBanner {
@@ -172,6 +215,8 @@ pub struct MailUiState {
   ///| Local list filter state: `全部 / 未读` segmented toggle & `已加星` sidebar filter.
   pub filter_unread : signals::Signal[Bool]
   pub filter_starred : signals::Signal[Bool]
+  ///| Thread explicitly opened by the user while in `未读` view, kept visible until scope/filter changes.
+  filter_kept_thread_id : signals::Signal[Option[String]]
   ///| Narrow-window sidebar visibility toggle.
   pub sidebar_drawer_open : signals::Signal[Bool]
   ///| Message IDs explicitly unfolded in a multi-message thread.
@@ -184,7 +229,11 @@ pub struct MailUiState {
   pub editing_rsvp_ids : signals::Signal[Array[String]]
   ///| Thread ID currently active in the inline quick reply editor (`None` = idle).
   pub reply_open_for : signals::Signal[Option[String]]
-  ///| Persisted reply draft text per thread ID.
+  ///| Whether quick reply targets Reply All (`true`, `A`) vs single Reply (`false`, `R`).
+  pub reply_all : signals::Signal[Bool]
+  ///| Exact `(account_id, thread_id)` currently bound to `reply_field` (prevents cross-thread leaks).
+  pub reply_owner : signals::Ref[Option[(String, String)]]
+  ///| Persisted reply draft text keyed by `thread_draft_key(account_id, thread_id)`.
   pub reply_drafts : Map[String, String]
   ///| Active pending sends keyed by draft_id (cleared by `SendCommitted` / `SendCancelled`).
   pub pending_sends : signals::Signal[Array[PendingSendRecord]]
@@ -196,6 +245,12 @@ pub struct MailUiState {
   pub compose_body_field : ui::Field
   pub compose_account_id : signals::Signal[String]
   pub compose_to_error : signals::Signal[Bool]
+  ///| Active compose modal mode (`NewMail` vs `Reply` vs `Forward`).
+  pub compose_mode : signals::Signal[ComposeMode]
+  ///| Preserved New Mail draft kept isolated from Reply / Forward.
+  new_mail_draft : signals::Ref[SavedNewMailDraft]
+  ///| Last list scope signature used to reset `list_scroll` on scope change.
+  last_list_scope : signals::Ref[String]
   ///| Account binding state machine fields.
   pub add_step : signals::Signal[AddAccountStep]
   pub oauth_client_id_field : ui::Field
@@ -314,6 +369,11 @@ fn make_state_core(
   theme_mode.set_broadcast(true)
   let snap0 = snapshot.untracked()
   let default_acct = if snap0.accounts.length() > 0 { snap0.accounts[0].id } else { "" }
+  let init_owner = match snap0.selected_thread_id {
+    Some(tid) => snapshot_owner_for(snap0, tid)
+    None => None
+  }
+  let init_scope = list_scope_key(snap0, false, false)
   MailUiState::{
     snapshot,
     update: signals::signal(UpdateBanner::Hidden),
@@ -326,12 +386,15 @@ fn make_state_core(
     tz_offset_min,
     filter_unread: signals::signal(false),
     filter_starred: signals::signal(false),
+    filter_kept_thread_id: signals::signal(None),
     sidebar_drawer_open: signals::signal(false),
     expanded_messages: signals::signal([]),
     expanded_quotes: signals::signal([]),
     allowed_images: signals::signal([]),
     editing_rsvp_ids: signals::signal([]),
     reply_open_for: signals::signal(None),
+    reply_all: signals::signal(false),
+    reply_owner: ui::ref_new(init_owner),
     reply_drafts: Map::new(),
     pending_sends: signals::signal([]),
     search_field: ui::Field::new(text=snap0.search_text),
@@ -341,6 +404,9 @@ fn make_state_core(
     compose_body_field: ui::Field::new(),
     compose_account_id: signals::signal(default_acct),
     compose_to_error: signals::signal(false),
+    compose_mode: signals::signal(ComposeMode::NewMail),
+    new_mail_draft: ui::ref_new(SavedNewMailDraft::{ account_id: default_acct, to: "", subject: "", body: "" }),
+    last_list_scope: ui::ref_new(init_scope),
     add_step: signals::signal(AddAccountStep::PickProvider),
     oauth_client_id_field: ui::Field::new(),
     oauth_show_custom: signals::signal(false),
@@ -409,11 +475,24 @@ pub fn MailUiState::toggle_theme(self : MailUiState) -> Unit {
   self.theme_mode.set(if dark { ThemeMode::Light } else { ThemeMode::Dark })
 }
 
-///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters.
-pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::ThreadSummary] {
-  let snap = self.snapshot.get()
-  let only_unread = self.filter_unread.get()
-  let only_starred = self.filter_starred.get()
+fn list_scope_key(
+  snap : mail_core::MailboxSnapshot,
+  only_unread : Bool,
+  only_starred : Bool,
+) -> String {
+  let fk = folder_query_token(snap.active_folder)
+  let ak = snap.active_account_id.unwrap_or("")
+  let uk = if only_unread { "1" } else { "0" }
+  let sk = if only_starred { "1" } else { "0" }
+  "\{fk}|\{ak}|\{snap.search_text}|\{uk}|\{sk}"
+}
+
+fn filter_threads_list(
+  snap : mail_core::MailboxSnapshot,
+  only_unread : Bool,
+  only_starred : Bool,
+  kept_tid : Option[String],
+) -> Array[mail_core::ThreadSummary] {
   if !only_unread && !only_starred {
     return snap.threads
   }
@@ -422,7 +501,7 @@ pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::Thre
     if only_starred && !t.starred {
       continue
     }
-    if only_unread && t.unread_count <= 0 {
+    if only_unread && t.unread_count <= 0 && kept_tid != Some(t.thread_id) {
       continue
     }
     out.push(t)
@@ -430,25 +509,184 @@ pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::Thre
   out
 }
 
+///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters.
+pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::ThreadSummary] {
+  filter_threads_list(
+    self.snapshot.get(),
+    self.filter_unread.get(),
+    self.filter_starred.get(),
+    self.filter_kept_thread_id.get(),
+  )
+}
+
 ///| Untracked variant of `visible_threads` for event handlers and shortcuts.
 pub fn MailUiState::visible_threads_untracked(self : MailUiState) -> Array[mail_core::ThreadSummary] {
+  filter_threads_list(
+    self.snapshot.untracked(),
+    self.filter_unread.untracked(),
+    self.filter_starred.untracked(),
+    self.filter_kept_thread_id.untracked(),
+  )
+}
+
+///| Returns the selected thread ONLY if it is visible under the active local filters (`未读` / `已加星`).
+pub fn MailUiState::visible_selected_thread(self : MailUiState) -> Option[mail_core::ThreadSummary] {
+  let snap = self.snapshot.get()
+  match snap.selected_thread_id {
+    Some(sid) => {
+      for t in self.visible_threads() {
+        if t.thread_id == sid {
+          return Some(t)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///| Untracked variant of `visible_selected_thread` for shortcuts and command handlers.
+pub fn MailUiState::visible_selected_thread_untracked(self : MailUiState) -> Option[mail_core::ThreadSummary] {
   let snap = self.snapshot.untracked()
-  let only_unread = self.filter_unread.untracked()
-  let only_starred = self.filter_starred.untracked()
-  if !only_unread && !only_starred {
-    return snap.threads
-  }
-  let out : Array[mail_core::ThreadSummary] = []
-  for t in snap.threads {
-    if only_starred && !t.starred {
-      continue
+  match snap.selected_thread_id {
+    Some(sid) => {
+      for t in self.visible_threads_untracked() {
+        if t.thread_id == sid {
+          return Some(t)
+        }
+      }
+      None
     }
-    if only_unread && t.unread_count <= 0 {
-      continue
-    }
-    out.push(t)
+    None => None
   }
-  out
+}
+
+///| Count of unread threads inside the currently visible list (respecting `已加星` / `未读` filters).
+pub fn MailUiState::visible_unread_count(self : MailUiState) -> Int {
+  let mut n = 0
+  for t in self.visible_threads() {
+    if t.unread_count > 0 {
+      n = n + 1
+    }
+  }
+  n
+}
+
+///| Untracked variant of `visible_unread_count`.
+pub fn MailUiState::visible_unread_count_untracked(self : MailUiState) -> Int {
+  let mut n = 0
+  for t in self.visible_threads_untracked() {
+    if t.unread_count > 0 {
+      n = n + 1
+    }
+  }
+  n
+}
+
+///| Saves any in-progress reply text under the current `reply_owner` `(account_id, thread_id)`.
+pub fn MailUiState::save_current_reply_draft(self : MailUiState) -> Unit {
+  match self.reply_owner.v {
+    Some((aid, tid)) => {
+      let key = thread_draft_key(aid, tid)
+      let txt = self.reply_field.text()
+      if txt != "" {
+        self.reply_drafts.set(key, txt)
+      } else {
+        self.reply_drafts.remove(key)
+      }
+    }
+    None => ()
+  }
+}
+
+///| Transfers `reply_field` ownership atomically from the previous `(account_id, thread_id)` to `next_owner`.
+///| Always persists the old draft under its original key and loads the new owner's draft (or `""`).
+pub fn MailUiState::sync_reply_owner(self : MailUiState, next_owner : Option[(String, String)]) -> Unit {
+  if self.reply_owner.v == next_owner {
+    return
+  }
+  self.save_current_reply_draft()
+  self.reply_open_for.set(None)
+  self.reply_field.let_go()
+  self.reply_owner.v = next_owner
+  let next_txt = match next_owner {
+    Some((aid, tid)) => self.reply_drafts.get(thread_draft_key(aid, tid)).unwrap_or("")
+    None => ""
+  }
+  self.reply_field.set(next_txt)
+  self.reply_all.set(false)
+}
+
+///| Resets `list_scroll` to top when folder/account/search/filter scope changes; clamps on incremental updates.
+fn MailUiState::sync_list_scope_scroll(
+  self : MailUiState,
+  snap : mail_core::MailboxSnapshot,
+  only_unread : Bool,
+  only_starred : Bool,
+) -> Unit {
+  let next_key = list_scope_key(snap, only_unread, only_starred)
+  if self.last_list_scope.v != "" && self.last_list_scope.v != next_key {
+    self.filter_kept_thread_id.set(None)
+    self.list_scroll.put(0.0)
+  } else {
+    let vis = filter_threads_list(snap, only_unread, only_starred, self.filter_kept_thread_id.untracked())
+    let total_h = vis.length().to_double() * thread_row_stride
+    match self.list_scroll.shown_by() {
+      Some(vp) => {
+        let vp_h = vp.rect().3
+        if vp_h > 0.0 {
+          let max_y = if total_h > vp_h { total_h - vp_h } else { 0.0 }
+          if self.list_scroll.drawn_now() > max_y {
+            self.list_scroll.put(max_y)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  self.last_list_scope.v = next_key
+}
+
+///| Reconciles reply ownership with the visible selection after a local filter change.
+///| When the previously selected thread is hidden by the active filter, visible selection becomes `None`
+///| (never silently marking an unread thread read and never allowing `#`/`E`/`S`/`U` on hidden threads).
+pub fn MailUiState::reconcile_selection_to_visible(self : MailUiState) -> Unit {
+  let snap = self.snapshot.untracked()
+  let vis = self.visible_threads_untracked()
+  match snap.selected_thread_id {
+    Some(sid) => {
+      for t in vis {
+        if t.thread_id == sid {
+          self.sync_reply_owner(Some((t.account_id, t.thread_id)))
+          return
+        }
+      }
+    }
+    None => ()
+  }
+  self.sync_reply_owner(None)
+}
+
+///| Sets the `未读` local filter, resets list scroll, and reconciles selection to visible rows.
+pub fn MailUiState::set_filter_unread(self : MailUiState, only_unread : Bool) -> Unit {
+  if self.filter_unread.untracked() == only_unread {
+    return
+  }
+  self.filter_kept_thread_id.set(None)
+  self.filter_unread.set(only_unread)
+  self.sync_list_scope_scroll(self.snapshot.untracked(), only_unread, self.filter_starred.untracked())
+  self.reconcile_selection_to_visible()
+}
+
+///| Sets the `已加星` sidebar filter, resets list scroll, and reconciles selection to visible rows.
+pub fn MailUiState::set_filter_starred(self : MailUiState, only_starred : Bool) -> Unit {
+  if self.filter_starred.untracked() == only_starred {
+    return
+  }
+  self.filter_kept_thread_id.set(None)
+  self.filter_starred.set(only_starred)
+  self.sync_list_scope_scroll(self.snapshot.untracked(), self.filter_unread.untracked(), only_starred)
+  self.reconcile_selection_to_visible()
 }
 
 ///| Applies a backend `mail_core::AppEvent` onto UI state (the single official inbound contract).
@@ -509,6 +747,42 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         self.optimistic_read.remove(tid)
       }
       self.snapshot.set(next)
+      let only_unread = self.filter_unread.untracked()
+      let only_starred = self.filter_starred.untracked()
+      self.sync_list_scope_scroll(next, only_unread, only_starred)
+      // Drop kept unread thread if it left the snapshot (archived/trashed/filtered out)
+      match self.filter_kept_thread_id.untracked() {
+        Some(kept) => {
+          let mut still_here = false
+          for t in next.threads {
+            if t.thread_id == kept {
+              still_here = true
+              break
+            }
+          }
+          if !still_here {
+            self.filter_kept_thread_id.set(None)
+          }
+        }
+        None => ()
+      }
+      let vis = filter_threads_list(next, only_unread, only_starred, self.filter_kept_thread_id.untracked())
+      let mut sel_visible : Option[(String, String)] = None
+      match next.selected_thread_id {
+        Some(sid) => {
+          for t in vis {
+            if t.thread_id == sid {
+              sel_visible = Some((t.account_id, t.thread_id))
+              break
+            }
+          }
+        }
+        None => ()
+      }
+      match sel_visible {
+        Some(owner) => self.sync_reply_owner(Some(owner))
+        None => self.sync_reply_owner(None)
+      }
       self.sync_undo_toast(next)
     }
     .SyncStatusChanged(account_id, status) => {
@@ -573,6 +847,8 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
 }
 
 ///| Restores a cancelled draft back into the inline reply editor or compose modal.
+///| Reply drafts are always saved under their exact `(account_id, thread_id)` and ONLY populate
+///| the live `reply_field` if that exact thread is currently active.
 pub fn MailUiState::restore_cancelled_draft(
   self : MailUiState,
   draft : mail_core::DraftPayload,
@@ -587,20 +863,30 @@ pub fn MailUiState::restore_cancelled_draft(
     }
     match target_tid {
       Some(tid) => {
-        self.reply_drafts.set(tid, draft.body_text)
-        self.reply_field.set(draft.body_text)
-        self.reply_open_for.set(Some(tid))
-        self.reply_field.focus()
+        let key = thread_draft_key(draft.account_id, tid)
+        self.reply_drafts.set(key, draft.body_text)
+        if self.reply_owner.v == Some((draft.account_id, tid)) {
+          self.reply_field.set(draft.body_text)
+          self.reply_open_for.set(Some(tid))
+          self.reply_field.focus()
+        }
       }
       None => ()
     }
   } else {
+    self.new_mail_draft.v = SavedNewMailDraft::{
+      account_id: draft.account_id,
+      to: join_email_list(draft.to),
+      subject: draft.subject,
+      body: draft.body_text,
+    }
+    self.compose_mode.set(ComposeMode::NewMail)
     self.compose_account_id.set(draft.account_id)
     self.compose_to_field.set(join_email_list(draft.to))
     self.compose_subject_field.set(draft.subject)
     self.compose_body_field.set(draft.body_text)
     self.compose_to_error.set(false)
-    self.open_compose()
+    self.compose_dialog.show()
   }
 }
 
@@ -782,13 +1068,47 @@ pub fn MailUiState::cancel_add_if_in_flight(self : MailUiState) -> Unit {
   }
 }
 
-///| Opens the compose email modal.
+///| Snapshots the current compose fields into `new_mail_draft` when in `ComposeMode::NewMail`.
+pub fn MailUiState::save_new_mail_draft_if_active(self : MailUiState) -> Unit {
+  if self.compose_mode.untracked() == ComposeMode::NewMail {
+    self.new_mail_draft.v = SavedNewMailDraft::{
+      account_id: self.compose_account_id.untracked(),
+      to: self.compose_to_field.text(),
+      subject: self.compose_subject_field.text(),
+      body: self.compose_body_field.text(),
+    }
+  }
+}
+
+///| Clears the saved New Mail draft (called only after sending a New Mail).
+pub fn MailUiState::clear_new_mail_draft(self : MailUiState) -> Unit {
+  let snap = self.snapshot.untracked()
+  let default_acct = if snap.accounts.length() > 0 { snap.accounts[0].id } else { "" }
+  self.new_mail_draft.v = SavedNewMailDraft::{ account_id: default_acct, to: "", subject: "", body: "" }
+}
+
+///| Opens the New Mail compose dialog (`C`), restoring any saved New Mail draft without leaking Reply/Forward edits.
 pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if snap.accounts.is_empty() {
     return
   }
-  if self.compose_account_id.untracked() == "" {
+  if self.compose_mode.untracked() != ComposeMode::NewMail {
+    let saved = self.new_mail_draft.v
+    let acct = if saved.account_id != "" {
+      saved.account_id
+    } else {
+      match snap.active_account_id {
+        Some(aid) => aid
+        None => snap.accounts[0].id
+      }
+    }
+    self.compose_account_id.set(acct)
+    self.compose_to_field.set(saved.to)
+    self.compose_subject_field.set(saved.subject)
+    self.compose_body_field.set(saved.body)
+    self.compose_mode.set(ComposeMode::NewMail)
+  } else if self.compose_account_id.untracked() == "" {
     let preferred = match snap.active_account_id {
       Some(aid) => aid
       None => snap.accounts[0].id
@@ -799,40 +1119,66 @@ pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
   self.compose_dialog.show()
 }
 
-///| Expands the current quick reply (or active thread) into the full compose dialog.
+///| Expands the current quick reply into the full compose dialog without overwriting the New Mail draft.
+///| Preserves reply headers (`in_reply_to`, `references`, `cc`), multi-recipient `to`, and quoted context.
 pub fn MailUiState::expand_reply_to_compose(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
-  if snap.accounts.is_empty() {
+  if snap.accounts.is_empty() || snap.active_messages.is_empty() {
     return
   }
-  let recips = reply_recipients(snap)
-  if !recips.is_empty() {
-    self.compose_to_field.set(join_email_list(recips))
+  let sel = match self.visible_selected_thread_untracked() {
+    Some(t) => t
+    None => return
   }
-  if snap.active_messages.length() > 0 {
-    let last = snap.active_messages[snap.active_messages.length() - 1]
-    self.compose_account_id.set(last.account_id)
-    let subj = if ascii_lower(last.subject).starts_with("re:") {
-      last.subject
-    } else {
-      "Re: " + last.subject
-    }
-    self.compose_subject_field.set(subj)
+  self.save_new_mail_draft_if_active()
+  let reply_all = self.reply_all.untracked()
+  let base_draft = match mail_core::reply_draft(snap.active_messages, snap.accounts, "", "", reply_all~) {
+    Some(d) => d
+    None => return
   }
-  let draft_txt = self.reply_field.text()
-  if draft_txt.trim() != "" {
-    self.compose_body_field.set(draft_txt)
+  let last = snap.active_messages[snap.active_messages.length() - 1]
+  let draft_txt = if self.reply_owner.v == Some((sel.account_id, sel.thread_id)) {
+    self.reply_field.text()
+  } else {
+    self.reply_drafts.get(thread_draft_key(sel.account_id, sel.thread_id)).unwrap_or("")
   }
-  self.open_compose()
+  let (orig_main, _, _) = split_quoted_body(last.body_text)
+  let quoted_lines : Array[String] = []
+  for l in orig_main.split("\n") {
+    quoted_lines.push("> " + l.to_string())
+  }
+  let quoted = quoted_lines.join("\n")
+  let full_body = if draft_txt.trim() != "" {
+    "\{draft_txt}\n\n在 \{last.from.display()} 的来信中：\n\{quoted}"
+  } else {
+    "\n\n在 \{last.from.display()} 的来信中：\n\{quoted}"
+  }
+  self.reply_field.let_go()
+  self.compose_mode.set(
+    ComposeMode::Reply(sel.account_id, sel.thread_id, base_draft.in_reply_to, base_draft.references, base_draft.cc),
+  )
+  self.compose_account_id.set(base_draft.account_id)
+  self.compose_to_field.set(join_email_list(base_draft.to))
+  self.compose_subject_field.set(base_draft.subject)
+  self.compose_body_field.set(full_body)
+  self.compose_to_error.set(false)
+  self.compose_dialog.show()
 }
 
-///| Opens the compose modal pre-filled to forward the currently selected thread (`F`).
+///| Opens the compose modal pre-filled to forward the currently visible selected thread (`F`),
+///| preserving any saved New Mail draft.
 pub fn MailUiState::open_forward(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if snap.accounts.is_empty() || snap.active_messages.is_empty() {
     return
   }
+  let sel = match self.visible_selected_thread_untracked() {
+    Some(t) => t
+    None => return
+  }
+  self.save_new_mail_draft_if_active()
   let last = snap.active_messages[snap.active_messages.length() - 1]
+  self.compose_mode.set(ComposeMode::Forward(sel.account_id, sel.thread_id))
   self.compose_account_id.set(last.account_id)
   self.compose_to_field.set("")
   let subj = if ascii_lower(last.subject).starts_with("fwd:") {
@@ -844,7 +1190,8 @@ pub fn MailUiState::open_forward(self : MailUiState) -> Unit {
   let (main_body, _, _) = split_quoted_body(last.body_text)
   let fwd_body = "\n\n---------- 转发邮件 ----------\n发件人：\{last.from.display()} <\{last.from.email}>\n主题：\{last.subject}\n\n\{main_body}"
   self.compose_body_field.set(fwd_body)
-  self.open_compose()
+  self.compose_to_error.set(false)
+  self.compose_dialog.show()
 }
 
 ///| Opens the keyboard shortcuts help dialog (`?`).
@@ -969,62 +1316,49 @@ fn MailUiState::scroll_index_into_view(self : MailUiState, index : Int) -> Unit 
   }
 }
 
-///| Selects a thread, preserves any open reply draft, restores saved draft for the new thread, and resets read scroll.
+///| Selects a thread, transfers reply draft ownership cleanly, and resets read scroll.
 pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Unit {
-  let prev = self.snapshot.untracked().selected_thread_id
-  if prev != Some(thread_id) {
-    match prev {
-      Some(prev_tid) => {
-        let cur_txt = self.reply_field.text()
-        if cur_txt != "" {
-          self.reply_drafts.set(prev_tid, cur_txt)
-        } else {
-          self.reply_drafts.remove(prev_tid)
-        }
-      }
-      None => ()
-    }
-    match self.reply_open_for.untracked() {
-      Some(open_tid) if open_tid != thread_id => {
-        self.reply_drafts.set(open_tid, self.reply_field.text())
-        self.reply_open_for.set(None)
-      }
-      _ => ()
-    }
-    let next_draft = self.reply_drafts.get(thread_id).unwrap_or("")
-    self.reply_field.set(next_draft)
+  let snap = self.snapshot.untracked()
+  if self.filter_unread.untracked() {
+    self.filter_kept_thread_id.set(Some(thread_id))
+  }
+  let next_owner = snapshot_owner_for(snap, thread_id)
+  if snap.selected_thread_id != Some(thread_id) {
+    self.sync_reply_owner(next_owner)
     self.read_scroll.put(0.0)
+  } else {
+    self.sync_reply_owner(next_owner)
   }
   self.emit(.SelectThread(thread_id))
 }
 
-///| Archives (or unarchives if currently in Archive) the selected thread, preserving any reply draft first.
+///| Archives (or unarchives if currently in Archive) the visible selected thread, preserving any reply draft first.
 pub fn MailUiState::archive_selected(self : MailUiState) -> Unit {
-  match self.snapshot.untracked().selected_thread_id {
-    Some(tid) => {
-      let cur_txt = self.reply_field.text()
-      if cur_txt != "" || self.reply_open_for.untracked() == Some(tid) {
-        self.reply_drafts.set(tid, cur_txt)
-        self.reply_open_for.set(None)
-        self.reply_field.let_go()
+  match self.visible_selected_thread_untracked() {
+    Some(t) => {
+      self.save_current_reply_draft()
+      self.reply_open_for.set(None)
+      self.reply_field.let_go()
+      if self.filter_kept_thread_id.untracked() == Some(t.thread_id) {
+        self.filter_kept_thread_id.set(None)
       }
-      self.emit(.ArchiveThreads([tid]))
+      self.emit(.ArchiveThreads([t.thread_id]))
     }
     None => ()
   }
 }
 
-///| Moves the selected thread to Trash, preserving any reply draft first.
+///| Moves the visible selected thread to Trash, preserving any reply draft first.
 pub fn MailUiState::trash_selected(self : MailUiState) -> Unit {
-  match self.snapshot.untracked().selected_thread_id {
-    Some(tid) => {
-      let cur_txt = self.reply_field.text()
-      if cur_txt != "" || self.reply_open_for.untracked() == Some(tid) {
-        self.reply_drafts.set(tid, cur_txt)
-        self.reply_open_for.set(None)
-        self.reply_field.let_go()
+  match self.visible_selected_thread_untracked() {
+    Some(t) => {
+      self.save_current_reply_draft()
+      self.reply_open_for.set(None)
+      self.reply_field.let_go()
+      if self.filter_kept_thread_id.untracked() == Some(t.thread_id) {
+        self.filter_kept_thread_id.set(None)
       }
-      self.emit(.TrashThreads([tid]))
+      self.emit(.TrashThreads([t.thread_id]))
     }
     None => ()
   }
@@ -1042,16 +1376,27 @@ pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unre
 }
 
 ///| Marks all unread messages in the current visible view as read using the snapshot's watermark.
+///| When `已加星` filter is active, scopes strictly to starred threads in the visible scope.
 pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if self.search_field.text() != snap.search_text {
     return
   }
-  if unread_in_view(snap) <= 0 {
+  if self.visible_unread_count_untracked() <= 0 {
     return
   }
   let wm = if snap.snapshot_watermark_ms > 0L { snap.snapshot_watermark_ms } else { (self.now_ms)() }
-  self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
+  let effective_query = if self.filter_starred.untracked() {
+    let base_q = snap.search_text.trim().to_string()
+    if base_q == "" {
+      "is:starred in:\{folder_query_token(snap.active_folder)}"
+    } else {
+      "is:starred \{base_q}"
+    }
+  } else {
+    snap.search_text
+  }
+  self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, effective_query, wm))
 }
 
 ///| Begins lightweight inline rename for an account inside the Manage Accounts modal.
@@ -1080,82 +1425,65 @@ pub fn MailUiState::cancel_rename_account(self : MailUiState) -> Unit {
   self.rename_account_field.let_go()
 }
 
-///| Toggles read/unread on the currently selected thread.
+///| Toggles read/unread on the currently visible selected thread.
 pub fn MailUiState::toggle_read_selected(self : MailUiState) -> Unit {
-  let snap = self.snapshot.untracked()
-  match snap.selected_thread_id {
-    Some(tid) => {
-      let mut is_unread = false
-      for t in snap.threads {
-        if t.thread_id == tid {
-          is_unread = t.unread_count > 0
-          break
-        }
-      }
-      self.toggle_read_thread(tid, is_unread)
-    }
+  match self.visible_selected_thread_untracked() {
+    Some(t) => self.toggle_read_thread(t.thread_id, t.unread_count > 0)
     None => ()
   }
 }
 
-///| Toggles star on the currently selected thread.
+///| Toggles star on the currently visible selected thread.
 pub fn MailUiState::toggle_star_selected(self : MailUiState) -> Unit {
-  let snap = self.snapshot.untracked()
-  match snap.selected_thread_id {
-    Some(tid) => {
-      let mut starred = false
-      for t in snap.threads {
-        if t.thread_id == tid {
-          starred = t.starred
-          break
-        }
-      }
-      self.emit(.SetStarred(tid, !starred))
-    }
+  match self.visible_selected_thread_untracked() {
+    Some(t) => self.emit(.SetStarred(t.thread_id, !t.starred))
     None => ()
   }
 }
 
-///| Opens/focuses the bottom quick reply editor for the selected thread.
-pub fn MailUiState::open_reply(self : MailUiState) -> Unit {
-  match self.snapshot.untracked().selected_thread_id {
-    Some(tid) => {
-      let saved = self.reply_drafts.get(tid).unwrap_or("")
-      if self.reply_field.text() != saved {
-        self.reply_field.set(saved)
+///| Opens/focuses the bottom quick reply editor for the visible selected thread.
+///| No-op if the selected thread is currently owned by a pending Agent draft review card.
+pub fn MailUiState::open_reply(self : MailUiState, reply_all~ : Bool = false) -> Unit {
+  let snap = self.snapshot.untracked()
+  match self.visible_selected_thread_untracked() {
+    Some(t) => {
+      if pending_for(snap, t.thread_id) is Some(_) {
+        return
       }
-      self.reply_open_for.set(Some(tid))
+      self.sync_reply_owner(Some((t.account_id, t.thread_id)))
+      self.reply_all.set(reply_all)
+      self.reply_open_for.set(Some(t.thread_id))
       self.reply_field.focus()
     }
     None => ()
   }
 }
 
-///| Unfocuses/closes active inline reply state while preserving draft text.
+///| Unfocuses/closes active inline reply state while preserving draft text under its owner key.
 pub fn MailUiState::close_reply(self : MailUiState) -> Unit {
-  match self.reply_open_for.untracked() {
-    Some(tid) => {
-      self.reply_drafts.set(tid, self.reply_field.text())
-      self.reply_open_for.set(None)
-      self.reply_field.let_go()
-    }
-    None =>
-    if self.reply_field.focused() {
-      match self.snapshot.untracked().selected_thread_id {
-        Some(tid) => self.reply_drafts.set(tid, self.reply_field.text())
-        None => ()
-      }
-      self.reply_field.let_go()
-    }
+  self.save_current_reply_draft()
+  if self.reply_open_for.untracked() is Some(_) {
+    self.reply_open_for.set(None)
+  }
+  if self.reply_field.focused() {
+    self.reply_field.let_go()
   }
 }
 
 ///| Queues sending the active quick reply via `AppCommand::QueueSend` (5-second undo window).
+///| Strictly verifies `reply_owner` matches the current visible selected `(account_id, thread_id)`.
 pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
-  let tid = match snap.selected_thread_id {
-    Some(id) => id
+  let sel = match self.visible_selected_thread_untracked() {
+    Some(t) => t
     None => return
+  }
+  if pending_for(snap, sel.thread_id) is Some(_) {
+    return
+  }
+  if self.reply_owner.v != Some((sel.account_id, sel.thread_id)) {
+    self.sync_reply_owner(Some((sel.account_id, sel.thread_id)))
+    return
   }
   let body = self.reply_field.text().trim().to_string()
   if body == "" {
@@ -1166,14 +1494,24 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
     return
   }
   let last = msgs[msgs.length() - 1]
+  if last.account_id != sel.account_id {
+    return
+  }
   self.ensure_message_expanded(last.id)
   self.draft_seq.v = self.draft_seq.v + 1
-  let draft = match mail_core::reply_draft(msgs, snap.accounts, "reply-\{self.draft_seq.v}", body) {
+  let draft = match
+  mail_core::reply_draft(
+    msgs,
+    snap.accounts,
+    "reply-\{self.draft_seq.v}",
+    body,
+    reply_all=self.reply_all.untracked(),
+  ) {
     Some(d) => d
     None => return
   }
-  self.record_pending_send(draft, tid, true)
-  self.reply_drafts.remove(tid)
+  self.record_pending_send(draft, sel.thread_id, true)
+  self.reply_drafts.remove(thread_draft_key(sel.account_id, sel.thread_id))
   self.reply_field.set("")
   self.reply_open_for.set(None)
   self.reply_field.let_go()

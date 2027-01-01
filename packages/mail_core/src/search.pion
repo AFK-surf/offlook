@@ -7,6 +7,8 @@ pub struct SearchQuery {
   pub accounts : Array[String]
   pub has_attachment : Option[Bool]
   pub is_unread : Option[Bool]
+  pub is_starred : Option[Bool]
+  pub folder : Option[FolderKind]
   pub terms : Array[String]
 }
 
@@ -17,6 +19,8 @@ pub fn SearchQuery::empty() -> SearchQuery {
     accounts: [],
     has_attachment: None,
     is_unread: None,
+    is_starred: None,
+    folder: None,
     terms: [],
   }
 }
@@ -27,6 +31,8 @@ pub fn SearchQuery::is_empty(self : SearchQuery) -> Bool {
   self.accounts.is_empty() &&
   self.has_attachment is None &&
   self.is_unread is None &&
+  self.is_starred is None &&
+  self.folder is None &&
   self.terms.is_empty()
 }
 
@@ -90,14 +96,16 @@ fn split_key_value(tok : String) -> Option[(String, String)] {
   Some((lower_ascii(tok.slice(0, colon)), tok.slice(colon + 1, n)))
 }
 
-///| Parses a search string supporting `from:`, `to:`, `has:attachment`, `is:unread`,
-///| `account:`, quoted phrases, and free terms.
+///| Parses a search string supporting `from:`, `to:`, `has:attachment`, `is:unread`, `is:starred`,
+///| `in:<folder>`, `account:`, quoted phrases, and free terms.
 pub fn parse_query(input : String) -> SearchQuery {
   let from : Array[String] = []
   let to : Array[String] = []
   let accounts : Array[String] = []
   let mut has_attachment : Option[Bool] = None
   let mut is_unread : Option[Bool] = None
+  let mut is_starred : Option[Bool] = None
+  let mut folder : Option[FolderKind] = None
   let terms : Array[String] = []
   for tok in tokenize_query(input) {
     match split_key_value(tok) {
@@ -117,6 +125,20 @@ pub fn parse_query(input : String) -> SearchQuery {
           is_unread = Some(true)
         } else if key == "is" && value == "read" {
           is_unread = Some(false)
+        } else if key == "is" && value == "starred" {
+          is_starred = Some(true)
+        } else if key == "is" && value == "unstarred" {
+          is_starred = Some(false)
+        } else if key == "in" && value == "inbox" {
+          folder = Some(.Inbox)
+        } else if key == "in" && value == "drafts" {
+          folder = Some(.Drafts)
+        } else if key == "in" && value == "sent" {
+          folder = Some(.Sent)
+        } else if key == "in" && value == "archive" {
+          folder = Some(.Archive)
+        } else if key == "in" && value == "trash" {
+          folder = Some(.Trash)
         } else {
           terms.push(lower_ascii(tok))
         }
@@ -124,7 +146,7 @@ pub fn parse_query(input : String) -> SearchQuery {
       None => terms.push(lower_ascii(tok))
     }
   }
-  SearchQuery::{ from, to, accounts, has_attachment, is_unread, terms }
+  SearchQuery::{ from, to, accounts, has_attachment, is_unread, is_starred, folder, terms }
 }
 
 fn addr_contains(addr : Address, needle : String) -> Bool {
@@ -173,6 +195,14 @@ pub fn matches_message(query : SearchQuery, msg : Message) -> Bool {
     Some(want) => if msg.unread != want { return false }
     None => ()
   }
+  match query.is_starred {
+    Some(want) => if msg.starred != want { return false }
+    None => ()
+  }
+  match query.folder {
+    Some(want) => if msg.folder != want { return false }
+    None => ()
+  }
   for term in query.terms {
     let in_subject = lower_ascii(msg.subject).contains(term)
     let in_body = lower_ascii(msg.body_text).contains(term)
@@ -216,6 +246,14 @@ pub fn matches_thread(query : SearchQuery, thread : ThreadSummary) -> Bool {
   }
   match query.is_unread {
     Some(want) => if (thread.unread_count > 0) != want { return false }
+    None => ()
+  }
+  match query.is_starred {
+    Some(want) => if thread.starred != want { return false }
+    None => ()
+  }
+  match query.folder {
+    Some(want) => if thread.folder != want { return false }
     None => ()
   }
   for term in query.terms {

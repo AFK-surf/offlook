@@ -163,14 +163,6 @@ fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraf
       ink=fn() { comma_ui::colors().text_tertiary },
     )
 
-    let _ = box.on_key_first(fn(k : view::Key) -> Bool {
-      if k.code == ui::key_code_enter && k.mods == platform_cmd_mod() {
-        state.confirm_agent(a, field)
-        return true
-      }
-      false
-    })
-
     let _ = comma_ui::input_node(
       box,
       field,
@@ -265,11 +257,16 @@ fn mount_agent_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
     layer,
     state.agent_dialog.open,
     fn() { "接入 Agent" },
-    description=fn() { "让 Claude Code、Codex 或任意 MCP 客户端安全地检索邮件和起草回复。" },
     width=520.0,
     close_button=true,
     body=fn(body : view::View) -> Unit {
       let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let _ = comma_ui::text_node(
+        body,
+        fn() { "让 Claude Code、Codex 或任意 MCP 客户端安全地检索邮件和起草回复。" },
+        role=comma_tokens::type_small,
+        ink=fn() { comma_ui::colors().text_secondary },
+      )
       let _ = comma_ui::segmented_button_group_node(
         body,
         ["Claude", "Codex", "其他 MCP"],
@@ -324,6 +321,7 @@ fn mount_agent_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
         fn() { "完成" },
         fn() { state.agent_dialog.close() },
         hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        shortcut=None,
       )
     },
   )

@@ -3315,17 +3315,30 @@ pub fn MailStore::mark_all_read_in_scope(
           Ok(xs) => xs
           Err(e) => return Err(e)
         }
+        let starred_tids : Map[String, Bool] = Map::new()
+        if query.is_starred == Some(true) {
+          for pair in rows {
+            if pair.0.starred {
+              starred_tids.set(pair.1, true)
+            }
+          }
+        }
         let filter_query = mail_core::SearchQuery::{
           from: query.from,
           to: query.to,
           accounts: query.accounts,
           has_attachment: query.has_attachment,
           is_unread: Some(true),
+          is_starred: if query.is_starred == Some(true) { None } else { query.is_starred },
+          folder: query.folder,
           terms: [],
         }
         for pair in rows {
           let m = pair.0
           if !m.unread {
+            continue
+          }
+          if query.is_starred == Some(true) && !m.starred && !starred_tids.contains(pair.1) {
             continue
           }
           if has_terms && !score_by_msg_key.contains(msg_composite_key(m.account_id, m.id)) {
@@ -4680,6 +4693,8 @@ pub fn MailStore::query_snapshot(
           accounts: query.accounts,
           has_attachment: None,
           is_unread: None,
+          is_starred: None,
+          folder: None,
           terms: [],
         }
         let filtered : Array[mail_core::Message] = []
@@ -6256,6 +6271,8 @@ fn MailStore::matching_threads(self:MailStore,active_account_id:Option[String],a
       accounts: query.accounts,
       has_attachment: query.has_attachment,
       is_unread: query.is_unread,
+      is_starred: query.is_starred,
+      folder: query.folder,
       terms: [],
     }
     for pair in candidates {

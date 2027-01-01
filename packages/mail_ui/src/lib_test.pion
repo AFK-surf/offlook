@@ -42,6 +42,8 @@ fn assert_no_faults(label : String, kind : String, faults : Array[String]) -> Un
 
 fn assert_comma_clean(t : ui::Tester, label : String) -> Unit {
   assert_no_hygiene_slop(t)
+  assert_no_faults(label, "contrast", t.contrast_faults())
+  assert_no_faults(label, "squeeze", t.squeeze_faults())
   assert_no_faults(label, "scroll", t.scroll_faults())
   assert_no_faults(label, "unnamed_press", t.unnamed_press_faults())
   assert_no_faults(label, "untracked_read", t.untracked_read_faults())
@@ -209,6 +211,7 @@ test "E archives thread, preserves reply draft, and Cmd+Z restores it" {
   step_frames(t)
   let count_before = state.snapshot.untracked().threads.length()
   let archived_id = state.snapshot.untracked().selected_thread_id.unwrap_or("")
+  let archived_acct = state.snapshot.untracked().threads[0].account_id
 
   // Draft an inline reply, then archive thread without losing the saved draft
   state.open_reply()
@@ -219,8 +222,11 @@ test "E archives thread, preserves reply draft, and Cmd+Z restores it" {
   if state.snapshot.untracked().threads.length() != count_before - 1 {
     panic("expected inbox thread count to drop by 1 after archive")
   }
-  if state.reply_drafts.get(archived_id) != Some("归档前暂存的回复草稿") {
+  if state.reply_drafts.get(thread_draft_key(archived_acct, archived_id)) != Some("归档前暂存的回复草稿") {
     panic("expected archive_selected to persist reply draft before archiving")
+  }
+  if state.reply_field.text() != "" {
+    panic("expected reply_field to clear after archiving switched selection to next thread")
   }
 
   // Press ⌘Z to undo archive
@@ -1648,5 +1654,484 @@ test "update banner is quiet, dismissible and actionable" {
   t.tap_text("重启更新")
   step_frames(t)
   assert_not_contains_text(t, "已就绪")
+  t.dispose()
+}
+
+test "P0-1: Agent draft Cmd+Enter strictly requires Agent field focus (search, empty focus, and R never approve)" {
+  let base = MailUiState::demo().snapshot.untracked()
+  let cmds : Array[mail_core::AppCommand] = []
+  let tid = base.threads[0].thread_id
+  let draft = mail_core::DraftPayload::{
+    draft_id: "agent-p0",
+    account_id: base.threads[0].account_id,
+    to: [mail_core::Address::new("Maya", "maya@example.org")],
+    cc: [],
+    subject: "Re: 设计评审",
+    body_text: "周四见。",
+    in_reply_to: None,
+    references: [],
+    ical_reply: None,
+  }
+  let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
+  let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), pending_drafts: [a] }
+  let state = MailUiState::new(snapshot=signals::signal(snap), on_command=fn(c) { cmds.push(c) })
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Case 1: Empty focus + Cmd+Enter must NOT confirm Agent draft
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  for c in cmds {
+    if c is .ConfirmAgentDraft(_, _) {
+      panic("unfocused Cmd+Enter must NOT approve Agent draft")
+    }
+  }
+
+  // Case 2: Search field focused (`/` + text) + Cmd+Enter must NOT confirm Agent draft
+  t.key(ui::key_of_char('/'))
+  step_frames(t)
+  state.search_field.set("xyz")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  for c in cmds {
+    if c is .ConfirmAgentDraft(_, _) {
+      panic("Cmd+Enter while search_field is focused must NOT approve Agent draft")
+    }
+  }
+  t.key(ui::key_escape)
+  step_frames(t)
+
+  // Case 3: Pressing R while Agent review card owns thread must NOT open unmounted reply or confirm Agent draft
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  if state.reply_open_for.untracked() is Some(_) {
+    panic("expected R not to open hidden quick reply while Agent card owns thread")
+  }
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  for c in cmds {
+    if c is .ConfirmAgentDraft(_, _) {
+      panic("Cmd+Enter after R on Agent-owned thread must NOT approve Agent draft")
+    }
+  }
+
+  // Case 4: Focusing the Agent draft field + Cmd+Enter DOES confirm
+  let f = match state.agent_fields.get("agent-p0") {
+    Some(x) => x
+    None => panic("missing agent editor")
+  }
+  f.focus()
+  step_frames(t)
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  assert(cmds.contains(.ConfirmAgentDraft("agent-p0", "周四见。")))
+  t.dispose()
+}
+
+test "P0-2: Snapshot auto-switch on archive or account change never leaks reply draft to next thread" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  let tid0 = state.snapshot.untracked().threads[0].thread_id
+  let acct0 = state.snapshot.untracked().threads[0].account_id
+
+  // Type draft on thread 0 -> Esc -> Archive (auto-switches selection to thread 1)
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  state.reply_field.set("hello")
+  t.key(ui::key_escape)
+  step_frames(t)
+  t.key(ui::key_of_char('e'))
+  step_frames(t)
+
+  if state.reply_field.text() != "" {
+    panic("expected reply_field to reset to empty after archiving switched to next thread, got '\{state.reply_field.text()}'")
+  }
+  state.send_reply()
+  step_frames(t)
+  if !sent.is_empty() {
+    panic("expected zero sends after archiving switched thread")
+  }
+  if state.reply_drafts.get(thread_draft_key(acct0, tid0)) != Some("hello") {
+    panic("expected archived thread draft preserved under its own (account_id, thread_id)")
+  }
+
+  // Undo archive -> thread 0 returns with its own saved draft "hello"
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  step_frames(t)
+  if state.reply_field.text() != "hello" {
+    panic("expected restoring thread 0 to reload its saved draft 'hello', got '\{state.reply_field.text()}'")
+  }
+
+  // Switch account to Gmail -> reply_field MUST clear and never leak "hello" to Gmail thread
+  state.emit(.SelectAccount(Some("acct-gmail")))
+  step_frames(t)
+  if state.reply_field.text() != "" {
+    panic("expected switching account to clear reply_field, got '\{state.reply_field.text()}'")
+  }
+  state.send_reply()
+  step_frames(t)
+  if !sent.is_empty() {
+    panic("expected zero sends after account switch")
+  }
+
+  // Cancelled reply draft for another thread must NOT overwrite current thread's active reply_field
+  state.reply_field.set("gmail draft")
+  let other_draft = mail_core::DraftPayload::{
+    draft_id: "late-cancel",
+    account_id: acct0,
+    to: [mail_core::Address::new("Maya", "maya@example.org")],
+    cc: [],
+    subject: "Re: test",
+    body_text: "old cancelled body",
+    in_reply_to: None,
+    references: [],
+    ical_reply: None,
+  }
+  state.restore_cancelled_draft(other_draft, true, thread_id=tid0)
+  if state.reply_field.text() != "gmail draft" {
+    panic("cancelled draft from another thread must NOT overwrite active reply_field")
+  }
+  if state.reply_drafts.get(thread_draft_key(acct0, tid0)) != Some("old cancelled body") {
+    panic("cancelled draft must still be persisted under its own (account_id, thread_id)")
+  }
+  t.dispose()
+}
+
+test "P1-1: R sends single Reply (sender only) while A sends Reply All (sender + other To/Cc)" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Thread 0 (review-3) has Maya Reyes (from) and Kenji Sato (to, besides own account)
+  // 1. Press R -> single reply (ONLY Maya Reyes)
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  if state.reply_all.untracked() {
+    panic("expected R to set reply_all=false")
+  }
+  state.reply_field.set("单人回复测试")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  if sent.length() != 1 {
+    panic("expected 1 queued send after R + Cmd+Enter")
+  }
+  if sent[0].to.length() != 1 || sent[0].to[0].email != "maya@example.org" || !sent[0].cc.is_empty() {
+    panic("expected R single reply to target ONLY maya@example.org with empty cc, got \{sent[0].to.length()} to / \{sent[0].cc.length()} cc")
+  }
+
+  // Cancel that pending send so thread stays clean, then press A -> Reply All (Maya + Kenji)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  step_frames(t)
+  t.key(ui::key_escape)
+  step_frames(t)
+  t.key(ui::key_of_char('a'))
+  step_frames(t)
+  if !state.reply_all.untracked() {
+    panic("expected A to set reply_all=true")
+  }
+  state.reply_field.set("全部回复测试")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  if sent.length() != 2 {
+    panic("expected 2nd queued send after A + Cmd+Enter")
+  }
+  if sent[1].to.length() != 2 {
+    panic("expected A Reply All to include both Maya and Kenji (2 recipients), got \{sent[1].to.length()}")
+  }
+  t.dispose()
+}
+
+test "P1-2: C -> Esc -> F -> Esc -> C preserves New Mail draft, and expanded Reply supports multi-recipient + headers" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // 1. Draft a New Mail via C -> Esc
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_to_field.set("new.friend@example.com")
+  state.compose_subject_field.set("新邮件主题")
+  state.compose_body_field.set("请务必保留我")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // 2. Open Forward via F -> edit -> Esc
+  t.key(ui::key_of_char('f'))
+  t.advance(300.0)
+  step_frames(t)
+  if !state.compose_subject_field.text().starts_with("Fwd:") {
+    panic("expected Forward subject")
+  }
+  state.compose_to_field.set("fwd@example.org")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // 3. Reopen C -> New Mail draft must be 100% preserved
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  if state.compose_to_field.text() != "new.friend@example.com" ||
+  state.compose_subject_field.text() != "新邮件主题" ||
+  state.compose_body_field.text() != "请务必保留我" {
+    panic("expected Forward not to overwrite saved New Mail draft")
+  }
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // 4. Reply All (A) -> type draft -> expand to full compose -> submit multi-recipient reply
+  let tid0 = state.snapshot.untracked().threads[0].thread_id
+  let acct0 = state.snapshot.untracked().threads[0].account_id
+  t.key(ui::key_of_char('a'))
+  step_frames(t)
+  state.reply_field.set("展开后的多收件人回复")
+  state.expand_reply_to_compose()
+  t.advance(300.0)
+  step_frames(t)
+  if !state.compose_to_field.text().contains(",") {
+    panic("expected expanded Reply All to list multiple recipients, got '\{state.compose_to_field.text()}'")
+  }
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  if sent.length() != 1 {
+    panic("expected expanded multi-recipient reply to validate and send cleanly")
+  }
+  if sent[0].to.length() != 2 || sent[0].in_reply_to is None || sent[0].references.is_empty() {
+    panic("expected expanded reply to preserve 2 recipients, in_reply_to, and references")
+  }
+  if state.reply_drafts.get(thread_draft_key(acct0, tid0)) is Some(_) || state.reply_field.text() != "" {
+    panic("expected sending expanded reply to clear original thread's quick-reply draft")
+  }
+
+  // 5. Reopen C -> New Mail draft STILL intact!
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  if state.compose_to_field.text() != "new.friend@example.com" || state.compose_body_field.text() != "请务必保留我" {
+    panic("expected sending expanded reply NOT to clear saved New Mail draft")
+  }
+  t.dispose()
+}
+
+test "P1-3: Unread and Starred filters reconcile selection, never trash hidden threads, and scope Shift+I strictly" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Thread 0 starts READ and STARRED; Thread 1 starts UNREAD and UNSTARRED.
+  let tid0 = state.snapshot.untracked().threads[0].thread_id
+  let tid1 = state.snapshot.untracked().threads[1].thread_id
+  assert(state.snapshot.untracked().selected_thread_id == Some(tid0))
+
+  // Switch to "未读" -> read tid0 is hidden so visible selection clears (and NEVER silently marks tid1 read!)
+  t.click(view::Role::Radio, label="未读")
+  t.advance(300.0)
+  step_frames(t)
+  if state.visible_selected_thread_untracked() is Some(_) {
+    panic("expected switching to 未读 while a read thread is selected to clear visible selection")
+  }
+
+  // Pressing # immediately while no visible unread thread is selected must NOT trash hidden tid0!
+  let inbox_before_hidden_trash = state.snapshot.untracked().threads.length()
+  t.key(ui::key_of_char('#'))
+  step_frames(t)
+  if state.snapshot.untracked().threads.length() != inbox_before_hidden_trash {
+    panic("pressing # with hidden selection under 未读 filter must NOT trash hidden read thread")
+  }
+
+  // Press J -> selects first visible unread thread (tid1), keeps it readable, and # trashes tid1 (NOT tid0!)
+  t.key(ui::key_of_char('j'))
+  step_frames(t)
+  if state.snapshot.untracked().selected_thread_id != Some(tid1) {
+    panic("expected J under 未读 filter to select first visible unread thread \{tid1}")
+  }
+  t.key(ui::key_of_char('#'))
+  step_frames(t)
+  let mut tid0_still_in_inbox = false
+  let mut tid1_still_in_inbox = false
+  for th in state.snapshot.untracked().threads {
+    if th.thread_id == tid0 { tid0_still_in_inbox = true }
+    if th.thread_id == tid1 { tid1_still_in_inbox = true }
+  }
+  if !tid0_still_in_inbox || tid1_still_in_inbox {
+    panic("expected # under 未读 filter to trash visible unread tid1 and leave hidden read tid0 untouched")
+  }
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  step_frames(t)
+  t.click(view::Role::Radio, label="全部")
+  t.advance(300.0)
+  step_frames(t)
+
+  // Switch to "已加星" (only tid0 is starred, and tid0 is already read -> 0 visible unread)
+  t.tap_text("已加星")
+  step_frames(t)
+  assert_not_contains_text(t, "全部标为已读")
+  let unread_before_star_shift_i = unread_in_view(state.snapshot.untracked())
+  assert(unread_before_star_shift_i > 0)
+  // Pressing Shift+I under 已加星 with 0 unread starred threads must NOT mark unstarred Inbox emails read!
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  if unread_in_view(state.snapshot.untracked()) != unread_before_star_shift_i {
+    panic("Shift+I under 已加星 must NOT mark hidden unstarred unread threads as read")
+  }
+
+  // Now press J to select starred tid0, mark it unread -> Shift+I under 已加星 marks ONLY tid0 read!
+  t.key(ui::key_of_char('j'))
+  step_frames(t)
+  t.key(ui::key_of_char('u'))
+  step_frames(t)
+  assert(state.visible_unread_count_untracked() == 1)
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  if state.visible_unread_count_untracked() != 0 {
+    panic("expected Shift+I under 已加星 to mark starred unread thread read")
+  }
+  if unread_in_view(state.snapshot.untracked()) != unread_before_star_shift_i {
+    panic("expected Shift+I under 已加星 to leave all \{unread_before_star_shift_i} unstarred unread threads untouched, got \{unread_in_view(state.snapshot.untracked())}")
+  }
+  t.dispose()
+}
+
+test "P1-4: Sidebar includes 草稿 (Drafts) folder and switches active_folder cleanly" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+  assert_contains_text(t, "草稿")
+  t.tap_text("草稿")
+  step_frames(t)
+  if state.snapshot.untracked().active_folder != .Drafts {
+    panic("expected tapping 草稿 to switch active_folder to FolderKind::Drafts")
+  }
+  t.dispose()
+}
+
+test "P1-5: Esc closes Compose From-account dropdown first and never locks main shortcuts" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+  let tid0 = state.snapshot.untracked().selected_thread_id
+
+  // Open Compose -> open From-account menu
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_from_menu_open.set(true)
+  step_frames(t)
+
+  // First Esc closes the From-account dropdown (compose dialog stays open)
+  t.key(ui::key_escape)
+  step_frames(t)
+  if state.compose_from_menu_open.untracked() {
+    panic("expected first Esc to close compose_from_menu_open")
+  }
+  if !state.compose_dialog.is_open() {
+    panic("expected compose dialog to stay open after closing its From-account dropdown")
+  }
+
+  // Second Esc closes compose dialog -> main shortcuts (J) MUST work immediately!
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+  if state.compose_dialog.is_open() || state.compose_from_menu_open.untracked() {
+    panic("expected second Esc to close compose dialog and keep menu closed")
+  }
+  t.key(ui::key_of_char('j'))
+  step_frames(t)
+  if state.snapshot.untracked().selected_thread_id == tid0 {
+    panic("expected main J shortcut to work immediately after closing Compose via Esc")
+  }
+  t.dispose()
+}
+
+test "P2-1: Changing list scope (filter or account) resets list_scroll to top" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  state.list_scroll.put(240.0)
+  step_frames(t)
+  t.click(view::Role::Radio, label="未读")
+  t.advance(300.0)
+  step_frames(t)
+  if state.list_scroll.drawn_now() > 0.5 {
+    panic("expected switching to 未读 filter to reset list_scroll to 0, got \{state.list_scroll.drawn_now()}")
+  }
+
+  state.list_scroll.put(120.0)
+  step_frames(t)
+  state.emit(.SelectAccount(Some("acct-gmail")))
+  step_frames(t)
+  if state.list_scroll.drawn_now() > 0.5 {
+    panic("expected switching account to reset list_scroll to 0, got \{state.list_scroll.drawn_now()}")
+  }
+  t.dispose()
+}
+
+test "P2-2: Narrow windows (800x600 and 640x600) collapse sidebar into drawer with zero squeeze faults" {
+  for dims in [(800.0, 600.0), (640.0, 600.0)] {
+    let (w, h) = dims
+    let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+    let t = make_tester(state, w~, h~, body_slot=demo_body_slot())
+    step_frames(t)
+    assert_comma_clean(t, "narrow-\{w}x\{h}")
+
+    // Sidebar is collapsed by default; tapping drawer toggle opens it, Esc closes it
+    assert_not_contains_text(t, "写邮件")
+    t.tap_by_name("展开导航栏")
+    step_frames(t)
+    assert_contains_text(t, "写邮件")
+    assert_contains_text(t, "草稿")
+    t.key(ui::key_escape)
+    step_frames(t)
+    assert_not_contains_text(t, "写邮件")
+    t.dispose()
+  }
+}
+
+test "P2-3: Non-macOS (Windows platform=3) shortcuts help shows Ctrl instead of ⌘" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, platform=3, body_slot=demo_body_slot())
+  step_frames(t)
+
+  t.key(ui::key_of_char('?'))
+  t.advance(300.0)
+  step_frames(t)
+  assert_contains_text(t, "Ctrl + K")
+  assert_contains_text(t, "Ctrl + ↵")
+  assert_contains_text(t, "Ctrl + Z")
+  assert_not_contains_text(t, "⌘")
   t.dispose()
 }

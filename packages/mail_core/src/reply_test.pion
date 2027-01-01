@@ -30,6 +30,14 @@ test "reply skips own inbox or archived follow-ups and deduplicates addresses an
   }
   assert(reply.to == [kai] && reply.cc == [kenji])
   assert(reply.in_reply_to == None && reply.references.is_empty())
+
+  // Single Reply (`reply_all=false`) sends ONLY to the sender with empty CC.
+  let single = match reply_draft([incoming], accounts, "", "single", reply_all=false) {
+    Some(d) => d
+    None => panic("missing single reply")
+  }
+  assert(single.to == [maya] && single.cc.is_empty())
+  assert(single.in_reply_to == Some("<m>"))
 }
 
 test "database paths normalize trailing separators" {

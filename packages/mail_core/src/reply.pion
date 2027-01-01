@@ -5,6 +5,7 @@ pub fn reply_draft(
   accounts : Array[Account],
   draft_id : String,
   body_text : String,
+  reply_all~ : Bool = true,
 ) -> Option[DraftPayload] {
   if messages.is_empty() {
     return None
@@ -45,11 +46,17 @@ pub fn reply_draft(
   if i >= 0 {
     add(parent.from, to)
   }
-  for addr in parent.to {
-    add(addr, to)
-  }
-  for addr in parent.cc {
-    add(addr, cc)
+  if reply_all {
+    for addr in parent.to {
+      add(addr, to)
+    }
+    for addr in parent.cc {
+      add(addr, cc)
+    }
+  } else if to.is_empty() {
+    for addr in parent.to {
+      add(addr, to)
+    }
   }
   if to.is_empty() && cc.is_empty() {
     return None

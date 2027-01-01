@@ -97,9 +97,14 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
   rows
 }
 
-///| Renders the Comma left sidebar on `bg_window`.
+///| Renders the Comma left sidebar on `bg_window` (inline on wide windows or inside a drawer on `< 960pt`).
 #render_thread
-pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiState) -> Unit {
+pub fn sidebar_pane(
+  parent : view::View,
+  layer : comma_ui::Layer,
+  state : MailUiState,
+  in_drawer~ : Bool = false,
+) -> Unit {
   let any_syncing = signals::broadcast_computed(fn(_) {
     for a in state.snapshot.get().accounts {
       if a.status == .Syncing {
@@ -112,6 +117,9 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
   let _ = parent.box(fn(side : view::View) -> Unit {
     let _ = side
     .width(view::Live::By(fn() {
+      if in_drawer {
+        return Some(sidebar_w_wide)
+      }
       let ww = ui::window_size_now().0
       if ww > 0.0 && ww < 1080.0 {
         Some(sidebar_w_compact)
@@ -197,7 +205,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         comma_icons::outlined_arrow_inbox,
         fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Inbox },
         fn() {
-          state.filter_starred.set(false)
+          state.set_filter_starred(false)
           state.sidebar_drawer_open.set(false)
           if state.snapshot.untracked().active_folder != .Inbox {
             state.emit(.SelectFolder(.Inbox))
@@ -214,7 +222,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         icon_star_outlined,
         fn() { state.filter_starred.get() },
         fn() {
-          state.filter_starred.set(true)
+          state.set_filter_starred(true)
           state.sidebar_drawer_open.set(false)
           if state.snapshot.untracked().active_folder != .Inbox {
             state.emit(.SelectFolder(.Inbox))
@@ -224,6 +232,20 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         brand_badge=false,
       )
 
+      // 草稿
+      sidebar_folder_row(
+        folders,
+        "草稿",
+        comma_icons::outlined_file_text,
+        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Drafts },
+        fn() {
+          state.set_filter_starred(false)
+          state.sidebar_drawer_open.set(false)
+          state.emit(.SelectFolder(.Drafts))
+        },
+        count=fn() { folder_unread_count(state.snapshot.get(), .Drafts) },
+      )
+
       // 已发送
       sidebar_folder_row(
         folders,
@@ -231,7 +253,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         comma_icons::outlined_send,
         fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Sent },
         fn() {
-          state.filter_starred.set(false)
+          state.set_filter_starred(false)
           state.sidebar_drawer_open.set(false)
           state.emit(.SelectFolder(.Sent))
         },
@@ -244,7 +266,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         comma_icons::outlined_archive_1,
         fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Archive },
         fn() {
-          state.filter_starred.set(false)
+          state.set_filter_starred(false)
           state.sidebar_drawer_open.set(false)
           state.emit(.SelectFolder(.Archive))
         },
@@ -257,7 +279,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
         comma_icons::outlined_trash_can,
         fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Trash },
         fn() {
-          state.filter_starred.set(false)
+          state.set_filter_starred(false)
           state.sidebar_drawer_open.set(false)
           state.emit(.SelectFolder(.Trash))
         },
@@ -290,7 +312,7 @@ pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUi
             view::Live::Is("账号"),
             look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
           )
-          .ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
         })
 
         // Show subtle "全部" reset link only when filtered to a single account
@@ -459,11 +481,10 @@ fn sidebar_folder_row(
           .shrink(view::Live::Is(0.0))
           .center()
           .ground(view::Live::By(fn() {
-            let c = comma_ui::colors()
             if brand_badge {
-              if comma_ui::is_dark() { c.utility_brand_200 } else { 0xDCE8FFFFL }
+              if comma_ui::is_dark() { 0x1B3166FFL } else { 0xE0EBFFFFL }
             } else {
-              if comma_ui::is_dark() { c.bg_quaternary } else { 0xE7E8EBFFL }
+              if comma_ui::is_dark() { 0x2A2D33FFL } else { 0xE7E8EBFFL }
             }
           }))
           let _ = pill.box(fn(n : view::View) -> Unit {
@@ -476,9 +497,9 @@ fn sidebar_folder_row(
             .ink(view::Live::By(fn() {
               let c = comma_ui::colors()
               if brand_badge {
-                if comma_ui::is_dark() { c.utility_brand_700 } else { c.button_primary_bg }
+                if comma_ui::is_dark() { 0xA3C4FFFFL } else { 0x1644CCFFL }
               } else {
-                c.text_tertiary
+                c.text_secondary
               }
             }))
           })
@@ -568,7 +589,7 @@ fn sidebar_account_row(
             look=comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
           )
           .allow_ellipsis(view::Live::Is(true))
-          .ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
         })
       })
 
@@ -593,8 +614,7 @@ fn sidebar_account_row(
               .shrink(view::Live::Is(0.0))
               .center()
               .ground(view::Live::By(fn() {
-                let c = comma_ui::colors()
-                if comma_ui::is_dark() { c.bg_quaternary } else { 0xE7E8EBFFL }
+                if comma_ui::is_dark() { 0x2A2D33FFL } else { 0xE7E8EBFFL }
               }))
               let _ = pill.box(fn(n : view::View) -> Unit {
                 let look = view::WordsLook::{
@@ -603,7 +623,7 @@ fn sidebar_account_row(
                 }
                 let _ = n
                 .words(view::Live::By(fn() { "\{badge_val}" }), look=look)
-                .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
               })
             })
           }

@@ -748,7 +748,7 @@ fn demo_newsletter_body(
         foot,
         fn() { "你收到这封邮件，是因为订阅了 Fieldnotes 月刊。" },
         role=comma_tokens::type_mini,
-        ink=fn() { comma_ui::colors().text_quaternary },
+        ink=fn() { comma_ui::colors().text_tertiary },
       )
     })
   })
@@ -848,7 +848,7 @@ fn demo_blocked_image_box(parent : view::View, w : Double, h : Double, alt : Str
 
     let _ = comma_ui::icon_node(ph, comma_icons::outlined_images_1, 18.0, fn() { comma_ui::colors().fg_quaternary })
     if show_text {
-      let _ = comma_ui::text_node(ph, fn() { alt }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_quaternary })
+      let _ = comma_ui::text_node(ph, fn() { alt }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
     }
   })
 }
@@ -1196,6 +1196,22 @@ pub fn build_demo_state(
           emit(.SnapshotUpdated(make_snap()))
           return
         }
+        let starred_msg_ids : Map[String, Bool] = Map::new()
+        if query.is_starred == Some(true) {
+          let built = mail_core::build_threads(messages_ref.v)
+          for th in built {
+            if th.starred {
+              for mid in th.message_ids {
+                starred_msg_ids.set("\{th.account_id}\n\{mid}", true)
+              }
+            }
+          }
+        }
+        let check_query = if query.is_starred == Some(true) {
+          mail_core::SearchQuery::{ ..query, is_starred: None }
+        } else {
+          query
+        }
         let changed_keys : Array[String] = []
         let updated : Array[mail_core::Message] = []
         for m in messages_ref.v {
@@ -1207,8 +1223,13 @@ pub fn build_demo_state(
               None => true
             }
           }
+          let star_ok = if query.is_starred == Some(true) {
+            m.starred || starred_msg_ids.contains("\{m.account_id}\n\{m.id}")
+          } else {
+            true
+          }
           let scope_ok = if searching {
-            (folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m)
+            (folder == .Trash || m.folder != .Trash) && star_ok && mail_core::matches_message(check_query, m)
           } else {
             m.folder == folder
           }

@@ -12,7 +12,7 @@ import "view"
 ///| Wires all reactive Comma dialogs and the Comma `Toaster` host onto `root` / `layer`.
 #render_thread
 pub fn mount_overlays(root : view::View, layer : comma_ui::Layer, state : MailUiState) -> Unit {
-  mount_compose_dialog(layer, state)
+  mount_compose_dialog(root, layer, state)
   mount_add_account_dialog(root, layer, state)
   mount_manage_accounts_dialog(layer, state)
   mount_confirm_remove_dialog(layer, state)
@@ -144,13 +144,44 @@ fn imap_preset_for(domain : String) -> Option[(String, String, String, String)] 
   }
 }
 
+///| Parses a comma- or semicolon-separated list of recipient email addresses.
+///| Returns `None` if empty or if any entry fails basic email validation.
+fn parse_email_list(raw : String) -> Option[Array[mail_core::Address]] {
+  let normalized = raw.replace(";", ",").replace("，", ",").replace("；", ",")
+  let out : Array[mail_core::Address] = []
+  let seen : Map[String, Bool] = Map::new()
+  for part in normalized.split(",") {
+    let em = part.trim().to_string()
+    if em == "" {
+      continue
+    }
+    if !is_valid_email(em) {
+      return None
+    }
+    let key = ascii_lower(em)
+    if !seen.contains(key) {
+      seen.set(key, true)
+      out.push(mail_core::Address::new("", em))
+    }
+  }
+  if out.is_empty() {
+    None
+  } else {
+    Some(out)
+  }
+}
+
 ///| Validates and submits the compose form via `AppCommand::QueueSend`.
+///| Supports multi-recipient `to` lists, preserves reply headers (`in_reply_to`, `references`, `cc`)
+///| in `ComposeMode::Reply`, and isolates New Mail drafts from Reply/Forward sends.
 fn submit_compose(state : MailUiState) -> Unit {
-  let to_raw = state.compose_to_field.text().trim().to_string()
-  if !is_valid_email(to_raw) {
-    state.compose_to_error.set(true)
-    state.compose_to_field.focus()
-    return
+  let to_addrs = match parse_email_list(state.compose_to_field.text()) {
+    Some(xs) => xs
+    None => {
+      state.compose_to_error.set(true)
+      state.compose_to_field.focus()
+      return
+    }
   }
   let snap = state.snapshot.untracked()
   let mut acct_id = ""
@@ -172,32 +203,95 @@ fn submit_compose(state : MailUiState) -> Unit {
   let subj = state.compose_subject_field.text().trim().to_string()
   let body = state.compose_body_field.text().trim().to_string()
   state.draft_seq.v = state.draft_seq.v + 1
+  let mode = state.compose_mode.untracked()
+  let (cc_addrs, in_reply_to, references, reply_tid, is_reply) = match mode {
+    .Reply(_aid, tid, irt, refs, cc) => {
+      let to_keys : Map[String, Bool] = Map::new()
+      for a in to_addrs {
+        to_keys.set(ascii_lower(a.email), true)
+      }
+      let dedup_cc : Array[mail_core::Address] = []
+      for c in cc {
+        let k = ascii_lower(c.email)
+        if !to_keys.contains(k) {
+          to_keys.set(k, true)
+          dedup_cc.push(c)
+        }
+      }
+      (dedup_cc, irt, refs, tid, true)
+    }
+    .Forward(_, _) => ([], None, [], "", false)
+    .NewMail => ([], None, [], "", false)
+  }
   let draft = mail_core::DraftPayload::{
     draft_id: "compose-\{state.draft_seq.v}",
     account_id: acct_id,
-    to: [mail_core::Address::new("", to_raw)],
-    cc: [],
+    to: to_addrs,
+    cc: cc_addrs,
     subject: if subj == "" { "（无主题）" } else { subj },
     body_text: body,
-    in_reply_to: None,
-    references: [],
+    in_reply_to,
+    references,
     ical_reply: None,
   }
-  state.record_pending_send(draft, "", false)
-  state.compose_to_field.set("")
-  state.compose_subject_field.set("")
-  state.compose_body_field.set("")
+  state.record_pending_send(draft, reply_tid, is_reply)
+  match mode {
+    .NewMail => {
+      state.clear_new_mail_draft()
+      state.compose_to_field.set("")
+      state.compose_subject_field.set("")
+      state.compose_body_field.set("")
+    }
+    .Reply(aid, tid, _, _, _) => {
+      state.reply_drafts.remove(thread_draft_key(aid, tid))
+      if state.reply_owner.v == Some((aid, tid)) {
+        state.reply_field.set("")
+        state.reply_open_for.set(None)
+        state.reply_field.let_go()
+      }
+      state.compose_to_field.set("")
+      state.compose_subject_field.set("")
+      state.compose_body_field.set("")
+    }
+    .Forward(_, _) => {
+      state.compose_to_field.set("")
+      state.compose_subject_field.set("")
+      state.compose_body_field.set("")
+    }
+  }
+  state.compose_from_menu_open.set(false)
   state.compose_dialog.close()
   state.emit(.QueueSend(draft))
 }
 
-///| Mounts the minimalist compose dialog (`C`). Closing via `Esc` preserves all draft fields.
+///| Mounts the minimalist compose dialog (`C` / expanded reply / `F` forward).
+///| Closing via `Esc` preserves New Mail drafts and forces `compose_from_menu_open` closed.
 #render_thread
-fn mount_compose_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
+fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : MailUiState) -> Unit {
+  // Always close the From-account dropdown and persist New Mail draft whenever the dialog closes
+  root.reacts(
+    fn() { state.compose_dialog.open.get() },
+    fn(open : Bool) -> Unit {
+      if !open {
+        if state.compose_from_menu_open.untracked() {
+          state.compose_from_menu_open.set(false)
+        }
+        state.save_new_mail_draft_if_active()
+      }
+    },
+    at_start=false,
+  )
+
   comma_ui::dialog_node(
     layer,
     state.compose_dialog.open,
-    fn() { "新邮件" },
+    fn() {
+      match state.compose_mode.get() {
+        .NewMail => "新邮件"
+        .Reply(_, _, _, _, _) => "回复邮件"
+        .Forward(_, _) => "转发邮件"
+      }
+    },
     width=560.0,
     close_button=true,
     enter_by=fn() { None },
@@ -205,6 +299,10 @@ fn mount_compose_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
       let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
 
       let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && k.mods == 0 && state.compose_from_menu_open.untracked() {
+          state.compose_from_menu_open.set(false)
+          return true
+        }
         if k.code == ui::key_code_enter && k.mods == platform_cmd_mod() {
           submit_compose(state)
           return true
@@ -341,9 +439,15 @@ fn mount_compose_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
 
       let _ = comma_ui::text_node(
         body,
-        fn() { "关闭后保留草稿" },
+        fn() {
+          match state.compose_mode.get() {
+            .NewMail => "关闭后保留草稿"
+            .Reply(_, _, _, _, _) => "发送后同步清空该会话快捷回复草稿"
+            .Forward(_, _) => "转发不影响已保存的新邮件草稿"
+          }
+        },
         role=comma_tokens::type_mini,
-        ink=fn() { comma_ui::colors().text_quaternary },
+        ink=fn() { comma_ui::colors().text_tertiary },
       )
     },
     actions=fn(f : view::View) -> Unit {
@@ -1112,19 +1216,27 @@ fn mount_confirm_remove_dialog(layer : comma_ui::Layer, state : MailUiState) -> 
     layer,
     state.confirm_remove_dialog.open,
     fn() { "移除邮箱账号" },
-    description=fn() {
-      match state.confirm_remove_target.get() {
-        Some((_, email)) => "将从 Offlook 移除 \{email} 及其本地缓存，不会删除邮箱服务器上的邮件。"
-        None => ""
-      }
-    },
     width=420.0,
+    body=fn(body : view::View) -> Unit {
+      let _ = comma_ui::text_node(
+        body,
+        fn() {
+          match state.confirm_remove_target.get() {
+            Some((_, email)) => "将从 Offlook 移除 \{email} 及其本地缓存，不会删除邮箱服务器上的邮件。"
+            None => ""
+          }
+        },
+        role=comma_tokens::type_small,
+        ink=fn() { comma_ui::colors().text_secondary },
+      )
+    },
     actions=fn(f : view::View) -> Unit {
       let _ = comma_ui::dialog_action_node(
         f,
         fn() { "取消" },
         fn() { state.confirm_remove_dialog.close() },
         hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        shortcut=None,
       )
       let _ = comma_ui::dialog_action_node(
         f,
@@ -1142,27 +1254,28 @@ fn mount_confirm_remove_dialog(layer : comma_ui::Layer, state : MailUiState) -> 
           }
         },
         hierarchy=comma_ui::Hierarchy::Destructive,
+        shortcut=None,
       )
     },
   )
 }
 
-///| Mounts the keyboard shortcuts help dialog (`?`).
+///| Mounts the keyboard shortcuts help dialog (`?`) with platform-accurate command modifiers (`⌘` vs `Ctrl`).
 #render_thread
 fn mount_shortcuts_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
-  let items : Array[(String, String)] = [
-    ("J / K", "下一封 / 上一封邮件"),
-    ("E", "归档当前邮件"),
-    ("R / A", "回复 / 全部回复"),
-    ("F", "转发当前邮件"),
-    ("C", "写新邮件"),
-    ("S", "加星 / 取消标星"),
-    ("#", "移至回收站"),
-    ("U", "切换已读 / 未读"),
-    ("Shift + I", "当前列表全部标为已读"),
-    ("/ 或 ⌘K", "聚焦搜索框"),
-    ("⌘↵", "发送回复或新邮件"),
-    ("⌘Z", "撤销上一步操作"),
+  let items : Array[(() -> String, String)] = [
+    (fn() { "J / K" }, "下一封 / 上一封邮件"),
+    (fn() { "E" }, "归档当前邮件"),
+    (fn() { "R / A" }, "回复 / 全部回复"),
+    (fn() { "F" }, "转发当前邮件"),
+    (fn() { "C" }, "写新邮件"),
+    (fn() { "S" }, "加星 / 取消标星"),
+    (fn() { "#" }, "移至回收站"),
+    (fn() { "U" }, "切换已读 / 未读"),
+    (fn() { "Shift + I" }, "当前列表全部标为已读"),
+    (fn() { if is_mac_platform() { "/ 或 ⌘K" } else { "/ 或 Ctrl + K" } }, "聚焦搜索框"),
+    (fn() { if is_mac_platform() { "⌘↵" } else { "Ctrl + ↵" } }, "发送回复或新邮件"),
+    (fn() { if is_mac_platform() { "⌘Z" } else { "Ctrl + Z" } }, "撤销上一步操作"),
   ]
   comma_ui::dialog_node(
     layer,
@@ -1173,7 +1286,7 @@ fn mount_shortcuts_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit 
     body=fn(body : view::View) -> Unit {
       let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
       for pair in items {
-        let (key_str, desc) = pair
+        let (key_fn, desc) = pair
         let _ = body.box(fn(row : view::View) -> Unit {
           let _ = row
           .row(view::Live::Is(true))
@@ -1193,7 +1306,7 @@ fn mount_shortcuts_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit 
             .radius(view::Live::Is(comma_tokens::radius_xs))
             .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
             .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-            let _ = comma_ui::text_node(cap, fn() { key_str }, role=comma_tokens::type_micro, weight=comma_tokens::weight_medium, ink=fn() { comma_ui::colors().text_secondary }, one_line=true)
+            let _ = comma_ui::text_node(cap, key_fn, role=comma_tokens::type_micro, weight=comma_tokens::weight_medium, ink=fn() { comma_ui::colors().text_secondary }, one_line=true)
           })
         })
       }
