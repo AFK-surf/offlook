@@ -57,6 +57,34 @@ test "packaged names preserve the directory and match Windows case insensitively
   assert(update_metadata_path("Offlook.app/Contents/MacOS/OfflookDesktop","macos") == Some(("Offlook.app/Contents/Resources/build.json","macos-arm64")))
 }
 
+test "companion_path routes Windows MSIX to AppExecutionAlias and keeps NSIS and macOS paths" {
+  let msix_exe = "C:\\Program Files\\WindowsApps\\surf.afk.offlook_0.3.0.0_x64__abc123\\offlook.exe"
+  assert(
+    companion_path(msix_exe, true, "C:\\Users\\Lin\\AppData\\Local") ==
+    "C:\\Users\\Lin\\AppData\\Local\\Microsoft\\WindowsApps\\offlook-cli.exe",
+  )
+  assert(
+    companion_path(msix_exe, true, "C:\\Users\\Lin\\AppData\\Local\\") ==
+    "C:\\Users\\Lin\\AppData\\Local\\Microsoft\\WindowsApps\\offlook-cli.exe",
+  )
+  assert(
+    companion_path("C:/Program Files/WindowsApps/surf.afk.offlook_0.3.0.0_x64__abc123/offlook.exe", true, "") ==
+    "offlook-cli.exe",
+  )
+  assert(
+    companion_path(msix_exe, true, "   ") ==
+    "offlook-cli.exe",
+  )
+  assert(
+    companion_path("C:\\Users\\Lin\\AppData\\Local\\Programs\\Offlook\\offlook.exe", true, "C:\\Users\\Lin\\AppData\\Local") ==
+    "C:\\Users\\Lin\\AppData\\Local\\Programs\\Offlook\\offlook-cli.exe",
+  )
+  assert(
+    companion_path("/Applications/Offlook.app/Contents/MacOS/OfflookDesktop", false, "") ==
+    "/Applications/Offlook.app/Contents/MacOS/offlook",
+  )
+}
+
 test "startup error and empty frame do not acknowledge a trial before the first local snapshot draws" {
   let t = ui::Tester::tree(fn(root : view::View) { root.box(fn(_) { () }) |> ignore })
   let ext = hostapi::host_ext()
