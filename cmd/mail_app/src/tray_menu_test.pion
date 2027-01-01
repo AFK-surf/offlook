@@ -1,0 +1,447 @@
+import "json"
+import "mail_core"
+import "mail_ui"
+import "signals"
+import "ui"
+
+fn parse_json_arr(raw : String) -> Array[json::JsonValue] {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid menu json: " + e)
+  }
+  match json::as_arr(doc) {
+    Some(xs) => xs
+    None => panic("expected top-level JSON array")
+  }
+}
+
+fn items_of(menu : json::JsonValue) -> Array[json::JsonValue] {
+  match json::obj_get(menu, "items") {
+    Some(v) =>
+    match json::as_arr(v) {
+      Some(xs) => xs
+      None => panic("expected items array")
+    }
+    None => panic("missing items field")
+  }
+}
+
+fn has_item_action(items : Array[json::JsonValue], action : String) -> Bool {
+  for item in items {
+    if j_str(item, "action") == action {
+      return true
+    }
+  }
+  false
+}
+
+fn has_item_role(items : Array[json::JsonValue], role : String) -> Bool {
+  for item in items {
+    if j_str(item, "role") == role {
+      return true
+    }
+  }
+  false
+}
+
+fn sample_account_snapshot() -> mail_core::MailboxSnapshot {
+  let acc = mail_core::Account::{
+    id: "acc-1",
+    display_name: "Lin",
+    local_label: "",
+    email: "lin@example.com",
+    provider: .Imap,
+    cursor: None,
+    status: .Idle,
+    muted: false,
+  }
+  let alex = mail_core::Address::{ name: "Alex", email: "alex@example.com" }
+  let lin = mail_core::Address::{ name: "Lin", email: "lin@example.com" }
+  let msg = mail_core::Message::{
+    id: "msg-1",
+    account_id: "acc-1",
+    folder: .Inbox,
+    message_id: "<msg-1@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: alex,
+    to: [lin],
+    cc: [],
+    subject: "Quarterly Review",
+    body_text: "Hello Lin,\nPlease review the notes.",
+    body_html: None,
+    sent_at_ms: 1700000000000L,
+    unread: true,
+    starred: false,
+    attachments: [],
+    invite: None,
+    ical_raw: None,
+    is_bulk: false,
+  }
+  let thr = mail_core::ThreadSummary::{
+    thread_id: "thr-1",
+    account_id: "acc-1",
+    folder: .Inbox,
+    subject: "Quarterly Review",
+    snippet: "Please review",
+    participants: [alex],
+    message_ids: ["msg-1"],
+    message_count: 1,
+    unread_count: 1,
+    has_attachment: false,
+    has_invite: false,
+    starred: false,
+    latest_at_ms: 1700000000000L,
+  }
+  mail_core::MailboxSnapshot::{
+    ..mail_core::MailboxSnapshot::empty(),
+    accounts: [acc],
+    threads: [thr],
+    selected_thread_id: Some("thr-1"),
+    active_messages: [msg],
+  }
+}
+
+fn make_test_state(snap : mail_core::MailboxSnapshot) -> mail_ui::MailUiState {
+  mail_ui::MailUiState::new(snapshot=signals::signal(snap), on_command=fn(_) { () })
+}
+
+test "Windows/Linux tray menu JSON covers roles, tooltip clamping, and MSIX updater omission" {
+  let with_upd = build_menus_json(false, 0, true)
+  let arr = parse_json_arr(with_upd)
+  assert(arr.length() == 1)
+  let tray = arr[0]
+  assert(j_str(tray, "title") == "Offlook")
+  assert(j_str(tray, "role") == "tray")
+  assert(j_str(tray, "tooltip") == "Offlook")
+  assert(json::obj_get(tray, "macos") is None)
+  assert(json::obj_get(tray, "left") is None)
+  assert(json::obj_get(tray, "right") is None)
+
+  let items = items_of(tray)
+  assert(items.length() == 6)
+  assert(items.length() <= 16)
+  assert(j_str(items[0], "title") == "打开 Offlook" && j_str(items[0], "role") == "show")
+  assert(j_str(items[1], "title") == "写新邮件" && j_str(items[1], "action") == "tray.compose")
+  assert(j_str(items[2], "title") == "立即同步" && j_str(items[2], "action") == "tray.sync")
+  assert(j_bool(items[3], "separator"))
+  assert(j_str(items[4], "title") == "检查更新…" && j_str(items[4], "action") == "tray.check_updates")
+  assert(j_str(items[5], "title") == "退出 Offlook" && j_str(items[5], "role") == "quit")
+
+  let msix_unread = build_menus_json(false, 7, false)
+  let msix_arr = parse_json_arr(msix_unread)
+  assert(msix_arr.length() == 1)
+  assert(j_str(msix_arr[0], "tooltip") == "Offlook · 7 封未读")
+  let msix_items = items_of(msix_arr[0])
+  assert(msix_items.length() == 5)
+  assert(msix_items.length() <= 16)
+  assert(!has_item_action(msix_items, "tray.check_updates"))
+  assert(has_item_role(msix_items, "show") && has_item_role(msix_items, "quit"))
+
+  let neg_unread = build_menus_json(false, -3, false)
+  let neg_arr = parse_json_arr(neg_unread)
+  assert(j_str(neg_arr[0], "tooltip") == "Offlook")
+}
+
+test "macOS menu JSON includes only 4 menu bar groups and skips tray so unread never rebuilds mainMenu" {
+  let raw = build_menus_json(true, 4, true)
+  let arr = parse_json_arr(raw)
+  assert(arr.length() == 4)
+
+  assert(j_str(arr[0], "title") == "Offlook")
+  let app_items = items_of(arr[0])
+  assert(has_item_role(app_items, "about"))
+  assert(has_item_action(app_items, "tray.check_updates"))
+  assert(has_item_role(app_items, "hide"))
+  assert(has_item_role(app_items, "hideOthers"))
+  assert(has_item_role(app_items, "showAll"))
+  assert(has_item_role(app_items, "quit"))
+
+  assert(j_str(arr[1], "title") == "文件")
+  let file_items = items_of(arr[1])
+  assert(j_str(file_items[0], "action") == "tray.compose" && j_str(file_items[0], "keys") == "Mod+N")
+  assert(j_str(file_items[1], "action") == "tray.sync" && j_str(file_items[1], "keys") == "Mod+Shift+R")
+  assert(j_bool(file_items[2], "separator"))
+  assert(j_str(file_items[3], "role") == "close")
+
+  assert(j_str(arr[2], "title") == "编辑")
+  let edit_items = items_of(arr[2])
+  assert(has_item_role(edit_items, "undo") && has_item_role(edit_items, "redo"))
+  assert(has_item_role(edit_items, "cut") && has_item_role(edit_items, "copy"))
+  assert(has_item_role(edit_items, "paste") && has_item_role(edit_items, "selectAll"))
+
+  assert(j_str(arr[3], "title") == "窗口" && j_str(arr[3], "role") == "window")
+  let win_items = items_of(arr[3])
+  assert(has_item_role(win_items, "minimize") && has_item_role(win_items, "zoom"))
+
+  for m in arr {
+    assert(j_str(m, "role") != "tray")
+  }
+
+  let no_upd_arr = parse_json_arr(build_menus_json(true, 0, false))
+  assert(no_upd_arr.length() == 4)
+  assert(!has_item_action(items_of(no_upd_arr[0]), "tray.check_updates"))
+
+  // Unread badge changes 0 -> 2 -> 1 -> 0 must call menu_setup only once on macOS.
+  let mac_last : signals::Ref[String] = signals::ref_new("")
+  let mac_calls = signals::ref_new(0)
+  let mac_apply = fn(_raw : String) -> Unit { mac_calls.v = mac_calls.v + 1 }
+  sync_tray_menu(true, 0, true, mac_last, mac_apply)
+  sync_tray_menu(true, 2, true, mac_last, mac_apply)
+  sync_tray_menu(true, 1, true, mac_last, mac_apply)
+  sync_tray_menu(true, 0, true, mac_last, mac_apply)
+  assert(mac_calls.v == 1)
+}
+
+test "sync_tray_menu deduplicates identical payloads and updates on unread change for Windows/Linux" {
+  let last_json : signals::Ref[String] = signals::ref_new("")
+  let applied : Array[String] = []
+  let apply = fn(raw : String) -> Unit { applied.push(raw) }
+
+  sync_tray_menu(false, 0, true, last_json, apply)
+  assert(applied.length() == 1)
+
+  sync_tray_menu(false, 0, true, last_json, apply)
+  sync_tray_menu(false, -2, true, last_json, apply)
+  assert(applied.length() == 1)
+
+  sync_tray_menu(false, 5, true, last_json, apply)
+  assert(applied.length() == 2)
+  assert(j_str(parse_json_arr(applied[1])[0], "tooltip") == "Offlook · 5 封未读")
+
+  sync_tray_menu(false, 5, true, last_json, apply)
+  assert(applied.length() == 2)
+}
+
+test "tray.compose preserves active Forward/Reply drafts, OAuth/IMAP add flow, and Manage modal without stacking" {
+  let state = make_test_state(sample_account_snapshot())
+  let rt = TrayMenuRuntime::new()
+  rt.has_initial_snapshot.v = true
+  let shown = signals::ref_new(0)
+  let host = TrayMenuHost::{
+    show_window: fn() { shown.v = shown.v + 1 },
+    send_sync: fn() { true },
+    check_updates: fn() { () },
+  }
+
+  // 1. Editing a Forward draft: tray.compose brings window forward but never clobbers Forward mode/body.
+  state.open_forward()
+  state.compose_to_field.set("bob@example.com")
+  state.compose_body_field.set("My edited forward body")
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(shown.v == 1)
+  assert(state.compose_dialog.is_open())
+  assert(state.compose_mode.untracked() == mail_ui::ComposeMode::Forward("acc-1", "thr-1"))
+  assert(state.compose_to_field.text() == "bob@example.com")
+  assert(state.compose_body_field.text() == "My edited forward body")
+
+  // Close forward, test Expanded Reply draft preservation.
+  state.compose_dialog.close()
+  state.expand_reply_to_compose()
+  state.compose_body_field.set("My expanded reply draft")
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(shown.v == 2)
+  assert(state.compose_dialog.is_open())
+  assert(state.compose_mode.untracked() is .Reply(_, _, _, _))
+  assert(state.compose_body_field.text() == "My expanded reply draft")
+
+  // 2. Manage Accounts modal open: tray.compose must not stack Compose on top.
+  state.compose_dialog.close()
+  state.open_manage_accounts()
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(state.manage_dialog.is_open() && !state.compose_dialog.is_open())
+
+  // 3. Transient overlays close cleanly and repeated clicks are idempotent.
+  state.manage_dialog.close()
+  state.settings_menu_open.set(true)
+  state.sidebar_drawer_open.set(true)
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(!state.settings_menu_open.untracked() && !state.sidebar_drawer_open.untracked())
+  assert(state.compose_dialog.is_open())
+  state.compose_body_field.set("Keep new mail text")
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(state.compose_body_field.text() == "Keep new mail text")
+
+  // 4. Zero-account embedded onboarding (add_dialog == false): tray.compose & tray.sync only show_window
+  //    and never open add_dialog, wipe IMAP fields, or bump add_attempt_seq across ImapForm / OAuthWaiting / Connecting.
+  let empty_state = make_test_state(mail_core::MailboxSnapshot::empty())
+  let empty_rt = TrayMenuRuntime::new()
+  empty_rt.has_initial_snapshot.v = true
+  empty_state.add_step.set(.ImapForm)
+  empty_state.imap_email_field.set("lin@example.com")
+  empty_state.imap_pass_field.set("app-secret")
+  let seq_imap = empty_state.add_attempt_seq.v
+  let shown_before_imap = shown.v
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(shown.v == shown_before_imap + 2)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::ImapForm)
+  assert(empty_state.imap_email_field.text() == "lin@example.com")
+  assert(empty_state.imap_pass_field.text() == "app-secret")
+  assert(empty_state.add_attempt_seq.v == seq_imap)
+
+  empty_state.start_oauth(.Google)
+  let seq_oauth = empty_state.add_attempt_seq.v
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_attempt_seq.v == seq_oauth)
+  assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::OAuthWaiting(.Google))
+
+  empty_state.set_add_account_step(.Connecting("lin@example.com"), attempt_seq=seq_oauth)
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_attempt_seq.v == seq_oauth)
+  assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::Connecting("lin@example.com"))
+}
+
+test "tray.compose defers before initial snapshot and resolves once snapshot arrives for both 1+ and 0 accounts" {
+  let shown = signals::ref_new(0)
+  let host = TrayMenuHost::{
+    show_window: fn() { shown.v = shown.v + 1 },
+    send_sync: fn() { true },
+    check_updates: fn() { () },
+  }
+
+  // Case A: cold start with 1 account in DB (snapshot arrives after tray.compose).
+  let state_a = make_test_state(mail_core::MailboxSnapshot::empty())
+  let rt_a = TrayMenuRuntime::new()
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state_a, rt_a, host) == 1)
+  assert(shown.v == 1)
+  assert(rt_a.pending_compose.v)
+  assert(!state_a.add_dialog.is_open() && !state_a.compose_dialog.is_open())
+
+  state_a.apply_event(.SnapshotUpdated(sample_account_snapshot()))
+  on_tray_snapshot_updated(state_a, rt_a)
+  assert(rt_a.has_initial_snapshot.v && !rt_a.pending_compose.v)
+  assert(state_a.compose_dialog.is_open() && !state_a.add_dialog.is_open())
+
+  // Case B: cold start with 0 accounts in DB (empty snapshot arrives after tray.compose):
+  // embedded onboarding is already visible in main window, so add_dialog stays false and state is untouched.
+  let state_b = make_test_state(mail_core::MailboxSnapshot::empty())
+  let rt_b = TrayMenuRuntime::new()
+  state_b.add_step.set(.ImapForm)
+  state_b.imap_email_field.set("lin@example.com")
+  let seq_b = state_b.add_attempt_seq.v
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state_b, rt_b, host) == 1)
+  assert(shown.v == 2)
+  assert(rt_b.pending_compose.v)
+  state_b.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::empty()))
+  on_tray_snapshot_updated(state_b, rt_b)
+  assert(rt_b.has_initial_snapshot.v && !rt_b.pending_compose.v)
+  assert(!state_b.add_dialog.is_open() && !state_b.compose_dialog.is_open())
+  assert(state_b.add_step.untracked() == mail_ui::AddAccountStep::ImapForm)
+  assert(state_b.imap_email_field.text() == "lin@example.com")
+  assert(state_b.add_attempt_seq.v == seq_b)
+}
+
+test "tray.sync guides zero-account users, coalesces in-flight syncs, and releases on finish or send failure" {
+  let shown = signals::ref_new(0)
+  let sync_calls = signals::ref_new(0)
+  let send_ok = signals::ref_new(true)
+  let checked = signals::ref_new(0)
+  let host = TrayMenuHost::{
+    show_window: fn() { shown.v = shown.v + 1 },
+    send_sync: fn() {
+      sync_calls.v = sync_calls.v + 1
+      send_ok.v
+    },
+    check_updates: fn() { checked.v = checked.v + 1 },
+  }
+
+  // Before initial snapshot: tray.sync does not open Add Account or pile up empty syncs.
+  let empty_state = make_test_state(mail_core::MailboxSnapshot::empty())
+  let empty_rt = TrayMenuRuntime::new()
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(sync_calls.v == 0 && !empty_state.add_dialog.is_open())
+
+  // After initial snapshot with 0 accounts: shows main window (embedded onboarding) without opening add_dialog.
+  on_tray_snapshot_updated(empty_state, empty_rt)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(shown.v == 1 && !empty_state.add_dialog.is_open() && sync_calls.v == 0)
+
+  // With accounts: rapid clicks + periodic ticks coalesce until on_sync_finished releases.
+  let state = make_test_state(sample_account_snapshot())
+  let rt = TrayMenuRuntime::new()
+  rt.has_initial_snapshot.v = true
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(!request_coalesced_sync(rt, host.send_sync))
+  assert(sync_calls.v == 1 && rt.sync_in_flight.v)
+
+  on_sync_finished(rt)
+  assert(!rt.sync_in_flight.v)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(sync_calls.v == 2 && rt.sync_in_flight.v)
+
+  // Failed worker.send immediately releases sync_in_flight.
+  on_sync_finished(rt)
+  send_ok.v = false
+  assert(!request_coalesced_sync(rt, host.send_sync))
+  assert(!rt.sync_in_flight.v)
+
+  // check_updates respects has_updater; unknown/non-menu/malformed messages are no-ops.
+  assert(handle_system_message("{\"menu\":\"tray.check_updates\",\"wid\":0}", true, state, rt, host) == 1)
+  assert(checked.v == 1)
+  assert(handle_system_message("{\"menu\":\"tray.check_updates\",\"wid\":0}", false, state, rt, host) == 0)
+  assert(checked.v == 1)
+  assert(handle_system_message("{\"menu\":\"tray.unknown\",\"wid\":0}", true, state, rt, host) == 0)
+  assert(handle_system_message("{\"network\":true}", true, state, rt, host) == 0)
+  assert(handle_system_message("not-json", true, state, rt, host) == 0)
+}
+
+test "macOS window shortcut matcher enforces exact modifiers, consumes repeat without dispatch, and shares modal guards" {
+  let key_n = ui::key_of_char('n')
+  let key_r = ui::key_of_char('r')
+
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd) == Some("tray.compose"))
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key) == Some("tray.sync"))
+
+  // Extra/wrong modifiers never match.
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_ctrl) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_alt) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_shift_key) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_alt) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_ctrl) is None)
+
+  // Non-macOS never matches or consumes.
+  assert(macos_menu_shortcut_action(false, key_n, ui::mod_cmd) is None)
+  assert(macos_menu_shortcut_action(false, key_r, ui::mod_cmd | ui::mod_shift_key) is None)
+
+  // Integration with real MailUiState: auto-repeat consumes (returns true) with 0 dispatches.
+  let state = make_test_state(sample_account_snapshot())
+  let rt = TrayMenuRuntime::new()
+  rt.has_initial_snapshot.v = true
+  let shown = signals::ref_new(0)
+  let sync_calls = signals::ref_new(0)
+  let host = TrayMenuHost::{
+    show_window: fn() { shown.v = shown.v + 1 },
+    send_sync: fn() {
+      sync_calls.v = sync_calls.v + 1
+      true
+    },
+    check_updates: fn() { () },
+  }
+
+  assert(!handle_macos_window_key(false, key_n, ui::mod_cmd, false, true, state, rt, host))
+  assert(!state.compose_dialog.is_open())
+
+  // Matched auto-repeat consumes key (true) without opening compose or triggering sync.
+  assert(handle_macos_window_key(true, key_n, ui::mod_cmd, true, true, state, rt, host))
+  assert(!state.compose_dialog.is_open() && shown.v == 0)
+  assert(handle_macos_window_key(true, key_r, ui::mod_cmd | ui::mod_shift_key, true, true, state, rt, host))
+  assert(sync_calls.v == 0)
+
+  // Initial press dispatches and preserves active compose draft on repeat presses.
+  assert(handle_macos_window_key(true, key_n, ui::mod_cmd, false, true, state, rt, host))
+  assert(state.compose_dialog.is_open() && shown.v == 1)
+  state.compose_body_field.set("Draft in progress")
+  assert(handle_macos_window_key(true, key_n, ui::mod_cmd, false, true, state, rt, host))
+  assert(state.compose_body_field.text() == "Draft in progress")
+
+  assert(handle_macos_window_key(true, key_r, ui::mod_cmd | ui::mod_shift_key, false, true, state, rt, host))
+  assert(sync_calls.v == 1)
+}

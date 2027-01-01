@@ -33,6 +33,7 @@ pub enum WorkerResp {
   NoticeShow(String, String, String, String, Bool)
   NoticeCancel(String)
   SetBadge(Int)
+  SyncDone
 }
 
 fn provider_str(p : mail_core::ProviderKind) -> String {
@@ -410,8 +411,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
 }
 
 fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
- let drafts:Array[json::JsonValue]=[]
- for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
+  let drafts:Array[json::JsonValue]=[]
+  for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
   let accts : Array[json::JsonValue] = []
   for a in s.accounts {
     accts.push(
@@ -701,10 +702,10 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     _ => None
   }
   let pending_drafts:Array[mail_core::AgentDraft]=[]
- for a in json::as_arr(json::obj_get(v,"drafts").unwrap_or(.JNull)).unwrap_or([]){
-   pending_drafts.push(mail_core::AgentDraft::{thread_id:j_str(a,"tid"),actor:j_str(a,"actor"),draft:dec_draft(json::obj_get(a,"draft").unwrap_or(.JNull))})
- }
- mail_core::MailboxSnapshot::{
+  for a in json::as_arr(json::obj_get(v,"drafts").unwrap_or(.JNull)).unwrap_or([]){
+    pending_drafts.push(mail_core::AgentDraft::{thread_id:j_str(a,"tid"),actor:j_str(a,"actor"),draft:dec_draft(json::obj_get(a,"draft").unwrap_or(.JNull))})
+  }
+  mail_core::MailboxSnapshot::{
     accounts,pending_drafts,
     active_account_id: j_opt_str(v, "active_account_id"),
     active_folder: str_folder(j_str(v, "active_folder")),

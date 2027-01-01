@@ -1,0 +1,323 @@
+///| Native system tray menu (Windows/Linux) and macOS top menu bar builder,
+///| deduplicated `hostapi::menu_setup` sync, macOS window shortcut dispatch,
+///| and `hostapi::system_channel` action routing.
+
+import "hostapi"
+import "json"
+import "mail_ui"
+import "signals"
+import "ui"
+
+fn menu_sep() -> json::JsonValue {
+  json::JsonValue::JObj([json::field("separator", json::JsonValue::JBool(true))])
+}
+
+fn menu_role_item(title : String, role : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("title", json::JsonValue::JStr(title)),
+    json::field("role", json::JsonValue::JStr(role)),
+  ])
+}
+
+fn menu_action_item(title : String, action : String, keys~ : String = "") -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("title", json::JsonValue::JStr(title)),
+    json::field("action", json::JsonValue::JStr(action)),
+  ]
+  if keys != "" {
+    fields.push(json::field("keys", json::JsonValue::JStr(keys)))
+  }
+  json::JsonValue::JObj(fields)
+}
+
+fn tray_tooltip(unread : Int) -> String {
+  let clamped = if unread < 0 { 0 } else { unread }
+  if clamped <= 0 {
+    "Offlook"
+  } else {
+    "Offlook · " + clamped.to_string() + " 封未读"
+  }
+}
+
+///| Builds the `hostapi::menu_setup` JSON array.
+///| - macOS (`is_mac == true`): returns only the 4 native top menu bar groups (`Offlook`, `文件`, `编辑`, `窗口`)
+///|   without a `"role": "tray"` entry, so unread badge updates never trigger a full `NSApp.mainMenu` rebuild.
+///| - Windows / Linux (`is_mac == false`): returns only the `"role": "tray"` menu with unread tooltip and native
+///|   left-click restore / right-click popup behavior (omitting `"macos": true`, `"left"`, and `"right"`).
+pub fn build_menus_json(is_mac : Bool, unread : Int, has_updater : Bool) -> String {
+  let menus : Array[json::JsonValue] = []
+  if is_mac {
+    let app_items : Array[json::JsonValue] = [
+      menu_role_item("关于 Offlook", "about"),
+    ]
+    if has_updater {
+      app_items.push(menu_action_item("检查更新…", "tray.check_updates"))
+    }
+    app_items.push(menu_sep())
+    app_items.push(menu_role_item("隐藏 Offlook", "hide"))
+    app_items.push(menu_role_item("隐藏其他", "hideOthers"))
+    app_items.push(menu_role_item("全部显示", "showAll"))
+    app_items.push(menu_sep())
+    app_items.push(menu_role_item("退出 Offlook", "quit"))
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("Offlook")),
+        json::field("items", json::JsonValue::JArr(app_items)),
+      ]),
+    )
+
+    let file_items : Array[json::JsonValue] = [
+      menu_action_item("写新邮件", "tray.compose", keys="Mod+N"),
+      menu_action_item("立即同步", "tray.sync", keys="Mod+Shift+R"),
+      menu_sep(),
+      menu_role_item("关闭窗口", "close"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("文件")),
+        json::field("items", json::JsonValue::JArr(file_items)),
+      ]),
+    )
+
+    let edit_items : Array[json::JsonValue] = [
+      menu_role_item("撤销", "undo"),
+      menu_role_item("重做", "redo"),
+      menu_sep(),
+      menu_role_item("剪切", "cut"),
+      menu_role_item("复制", "copy"),
+      menu_role_item("粘贴", "paste"),
+      menu_role_item("全选", "selectAll"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("编辑")),
+        json::field("items", json::JsonValue::JArr(edit_items)),
+      ]),
+    )
+
+    let window_items : Array[json::JsonValue] = [
+      menu_role_item("最小化", "minimize"),
+      menu_role_item("缩放", "zoom"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("窗口")),
+        json::field("role", json::JsonValue::JStr("window")),
+        json::field("items", json::JsonValue::JArr(window_items)),
+      ]),
+    )
+    return json::stringify(json::JsonValue::JArr(menus))
+  }
+
+  let tray_items : Array[json::JsonValue] = [
+    menu_role_item("打开 Offlook", "show"),
+    menu_action_item("写新邮件", "tray.compose"),
+    menu_action_item("立即同步", "tray.sync"),
+    menu_sep(),
+  ]
+  if has_updater {
+    tray_items.push(menu_action_item("检查更新…", "tray.check_updates"))
+  }
+  tray_items.push(menu_role_item("退出 Offlook", "quit"))
+
+  menus.push(
+    json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Offlook")),
+      json::field("role", json::JsonValue::JStr("tray")),
+      json::field("tooltip", json::JsonValue::JStr(tray_tooltip(unread))),
+      json::field("items", json::JsonValue::JArr(tray_items)),
+    ]),
+  )
+
+  json::stringify(json::JsonValue::JArr(menus))
+}
+
+///| Pushes menu JSON to the host only when the serialized payload changed.
+pub fn sync_tray_menu(
+  is_mac : Bool,
+  unread : Int,
+  has_updater : Bool,
+  last_json : signals::Ref[String],
+  apply : (String) -> Unit,
+) -> Unit {
+  let next = build_menus_json(is_mac, unread, has_updater)
+  if next == last_json.v {
+    return
+  }
+  last_json.v = next
+  apply(next)
+}
+
+///| Host-side effects injected into tray/menu-bar routing so all paths stay unit-testable.
+pub struct TrayMenuHost {
+  pub show_window : () -> Unit
+  pub send_sync : () -> Bool
+  pub check_updates : () -> Unit
+}
+
+///| Render-thread coordination state for cold-start snapshot gating and sync coalescing.
+pub struct TrayMenuRuntime {
+  pub has_initial_snapshot : signals::Ref[Bool]
+  pub pending_compose : signals::Ref[Bool]
+  pub sync_in_flight : signals::Ref[Bool]
+}
+
+pub fn TrayMenuRuntime::new() -> TrayMenuRuntime {
+  TrayMenuRuntime::{
+    has_initial_snapshot: signals::ref_new(false),
+    pending_compose: signals::ref_new(false),
+    sync_in_flight: signals::ref_new(false),
+  }
+}
+
+fn close_transient_overlays(state : mail_ui::MailUiState) -> Unit {
+  if state.settings_menu_open.untracked() {
+    state.settings_menu_open.set(false)
+  }
+  if state.compose_from_menu_open.untracked() {
+    state.compose_from_menu_open.set(false)
+  }
+  if state.sidebar_drawer_open.untracked() {
+    state.sidebar_drawer_open.set(false)
+  }
+}
+
+fn open_compose_if_ready(state : mail_ui::MailUiState) -> Unit {
+  if state.has_modal_open() || state.snapshot.untracked().accounts.is_empty() {
+    return
+  }
+  close_transient_overlays(state)
+  state.open_compose()
+}
+
+///| Coalesces manual and periodic sync requests so slow networks never pile up in the worker queue.
+pub fn request_coalesced_sync(rt : TrayMenuRuntime, send_sync : () -> Bool) -> Bool {
+  if rt.sync_in_flight.v {
+    return false
+  }
+  rt.sync_in_flight.v = true
+  if !send_sync() {
+    rt.sync_in_flight.v = false
+    return false
+  }
+  true
+}
+
+///| Releases the in-flight sync guard once the background worker finishes `sync_all`.
+pub fn on_sync_finished(rt : TrayMenuRuntime) -> Unit {
+  rt.sync_in_flight.v = false
+}
+
+///| Marks initial snapshot readiness and flushes any deferred cold-start `tray.compose` intent.
+pub fn on_tray_snapshot_updated(state : mail_ui::MailUiState, rt : TrayMenuRuntime) -> Unit {
+  if !rt.has_initial_snapshot.v {
+    rt.has_initial_snapshot.v = true
+  }
+  if rt.pending_compose.v {
+    rt.pending_compose.v = false
+    open_compose_if_ready(state)
+  }
+}
+
+///| Dispatches a single menu action identifier from `hostapi::SystemSaid::Menu(action)` or macOS key handler.
+pub fn dispatch_tray_menu_action(
+  action : String,
+  has_updater : Bool,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
+) -> Bool {
+  match action {
+    "tray.compose" => {
+      (host.show_window)()
+      if state.has_modal_open() {
+        return true
+      }
+      if !rt.has_initial_snapshot.v {
+        rt.pending_compose.v = true
+        return true
+      }
+      open_compose_if_ready(state)
+      true
+    }
+    "tray.sync" => {
+      if !rt.has_initial_snapshot.v {
+        return true
+      }
+      if state.snapshot.untracked().accounts.is_empty() {
+        (host.show_window)()
+        return true
+      }
+      let _ = request_coalesced_sync(rt, host.send_sync)
+      true
+    }
+    "tray.check_updates" =>
+    if has_updater {
+      (host.show_window)()
+      (host.check_updates)()
+      true
+    } else {
+      false
+    }
+    _ => false
+  }
+}
+
+///| Matches macOS menu bar shortcuts (`⌘N` -> `tray.compose`, `⇧⌘R` -> `tray.sync`).
+///| Requires exact modifiers (no extra Ctrl/Alt/Shift) and is inactive off macOS.
+pub fn macos_menu_shortcut_action(is_mac : Bool, code : Int, mods : Int) -> Option[String] {
+  if !is_mac {
+    return None
+  }
+  if mods == ui::mod_cmd && code == ui::key_of_char('n') {
+    return Some("tray.compose")
+  }
+  if mods == (ui::mod_cmd | ui::mod_shift_key) && code == ui::key_of_char('r') {
+    return Some("tray.sync")
+  }
+  None
+}
+
+///| Window-level macOS shortcut handler sharing `dispatch_tray_menu_action` and modal guards.
+///| Consumes matched shortcuts on auto-repeat (`true`) without re-dispatching so WebKit/`NSMenu` never duplicate them.
+pub fn handle_macos_window_key(
+  is_mac : Bool,
+  code : Int,
+  mods : Int,
+  is_repeat : Bool,
+  has_updater : Bool,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
+) -> Bool {
+  match macos_menu_shortcut_action(is_mac, code, mods) {
+    Some(action) =>
+    if is_repeat {
+      true
+    } else {
+      dispatch_tray_menu_action(action, has_updater, state, rt, host)
+    }
+    None => false
+  }
+}
+
+///| Parses a `hostapi::system_channel` JSON payload via `hostapi::system_said` and routes any menu actions.
+pub fn handle_system_message(
+  raw_json : String,
+  has_updater : Bool,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
+) -> Int {
+  let mut handled = 0
+  for said in hostapi::system_said(raw_json) {
+    match said {
+      .Menu(action) =>
+      if dispatch_tray_menu_action(action, has_updater, state, rt, host) {
+        handled = handled + 1
+      }
+      _ => ()
+    }
+  }
+  handled
+}
