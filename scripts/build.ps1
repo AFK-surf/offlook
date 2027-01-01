@@ -206,41 +206,51 @@ $icoBytes = [System.IO.File]::ReadAllBytes($icoOut)
 $icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
 if ($icoCount -lt 1) { throw "invalid .ico file (0 images): $icoOut" }
 
-$hUpd = [OfflookPeRes]::BeginUpdateResourceW($exeOut, $false)
-if ($hUpd -eq [IntPtr]::Zero) {
-    throw "BeginUpdateResourceW failed for $exeOut (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
-}
-$okRes = [OfflookPeRes]::UpdateResourceW($hUpd, [IntPtr]10, "INVAR_ENV", [uint16]1033, $envBytes, [uint32]$envBytes.Length)
-if (-not $okRes) {
-    [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
-    throw "UpdateResourceW(INVAR_ENV) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
-}
-
 $grpStream = New-Object System.IO.MemoryStream
-$grpStream.Write($icoBytes, 0, 6)
-for ($i = 0; $i -lt $icoCount; $i++) {
-    $entryOff = 6 + $i * 16
-    $imgSize = [BitConverter]::ToInt32($icoBytes, $entryOff + 8)
-    $imgOff = [BitConverter]::ToInt32($icoBytes, $entryOff + 12)
-    $imgBuf = New-Object byte[] $imgSize
-    [Array]::Copy($icoBytes, $imgOff, $imgBuf, 0, $imgSize)
-    $iconId = $i + 1
-    if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]3, [IntPtr]$iconId, [uint16]1033, $imgBuf, [uint32]$imgBuf.Length)) {
-        [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
-        throw "UpdateResourceW(RT_ICON #$iconId) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+try {
+    $hUpd = [OfflookPeRes]::BeginUpdateResourceW($exeOut, $false)
+    if ($hUpd -eq [IntPtr]::Zero) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "BeginUpdateResourceW failed for $exeOut (win32 $err)"
     }
-    $grpStream.Write($icoBytes, $entryOff, 12)
-    $idBytes = [BitConverter]::GetBytes([uint16]$iconId)
-    $grpStream.Write($idBytes, 0, 2)
-}
-$grpBytes = $grpStream.ToArray()
-$grpStream.Dispose()
-if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]14, [IntPtr]1, [uint16]1033, $grpBytes, [uint32]$grpBytes.Length)) {
-    [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
-    throw "UpdateResourceW(RT_GROUP_ICON #1) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
-}
-if (-not [OfflookPeRes]::EndUpdateResourceW($hUpd, $false)) {
-    throw "EndUpdateResourceW failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    $discardRes = $true
+    try {
+        if (-not [OfflookPeRes]::UpdateResourceW($hUpd, [IntPtr]10, "INVAR_ENV", [uint16]1033, $envBytes, [uint32]$envBytes.Length)) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "UpdateResourceW(INVAR_ENV) failed (win32 $err)"
+        }
+
+        $grpStream.Write($icoBytes, 0, 6)
+        for ($i = 0; $i -lt $icoCount; $i++) {
+            $entryOff = 6 + $i * 16
+            $imgSize = [BitConverter]::ToInt32($icoBytes, $entryOff + 8)
+            $imgOff = [BitConverter]::ToInt32($icoBytes, $entryOff + 12)
+            $imgBuf = New-Object byte[] $imgSize
+            [Array]::Copy($icoBytes, $imgOff, $imgBuf, 0, $imgSize)
+            $iconId = $i + 1
+            if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]3, [IntPtr]$iconId, [uint16]1033, $imgBuf, [uint32]$imgBuf.Length)) {
+                $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                throw "UpdateResourceW(RT_ICON #$iconId) failed (win32 $err)"
+            }
+            $grpStream.Write($icoBytes, $entryOff, 12)
+            $idBytes = [BitConverter]::GetBytes([uint16]$iconId)
+            $grpStream.Write($idBytes, 0, 2)
+        }
+        $grpBytes = $grpStream.ToArray()
+        if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]14, [IntPtr]1, [uint16]1033, $grpBytes, [uint32]$grpBytes.Length)) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "UpdateResourceW(RT_GROUP_ICON #1) failed (win32 $err)"
+        }
+        $discardRes = $false
+    } finally {
+        $endOk = [OfflookPeRes]::EndUpdateResourceW($hUpd, $discardRes)
+        if (-not $discardRes -and -not $endOk) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "EndUpdateResourceW failed (win32 $err)"
+        }
+    }
+} finally {
+    $grpStream.Dispose()
 }
 
 if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
