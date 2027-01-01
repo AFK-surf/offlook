@@ -42,13 +42,157 @@ export function checkInstaller(file, platform) {
   throw Error('Unsupported platform: ' + platform)
 }
 
+export const MSIX_PACKAGE_NAME = 'surf.afk.offlook'
+export const APPINSTALLER_FILE = 'Offlook.appinstaller'
+
+export function msixVersion(version) {
+  if (typeof version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+    throw Error('Invalid semantic version for MSIX: ' + version)
+  }
+  const parts = version.split('.').map(Number)
+  if (parts.some(n => n < 0 || n > 65535)) {
+    throw Error('MSIX version component exceeds 65535: ' + version)
+  }
+  return parts.join('.') + '.0'
+}
+
+const escapeXmlAttr = value => String(value)
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&apos;')
+
+const inspectMsixScript = `
+import json, sys, xml.etree.ElementTree as ET, zipfile
+path, expected_ver, require_signed = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
+with zipfile.ZipFile(path) as z:
+    if z.testzip() is not None:
+        sys.exit('Corrupt MSIX archive')
+    names = z.namelist()
+    norm = [n.replace('\\\\', '/').lower() for n in names]
+    for req in ('appxmanifest.xml', 'offlook.exe', 'offlook-cli.exe', 'resources.pri'):
+        if norm.count(req) != 1:
+            sys.exit('Missing or duplicate MSIX entry: ' + req)
+    for bad in ('resources/build.json', 'offlook-updater.exe'):
+        if bad in norm:
+            sys.exit('Forbidden MSIX entry: ' + bad)
+    if require_signed and norm.count('appxsignature.p7x') != 1:
+        sys.exit('Unsigned MSIX missing AppxSignature.p7x')
+    m_idx = norm.index('appxmanifest.xml')
+    info = z.infolist()[m_idx]
+    if info.file_size > 65536:
+        sys.exit('Oversized AppxManifest.xml')
+    root = ET.fromstring(z.read(info))
+ns = {'m': 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'}
+ident = root.find('m:Identity', ns)
+if ident is None:
+    sys.exit('Missing Identity in AppxManifest.xml')
+name = ident.attrib.get('Name', '')
+pub = ident.attrib.get('Publisher', '')
+ver = ident.attrib.get('Version', '')
+arch = ident.attrib.get('ProcessorArchitecture', '')
+if name != 'surf.afk.offlook':
+    sys.exit('Unexpected MSIX Identity Name: ' + name)
+if ver != expected_ver:
+    sys.exit('Unexpected MSIX Identity Version: ' + ver)
+if arch != 'x64':
+    sys.exit('Unexpected MSIX ProcessorArchitecture: ' + arch)
+if not pub.strip():
+    sys.exit('Empty MSIX Identity Publisher')
+print(json.dumps({'name': name, 'publisher': pub, 'version': ver, 'architecture': arch}))
+`
+
+export function inspectMsix(file, expectedVersion, requireSigned = false) {
+  const expectedVer = msixVersion(expectedVersion)
+  const raw = execFileSync(
+    'python3',
+    ['-I', '-c', inspectMsixScript, file, expectedVer, requireSigned ? '1' : '0'],
+    {env: {PATH: process.env.PATH}, encoding: 'utf8'}
+  )
+  return JSON.parse(raw)
+}
+
+export function makeAppInstaller(info, msixMeta, msixFile) {
+  const feedBase = (info.feedBase || '').replace(/\/+$/, '')
+  if (!/^https:\/\//i.test(feedBase)) throw Error('Expected HTTPS feed base for AppInstaller')
+  if (!msixMeta || msixMeta.name !== MSIX_PACKAGE_NAME || !msixMeta.publisher || !msixMeta.version) {
+    throw Error('Invalid MSIX metadata for AppInstaller')
+  }
+  const appInstallerUri = feedBase + '/' + APPINSTALLER_FILE
+  const packageUri = feedBase.endsWith('/releases/latest/download')
+    ? feedBase.replace(/\/releases\/latest\/download$/, '/releases/download/v' + info.version) + '/' + msixFile
+    : feedBase + '/' + msixFile
+  return [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<AppInstaller',
+    '  xmlns="http://schemas.microsoft.com/appx/appinstaller/2018"',
+    '  Version="' + escapeXmlAttr(msixMeta.version) + '"',
+    '  Uri="' + escapeXmlAttr(appInstallerUri) + '">',
+    '  <MainPackage',
+    '    Name="' + escapeXmlAttr(msixMeta.name) + '"',
+    '    Publisher="' + escapeXmlAttr(msixMeta.publisher) + '"',
+    '    Version="' + escapeXmlAttr(msixMeta.version) + '"',
+    '    ProcessorArchitecture="' + escapeXmlAttr(msixMeta.architecture || 'x64') + '"',
+    '    Uri="' + escapeXmlAttr(packageUri) + '" />',
+    '  <UpdateSettings>',
+    '    <OnLaunch HoursBetweenUpdateChecks="0" ShowPrompt="false" UpdateBlocksActivation="false" />',
+    '    <AutomaticBackgroundTask />',
+    '  </UpdateSettings>',
+    '</AppInstaller>',
+    ''
+  ].join('\n')
+}
+
+const validateAppInstallerScript = `
+import json, re, sys, xml.etree.ElementTree as ET
+text = sys.stdin.read()
+if len(text) > 65536:
+    sys.exit('Oversized AppInstaller XML')
+root = ET.fromstring(text)
+ns = 'http://schemas.microsoft.com/appx/appinstaller/2018'
+if root.tag != '{' + ns + '}AppInstaller':
+    sys.exit('Unexpected AppInstaller root tag: ' + root.tag)
+ver_re = re.compile(r'^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$')
+def valid_ver(v):
+    if not ver_re.match(v): return False
+    return all(0 <= int(p) <= 65535 for p in v.split('.'))
+uri = root.attrib.get('Uri', '')
+ver = root.attrib.get('Version', '')
+if not valid_ver(ver) or not uri.startswith('https://'):
+    sys.exit('Invalid AppInstaller root Uri or Version')
+mp = root.find('{' + ns + '}MainPackage')
+if mp is None:
+    sys.exit('Missing MainPackage in AppInstaller')
+name = mp.attrib.get('Name', '')
+pub = mp.attrib.get('Publisher', '')
+mp_ver = mp.attrib.get('Version', '')
+arch = mp.attrib.get('ProcessorArchitecture', '')
+mp_uri = mp.attrib.get('Uri', '')
+if name != 'surf.afk.offlook' or not pub.strip() or mp_ver != ver or arch != 'x64':
+    sys.exit('Invalid MainPackage metadata in AppInstaller')
+if not mp_uri.startswith('https://') or not mp_uri.endswith('.msix'):
+    sys.exit('Invalid MainPackage Uri in AppInstaller')
+print(json.dumps({'name': name, 'publisher': pub, 'version': ver, 'architecture': arch, 'uri': uri, 'packageUri': mp_uri}))
+`
+
+export function validateAppInstallerXml(xmlText) {
+  const raw = execFileSync(
+    'python3',
+    ['-I', '-c', validateAppInstallerScript],
+    {input: xmlText, env: {PATH: process.env.PATH}, encoding: 'utf8'}
+  )
+  return JSON.parse(raw)
+}
+
 export function buildReleaseNotes(info, selected, inherited = []) {
   const lines = ['## Downloads', '']
   if (selected.includes('macos-arm64')) {
     lines.push('- **macOS (Apple Silicon)**: `Offlook-' + info.version + '-macos-arm64.dmg` — open the disk image and drag Offlook to Applications.')
   }
   if (selected.includes('windows-x64')) {
-    lines.push('- **Windows (x64)**: `Offlook-Setup-' + info.version + '-windows-x64.exe` — per-user installer (no administrator privileges required).')
+    lines.push('- **Windows (x64) Setup**: `Offlook-Setup-' + info.version + '-windows-x64.exe` — per-user NSIS installer (no administrator privileges required).')
+    lines.push('- **Windows (x64) MSIX**: `Offlook.appinstaller` (recommended for automatic updates) or `Offlook-' + info.version + '-windows-x64.msix` — signed direct-install MSIX package with `offlook-cli.exe` on user PATH.')
   }
   if (inherited.length) {
     lines.push('')
@@ -56,7 +200,7 @@ export function buildReleaseNotes(info, selected, inherited = []) {
       lines.push('- Carried forward signed `' + item.platform + '` auto-update archive `' + item.file + '` (v' + item.version + ', build ' + item.build + ') so `/releases/latest` remains continuous.')
     }
   }
-  lines.push('', 'Signed `.zip` archives are used by the built-in auto-updater. Checksums for all installers and update archives are in `SHA256SUMS.txt`.')
+  lines.push('', 'Signed `.zip` archives are used by the built-in auto-updater. Checksums for all installers, MSIX manifests, and update archives are in `SHA256SUMS.txt`.')
   return lines.join('\n')
 }
 
@@ -226,6 +370,14 @@ function findLatestPlatformFeed(liveReleases, platform) {
   return null
 }
 
+function findLatestAppInstaller(liveReleases) {
+  for (const rel of liveReleases) {
+    const asset = (rel.assets || []).find(a => a.name === APPINSTALLER_FILE)
+    if (asset) return {release: rel, asset}
+  }
+  return null
+}
+
 function buildTrustedPubkeys(info) {
   const map = new Map()
   for (const raw of [info.updateKeys.active, info.updateKeys.next]) {
@@ -300,6 +452,19 @@ async function publishDraft(client,info,out,installers,archives,feeds,sums,selec
       uploadSums.push(verified.sha256+'  '+verified.file)
       inherited.push({platform: other, version: verified.version, build: verified.build, file: verified.file})
     }
+    if (!selected.includes('windows-x64')) {
+      const foundAppInst = findLatestAppInstaller(liveReleases)
+      if (foundAppInst) {
+        const rawAppInst = client.getBytes
+          ? await client.getBytes('releases/assets/'+foundAppInst.asset.id)
+          : await client.get('releases/assets/'+foundAppInst.asset.id, true)
+        const appInstBuf = Buffer.isBuffer(rawAppInst) ? rawAppInst : Buffer.from(rawAppInst)
+        validateAppInstallerXml(appInstBuf.toString('utf8'))
+        writeFileSync(join(out, APPINSTALLER_FILE), appInstBuf)
+        uploadFeeds.push(APPINSTALLER_FILE)
+        uploadSums.push(digest(appInstBuf)+'  '+APPINSTALLER_FILE)
+      }
+    }
   }
 
   writeFileSync(join(out,'SHA256SUMS.txt'),uploadSums.join('\n')+'\n')
@@ -352,6 +517,21 @@ export async function publish(env, dir, dryRun, client) {
     feeds.push(latest)
     sums.push(digest(instBytes)+'  '+inst.file)
     sums.push(feed.sha256+'  '+feed.file)
+    if (platform === 'windows-x64') {
+      const msixInput = join(dir, 'windows-x64.msix')
+      const msixFile = 'Offlook-' + info.version + '-windows-x64.msix'
+      const msixMeta = inspectMsix(msixInput, info.version, !dryRun)
+      const msixBytes = readFileSync(msixInput)
+      const appInstallerBytes = Buffer.from(makeAppInstaller(info, msixMeta, msixFile), 'utf8')
+      if (!dryRun) {
+        writeFileSync(join(out, msixFile), msixBytes)
+      }
+      writeFileSync(join(out, APPINSTALLER_FILE), appInstallerBytes)
+      installers.push(msixFile)
+      feeds.push(APPINSTALLER_FILE)
+      sums.push(digest(msixBytes) + '  ' + msixFile)
+      sums.push(digest(appInstallerBytes) + '  ' + APPINSTALLER_FILE)
+    }
   }
   writeFileSync(join(out,'SHA256SUMS.txt'),sums.join('\n')+'\n')
   let published = {archives, feeds, inherited: []}

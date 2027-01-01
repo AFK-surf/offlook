@@ -17,6 +17,48 @@ export function validatePE(file) {
   return file
 }
 
+export function validateMsix(file) {
+  const bytes = readFileSync(file)
+  if (bytes.length < 22 || bytes.readUInt32LE(0) !== 0x04034b50) {
+    throw Error('Invalid MSIX file ' + file)
+  }
+  const minPos = Math.max(0, bytes.length - 65557)
+  let eocd = -1
+  for (let p = bytes.length - 22; p >= minPos; p--) {
+    if (bytes.readUInt32LE(p) === 0x06054b50 && p + 22 + bytes.readUInt16LE(p + 20) === bytes.length) {
+      eocd = p
+      break
+    }
+  }
+  if (eocd < 0) throw Error('Invalid MSIX file ' + file)
+  const count = bytes.readUInt16LE(eocd + 10)
+  const cdSize = bytes.readUInt32LE(eocd + 12)
+  const cdOffset = bytes.readUInt32LE(eocd + 16)
+  if (cdOffset + cdSize > eocd) throw Error('Invalid MSIX file ' + file)
+  let pos = cdOffset
+  let manifests = 0
+  for (let i = 0; i < count; i++) {
+    if (pos + 46 > cdOffset + cdSize || bytes.readUInt32LE(pos) !== 0x02014b50) {
+      throw Error('Invalid MSIX file ' + file)
+    }
+    const nameLen = bytes.readUInt16LE(pos + 28)
+    const extraLen = bytes.readUInt16LE(pos + 30)
+    const commentLen = bytes.readUInt16LE(pos + 32)
+    if (pos + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) {
+      throw Error('Invalid MSIX file ' + file)
+    }
+    const name = bytes.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    if (name === 'AppxManifest.xml') manifests++
+    pos += 46 + nameLen + extraLen + commentLen
+  }
+  if (manifests !== 1) throw Error('Invalid MSIX file (missing AppxManifest.xml) ' + file)
+  return file
+}
+
+export function validateTarget(file) {
+  return /\.msix$/i.test(file) ? validateMsix(file) : validatePE(file)
+}
+
 export function scanPE(dir) {
   const files = []
   for (const entry of readdirSync(dir, {withFileTypes:true, recursive:true})) {
@@ -29,11 +71,11 @@ export function scanPE(dir) {
 
 export function resolveTargets(args) {
   if (args[0] === '--files') {
-    const files = [...new Set(args.slice(1).map(f => validatePE(resolve(f))))].sort()
-    if (!files.length) throw Error('Expected at least one PE file after --files')
+    const files = [...new Set(args.slice(1).map(f => validateTarget(resolve(f))))].sort()
+    if (!files.length) throw Error('Expected at least one target file after --files')
     return files
   }
-  if (args.length !== 1) throw Error('Use --require-signing or --verify with a directory or --files <pe...>')
+  if (args.length !== 1) throw Error('Use --require-signing or --verify with a directory or --files <pe|msix...>')
   const dir = resolve(args[0])
   const files = scanPE(dir)
   for (const name of ['offlook.exe','offlook-cli.exe','offlook-updater.exe']) {
@@ -64,9 +106,23 @@ export function verify(files, env = process.env, run = spawnSync) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
     '$rows = foreach ($file in ($env:VERIFY_FILES | ConvertFrom-Json)) {',
     '  $s = Get-AuthenticodeSignature -LiteralPath $file',
-    "  [pscustomobject]@{ status=[string]$s.Status; timestamp=[bool]$s.TimeStamperCertificate; publisher=$s.SignerCertificate.GetNameInfo('SimpleName', $false) }",
+    '  $subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null }',
+    '  $manifestPublisher = $null',
+    "  if ($file -match '\\.msix$') {",
+    '    $zip = [IO.Compression.ZipFile]::OpenRead($file)',
+    '    try {',
+    "      $entry = $zip.GetEntry('AppxManifest.xml')",
+    '      if ($entry) {',
+    '        $reader = New-Object IO.StreamReader($entry.Open(), [Text.Encoding]::UTF8)',
+    '        try { [xml]$xml = $reader.ReadToEnd(); $manifestPublisher = $xml.Package.Identity.Publisher }',
+    '        finally { $reader.Dispose() }',
+    '      }',
+    '    } finally { $zip.Dispose() }',
+    '  }',
+    "  [pscustomobject]@{ status=[string]$s.Status; timestamp=[bool]$s.TimeStamperCertificate; publisher=$s.SignerCertificate.GetNameInfo('SimpleName', $false); subject=$subject; manifestPublisher=$manifestPublisher }",
     '}',
     'ConvertTo-Json -Compress -InputObject @($rows)'
   ].join('\n')
@@ -80,6 +136,11 @@ export function verify(files, env = process.env, run = spawnSync) {
   rows.forEach((row,i) => {
     if (row.status !== 'Valid' || row.timestamp !== true || row.publisher !== publisher(env)) {
       throw Error('Invalid signature, timestamp or publisher for ' + files[i])
+    }
+    if (/\.msix$/i.test(files[i])) {
+      if (!row.manifestPublisher || !row.subject || row.subject !== row.manifestPublisher) {
+        throw Error('MSIX certificate subject does not match AppxManifest Publisher for ' + files[i])
+      }
     }
   })
 }

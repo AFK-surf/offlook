@@ -198,6 +198,7 @@ jobs:
       OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
       SIGN_WIN: ${{ github.event_name == 'workflow_dispatch' && (inputs.require_win_signing || inputs.publish_release) && 'true' || 'false' }}
       OFFLOOK_WIN_SIGN_PUBLISHER: ${{ vars.OFFLOOK_WIN_SIGN_PUBLISHER || secrets.OFFLOOK_WIN_SIGN_PUBLISHER }}
+      OFFLOOK_MSIX_PUBLISHER: ${{ vars.OFFLOOK_MSIX_PUBLISHER || secrets.OFFLOOK_MSIX_PUBLISHER }}
     steps:
       - name: Record job start
         shell: pwsh
@@ -297,27 +298,38 @@ jobs:
         run: |
           node scripts/release/win-installer.mjs --build out/Release out/windows-x64-setup.exe --signed-uninstaller out/installer-stage/Uninstall.exe
           if ($LASTEXITCODE -ne 0) { throw "Failed to build NSIS installer" }
-      - name: Certum SimplySign (Setup installer)
+      - name: Build Windows MSIX package
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          if ($env:SIGN_WIN -eq 'true') {
+            ./packaging/pack-msix.ps1 -Version $env:OFFLOOK_VERSION -ReleaseDir out/Release -OutFile out/windows-x64.msix -MatchSignedExe
+          } else {
+            ./packaging/pack-msix.ps1 -Version $env:OFFLOOK_VERSION -ReleaseDir out/Release -OutFile out/windows-x64.msix
+          }
+      - name: Certum SimplySign (Setup installer and MSIX)
         if: env.SIGN_WIN == 'true'
         env:
           CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
           CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
           OFFLOOK_JSIGN_JAR: ${{ runner.temp }}\jsign.jar
-        run: node scripts/release/sign-win.mjs --require-signing --files out/windows-x64-setup.exe
+        run: node scripts/release/sign-win.mjs --require-signing --files out/windows-x64-setup.exe out/windows-x64.msix
       - name: Verify signed executables, archive ZIP, and run installer E2E
         timeout-minutes: 3
         shell: pwsh
         run: |
           if ($env:SIGN_WIN -eq 'true') {
-            node scripts/release/sign-win.mjs --verify --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe out/windows-x64-setup.exe
+            node scripts/release/sign-win.mjs --verify --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe out/windows-x64-setup.exe out/windows-x64.msix
             if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed" }
           }
           python scripts/release/zip-win.py out/Release out/windows-x64.zip
           if ($LASTEXITCODE -ne 0) { throw "Windows ZIP creation failed" }
           if ($env:SIGN_WIN -eq 'true') {
             ./scripts/release/verify-win-installer.ps1 -InstallerPath out/windows-x64-setup.exe -ExpectedVersion $env:OFFLOOK_VERSION -VerifySigned
+            ./scripts/release/verify-win-msix.ps1 -MsixPath out/windows-x64.msix -ExpectedVersion $env:OFFLOOK_VERSION -VerifySigned
           } else {
             ./scripts/release/verify-win-installer.ps1 -InstallerPath out/windows-x64-setup.exe -ExpectedVersion $env:OFFLOOK_VERSION
+            ./scripts/release/verify-win-msix.ps1 -MsixPath out/windows-x64.msix -ExpectedVersion $env:OFFLOOK_VERSION
           }
       - uses: actions/upload-artifact@v4
         with:
@@ -325,6 +337,7 @@ jobs:
           path: |
             out/windows-x64.zip
             out/windows-x64-setup.exe
+            out/windows-x64.msix
           if-no-files-found: error
 
       - name: Check 60s duration target
@@ -385,6 +398,7 @@ jobs:
           path: |
             out/archives/*/*.json
             out/archives/*/SHA256SUMS.txt
+            out/archives/*/Offlook.appinstaller
           if-no-files-found: error
 
       - name: Check 60s duration target
