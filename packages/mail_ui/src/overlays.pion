@@ -83,15 +83,14 @@ pub fn onboarding_view(parent : view::View, state : MailUiState) -> Unit {
   })
 }
 
-///| Checks basic email shape (`a@b.c`).
+///| Checks basic email shape (`user@example.org`) rejecting whitespace, empty labels, and leading/trailing dots.
 fn is_valid_email(raw : String) -> Bool {
   let s = raw.trim().to_string()
   let mut at_idx = -1
-  let mut dot_after = false
   let mut i = 0
   while i < s.length() {
     let b = s[i]
-    if b == 32 {
+    if b <= 32 {
       return false
     }
     if b == 64 {
@@ -99,12 +98,29 @@ fn is_valid_email(raw : String) -> Bool {
         return false
       }
       at_idx = i
-    } else if b == 46 && at_idx >= 0 && i > at_idx + 1 && i + 1 < s.length() {
-      dot_after = true
     }
     i = i + 1
   }
-  at_idx > 0 && dot_after
+  if at_idx <= 0 || at_idx + 1 >= s.length() {
+    return false
+  }
+  let local = s.slice(0, at_idx).to_string()
+  let domain = s.slice(at_idx + 1, s.length()).to_string()
+  let mut local_ok = false
+  for seg in local.split(".") {
+    if seg.length() == 0 {
+      return false
+    }
+    local_ok = true
+  }
+  let mut domain_segs = 0
+  for seg in domain.split(".") {
+    if seg.length() == 0 {
+      return false
+    }
+    domain_segs = domain_segs + 1
+  }
+  local_ok && domain_segs >= 2
 }
 
 ///| Extracts domain portion after `@` in lowercase ASCII.

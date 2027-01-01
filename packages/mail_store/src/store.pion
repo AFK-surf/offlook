@@ -3342,10 +3342,59 @@ pub fn MailStore::mark_all_read_in_scope(
       let candidates : Array[(String, String)] = []
       if starred_only {
         let starred_tids : Map[String, Bool] = Map::new()
+        let wm_chk = if watermark_ms > 0L {
+          match tx.prepare("SELECT 1 FROM messages WHERE account_id = ? AND id = ? AND updated_at_ms <= ?;") {
+            Ok(s) => Some(s)
+            Err(e) => return Err(map_sql_err(e))
+          }
+        } else {
+          None
+        }
         for pair in matched_rows {
           if pair.0.starred {
-            starred_tids.set(pair.1, true)
+            let within_wm = match wm_chk {
+              Some(stmt) => {
+                let _ = stmt.reset()
+                let _ = stmt.clear_bindings()
+                match stmt.bind_text(1, pair.0.account_id) {
+                  Ok(_) => match stmt.bind_text(2, pair.0.id) {
+                    Ok(_) => match stmt.bind_int64(3, watermark_ms) {
+                      Ok(_) => match stmt.step() {
+                        Ok(sqlite::StepResult::Row) => true
+                        Ok(sqlite::StepResult::Done) => false
+                        Err(e) => {
+                          let _ = stmt.finalize()
+                          return Err(map_sql_err(e))
+                        }
+                      }
+                      Err(e) => {
+                        let _ = stmt.finalize()
+                        return Err(map_sql_err(e))
+                      }
+                    }
+                    Err(e) => {
+                      let _ = stmt.finalize()
+                      return Err(map_sql_err(e))
+                    }
+                  }
+                  Err(e) => {
+                    let _ = stmt.finalize()
+                    return Err(map_sql_err(e))
+                  }
+                }
+              }
+              None => true
+            }
+            if within_wm {
+              starred_tids.set(pair.1, true)
+            }
           }
+        }
+        match wm_chk {
+          Some(stmt) => {
+            let _ = stmt.finalize()
+          }
+          None => ()
         }
         for pair in matched_rows {
           let m = pair.0

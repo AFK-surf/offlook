@@ -2448,3 +2448,142 @@ test "R3 P2-2: Search input placeholder uses high-contrast ink (>= 4.5:1) in lig
   assert_comma_clean(t, "search-placeholder-dark")
   t.dispose()
 }
+
+test "R4 P1-2: QuickReply undo and SendFailed open ComposeModal with exact original target when new reply shifts thread" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Save a New Mail draft first to verify fallback ComposeModal never clobbers it
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_body_field.set("keep-new-mail-draft")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Press R to send single reply to Maya (maya@example.org)
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  state.reply_field.set("只发给 Maya 的回复")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  if sent.length() != 1 {
+    panic("expected 1 queued quick reply")
+  }
+  let orig_draft = sent[0]
+  assert(orig_draft.to.length() == 1 && orig_draft.to[0].email == "maya@example.org")
+  let orig_irt = orig_draft.in_reply_to
+
+  // Simulate a new incoming reply from new@example.org arriving in the same thread & rebuilding snapshot
+  let cur_snap = state.snapshot.untracked()
+  let last_msg = cur_snap.active_messages[cur_snap.active_messages.length() - 1]
+  let newcomer = mail_core::Message::{
+    ..last_msg,
+    id: "incoming-new-reply",
+    message_id: "<incoming-new@example.org>",
+    in_reply_to: Some(last_msg.message_id),
+    references: [last_msg.message_id],
+    from: mail_core::Address::new("New Sender", "new@example.org"),
+    sent_at_ms: last_msg.sent_at_ms + 1000L,
+  }
+  let next_msgs = cur_snap.active_messages.copy()
+  next_msgs.push(newcomer)
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur_snap, active_messages: next_msgs }))
+  step_frames(t)
+
+  // Case 1: SendCancelled -> MUST open ComposeModal with exact original target maya@example.org & original In-Reply-To!
+  state.apply_event(.SendCancelled(orig_draft.draft_id))
+  t.advance(300.0)
+  step_frames(t)
+  if !state.compose_dialog.is_open() {
+    panic("expected target-drifted QuickReply SendCancelled to open ComposeModal")
+  }
+  if state.compose_to_field.text() != "maya@example.org" {
+    panic("expected preserved To 'maya@example.org', got '\{state.compose_to_field.text()}'")
+  }
+  // Resend via Cmd+Enter -> MUST preserve exact recipient maya@example.org AND original In-Reply-To!
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  if sent.length() != 2 {
+    panic("expected 2nd send from preserved ComposeModal")
+  }
+  assert(sent[1].to.length() == 1 && sent[1].to[0].email == "maya@example.org")
+  assert(sent[1].in_reply_to == orig_irt)
+
+  // Case 2: SendFailed on a drifted QuickReply -> also preserves exact original target & headers!
+  let snap2 = state.snapshot.untracked()
+  let next_msgs2 = snap2.active_messages.copy()
+  next_msgs2.push(newcomer)
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..snap2, active_messages: next_msgs2 }))
+  step_frames(t)
+  let fail_draft = mail_core::DraftPayload::{ ..orig_draft, draft_id: "drifted-fail-1" }
+  let tid = state.snapshot.untracked().selected_thread_id.unwrap_or("")
+  state.record_pending_send(fail_draft, tid, PendingSendOrigin::QuickReply(fail_draft.account_id, tid, false))
+  state.apply_event(.SendFailed("drifted-fail-1", "SMTP 451"))
+  t.advance(300.0)
+  step_frames(t)
+  assert(state.compose_dialog.is_open() && state.compose_to_field.text() == "maya@example.org")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Saved New Mail draft MUST remain untouched
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  assert(state.compose_body_field.text() == "keep-new-mail-draft")
+  t.dispose()
+}
+
+test "R4 P2-1: is_valid_email rejects empty domain/local labels and leading/trailing dots in To and Cc" {
+  let bad_double_dot = "wrong" + "@example..org"
+  let bad_leading_domain_dot = "a" + "@.example.com"
+  assert(is_valid_email("lin.chen@example.org"))
+  assert(is_valid_email("user+tag@users.noreply.github.com"))
+  assert(!is_valid_email(bad_double_dot))
+  assert(!is_valid_email(".a@example.com"))
+  assert(!is_valid_email("a.@example.com"))
+  assert(!is_valid_email("a..b@example.com"))
+  assert(!is_valid_email(bad_leading_domain_dot))
+  assert(!is_valid_email("a@example.com."))
+  assert(!is_valid_email("a@example"))
+
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_to_field.set(bad_double_dot)
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  assert(sent.is_empty() && state.compose_to_error.untracked())
+
+  state.compose_to_field.set("valid@example.org")
+  state.compose_cc_field.set(bad_leading_domain_dot)
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  assert(sent.is_empty() && state.compose_cc_error.untracked())
+  t.dispose()
+}

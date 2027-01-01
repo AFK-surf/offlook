@@ -2121,3 +2121,79 @@ test "PR13 R3 P1-1: starred MarkAllRead matches visible scope across (a) read st
 
   let _ = store.close()
 }
+
+test "PR13 R4 P1-1: starred mark_all_read ignores late-synced starred reply past watermark" {
+  let store = match MailStore::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let acc = mail_core::Account::{
+    id: "acc-r4",
+    provider: .Imap,
+    email: "lin@example.com",
+    display_name: "Lin",
+    local_label: "",
+    status: .Idle,
+    cursor: None,
+    muted: false,
+  }
+  assert(store.upsert_account(acc).is_ok())
+
+  let mk = fn(
+    id : String,
+    mid : String,
+    irt : Option[String],
+    unread : Bool,
+    starred : Bool,
+    ts : Int64,
+  ) -> mail_core::Message {
+    mail_core::Message::{
+      id,
+      account_id: "acc-r4",
+      folder: .Inbox,
+      message_id: mid,
+      in_reply_to: irt,
+      references: match irt {
+        Some(r) => [r]
+        None => []
+      },
+      from: mail_core::Address::new("Maya", "maya@example.org"),
+      to: [mail_core::Address::new("Lin", "lin@example.com")],
+      cc: [],
+      subject: "Late Star Thread",
+      body_text: "body",
+      body_html: None,
+      sent_at_ms: ts,
+      unread,
+      starred,
+      attachments: [],
+      invite: None,
+      ical_raw: None,
+      is_bulk: false,
+    }
+  }
+
+  // At t=1200: Thread S is starred & unread; Thread U is UNSTARRED & unread
+  assert(store.upsert_messages([mk("s1", "<s1@ex>", None, true, true, 1100L)], now_ms=1100L).is_ok())
+  assert(store.upsert_messages([mk("u1", "<u1@ex>", None, true, false, 1200L)], now_ms=1200L).is_ok())
+  let snap_1200 = match store.query_snapshot(Some("acc-r4"), .Inbox, "", None, 1200L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  assert(snap_1200.snapshot_watermark_ms == 1200L)
+
+  // At t=1800 (after watermark 1200): a late-synced STARRED reply arrives on Thread U
+  assert(store.upsert_messages([mk("u2", "<u2@ex>", Some("<u1@ex>"), true, true, 1800L)], now_ms=1800L).is_ok())
+
+  // Running starred mark_all_read with old watermark 1200 MUST only mark s1, NEVER u1 or u2!
+  let (_, ch) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-r4"), "", snap_1200.snapshot_watermark_ms, now_ms=1900L, undo_ttl_ms=5000L, starred_only=true) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(ch.length() == 1)
+  assert(!is_msg_unread(store, "acc-r4", "s1"))
+  assert(is_msg_unread(store, "acc-r4", "u1"))
+  assert(is_msg_unread(store, "acc-r4", "u2"))
+  let _ = store.close()
+}

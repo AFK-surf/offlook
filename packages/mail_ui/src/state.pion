@@ -866,8 +866,24 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
   }
 }
 
+///| Compares two recipient address lists by normalized email (exact order & membership).
+fn same_addr_emails(a : Array[mail_core::Address], b : Array[mail_core::Address]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i, x in a {
+    if ascii_lower(x.email.trim().to_string()) != ascii_lower(b[i].email.trim().to_string()) {
+      return false
+    }
+  }
+  true
+}
+
 ///| Restores a cancelled or failed draft back into its exact originating surface & recipients:
-///| - `QuickReply(aid, tid, reply_all)` saves under `(aid, tid)` and populates `reply_field` ONLY if active.
+///| - `QuickReply(aid, tid, reply_all)` restores inline ONLY when the thread's current reply target
+///|   (`account_id`, `to`, `cc`, `in_reply_to`) still matches the original `DraftPayload`; if new mail
+///|   arrived and shifted recipients/headers, opens `ComposeMode::Reply` with the exact original draft
+///|   without clobbering `new_mail_draft`.
 ///| - `ComposeModal(mode)` reopens the compose dialog with exact `to`, `cc`, `subject`, `body`, and `mode`,
 ///|   preserving `new_mail_draft` untouched unless `mode == ComposeMode::NewMail`.
 pub fn MailUiState::restore_cancelled_draft(
@@ -887,17 +903,35 @@ pub fn MailUiState::restore_cancelled_draft(
         self.snapshot.untracked().selected_thread_id.unwrap_or("")
       }
       if target_tid != "" {
-        let key = thread_draft_key(target_aid, target_tid)
-        self.reply_drafts.set(key, draft.body_text)
         if self.reply_owner.v == Some((target_aid, target_tid)) {
           let snap = self.snapshot.untracked()
-          if pending_for(snap, target_tid) is Some(_) {
-            self.reply_override_agent.set(Some(target_tid))
+          let target_unchanged = match
+          mail_core::reply_draft(snap.active_messages, snap.accounts, "", "", reply_all=was_reply_all)
+          {
+            Some(cur) =>
+            cur.account_id == draft.account_id &&
+            cur.in_reply_to == draft.in_reply_to &&
+            same_addr_emails(cur.to, draft.to) &&
+            same_addr_emails(cur.cc, draft.cc)
+            None => false
           }
-          self.reply_all.set(was_reply_all)
-          self.reply_field.set(draft.body_text)
-          self.reply_open_for.set(Some(target_tid))
-          self.reply_field.focus()
+          if target_unchanged {
+            let key = thread_draft_key(target_aid, target_tid)
+            self.reply_drafts.set(key, draft.body_text)
+            if pending_for(snap, target_tid) is Some(_) {
+              self.reply_override_agent.set(Some(target_tid))
+            }
+            self.reply_all.set(was_reply_all)
+            self.reply_field.set(draft.body_text)
+            self.reply_open_for.set(Some(target_tid))
+            self.reply_field.focus()
+          } else {
+            let reply_mode = ComposeMode::Reply(target_aid, target_tid, draft.in_reply_to, draft.references)
+            self.restore_cancelled_draft(draft, PendingSendOrigin::ComposeModal(reply_mode), thread_id=target_tid)
+          }
+        } else {
+          let key = thread_draft_key(target_aid, target_tid)
+          self.reply_drafts.set(key, draft.body_text)
         }
       }
     }

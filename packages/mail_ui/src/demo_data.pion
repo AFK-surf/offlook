@@ -1188,8 +1188,8 @@ pub fn build_demo_state(
         messages_ref.v = updated
         emit(.SnapshotUpdated(make_snap()))
       }
-      .MarkAllRead(folder, acct_opt, q_raw, _watermark_ms) |
-      .MarkAllStarredRead(folder, acct_opt, q_raw, _watermark_ms) => {
+      .MarkAllRead(folder, acct_opt, q_raw, watermark_ms) |
+      .MarkAllStarredRead(folder, acct_opt, q_raw, watermark_ms) => {
         let starred_only = match cmd {
           .MarkAllStarredRead(_, _, _, _) => true
           _ => false
@@ -1201,9 +1201,12 @@ pub fn build_demo_state(
           emit(.SnapshotUpdated(make_snap()))
           return
         }
-        // Compute the exact same matched message set as `build_snapshot`
+        // Compute the exact same matched message set as `build_snapshot` (respecting watermark_ms)
         let matched : Array[mail_core::Message] = []
         for m in messages_ref.v {
+          if watermark_ms > 0L && m.sent_at_ms > watermark_ms {
+            continue
+          }
           let acct_ok = if !query.accounts.is_empty() {
             true
           } else {
