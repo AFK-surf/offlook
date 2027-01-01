@@ -1,0 +1,205 @@
+///| Native system tray menu (Windows/Linux) and macOS top menu bar builder,
+///| deduplicated `hostapi::menu_setup` sync, and `hostapi::system_channel` action routing.
+
+import "hostapi"
+import "json"
+import "signals"
+
+fn menu_sep() -> json::JsonValue {
+  json::JsonValue::JObj([json::field("separator", json::JsonValue::JBool(true))])
+}
+
+fn menu_role_item(title : String, role : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("title", json::JsonValue::JStr(title)),
+    json::field("role", json::JsonValue::JStr(role)),
+  ])
+}
+
+fn menu_action_item(title : String, action : String, keys~ : String = "") -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("title", json::JsonValue::JStr(title)),
+    json::field("action", json::JsonValue::JStr(action)),
+  ]
+  if keys != "" {
+    fields.push(json::field("keys", json::JsonValue::JStr(keys)))
+  }
+  json::JsonValue::JObj(fields)
+}
+
+fn tray_tooltip(unread : Int) -> String {
+  let clamped = if unread < 0 { 0 } else { unread }
+  if clamped <= 0 {
+    "Offlook"
+  } else {
+    "Offlook · " + clamped.to_string() + " 封未读"
+  }
+}
+
+///| Builds the `hostapi::menu_setup` JSON array.
+///| On macOS (`is_mac == true`), prepends native top menu bar groups (`Offlook`, `文件`, `编辑`, `窗口`).
+///| Always appends the `"role": "tray"` menu last for Windows/Linux native tray (omitting `"macos": true`,
+///| `"left": "event"`, and `"right": "event"` to keep native left-click restore and right-click menu).
+pub fn build_menus_json(is_mac : Bool, unread : Int, has_updater : Bool) -> String {
+  let menus : Array[json::JsonValue] = []
+  if is_mac {
+    let app_items : Array[json::JsonValue] = [
+      menu_role_item("关于 Offlook", "about"),
+    ]
+    if has_updater {
+      app_items.push(menu_action_item("检查更新…", "tray.check_updates"))
+    }
+    app_items.push(menu_sep())
+    app_items.push(menu_role_item("隐藏 Offlook", "hide"))
+    app_items.push(menu_role_item("隐藏其他", "hideOthers"))
+    app_items.push(menu_role_item("全部显示", "showAll"))
+    app_items.push(menu_sep())
+    app_items.push(menu_role_item("退出 Offlook", "quit"))
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("Offlook")),
+        json::field("items", json::JsonValue::JArr(app_items)),
+      ]),
+    )
+
+    let file_items : Array[json::JsonValue] = [
+      menu_action_item("写新邮件", "tray.compose", keys="Mod+N"),
+      menu_action_item("立即同步", "tray.sync", keys="Mod+Shift+R"),
+      menu_sep(),
+      menu_role_item("关闭窗口", "close"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("文件")),
+        json::field("items", json::JsonValue::JArr(file_items)),
+      ]),
+    )
+
+    let edit_items : Array[json::JsonValue] = [
+      menu_role_item("撤销", "undo"),
+      menu_role_item("重做", "redo"),
+      menu_sep(),
+      menu_role_item("剪切", "cut"),
+      menu_role_item("复制", "copy"),
+      menu_role_item("粘贴", "paste"),
+      menu_role_item("全选", "selectAll"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("编辑")),
+        json::field("items", json::JsonValue::JArr(edit_items)),
+      ]),
+    )
+
+    let window_items : Array[json::JsonValue] = [
+      menu_role_item("最小化", "minimize"),
+      menu_role_item("缩放", "zoom"),
+    ]
+    menus.push(
+      json::JsonValue::JObj([
+        json::field("title", json::JsonValue::JStr("窗口")),
+        json::field("role", json::JsonValue::JStr("window")),
+        json::field("items", json::JsonValue::JArr(window_items)),
+      ]),
+    )
+  }
+
+  let tray_items : Array[json::JsonValue] = [
+    menu_role_item("打开 Offlook", "show"),
+    menu_action_item("写新邮件", "tray.compose"),
+    menu_action_item("立即同步", "tray.sync"),
+    menu_sep(),
+  ]
+  if has_updater {
+    tray_items.push(menu_action_item("检查更新…", "tray.check_updates"))
+  }
+  tray_items.push(menu_role_item("退出 Offlook", "quit"))
+
+  menus.push(
+    json::JsonValue::JObj([
+      json::field("title", json::JsonValue::JStr("Offlook")),
+      json::field("role", json::JsonValue::JStr("tray")),
+      json::field("tooltip", json::JsonValue::JStr(tray_tooltip(unread))),
+      json::field("items", json::JsonValue::JArr(tray_items)),
+    ]),
+  )
+
+  json::stringify(json::JsonValue::JArr(menus))
+}
+
+///| Pushes menu JSON to the host only when the serialized payload changed.
+pub fn sync_tray_menu(
+  is_mac : Bool,
+  unread : Int,
+  has_updater : Bool,
+  last_json : signals::Ref[String],
+  apply : (String) -> Unit,
+) -> Unit {
+  let next = build_menus_json(is_mac, unread, has_updater)
+  if next == last_json.v {
+    return
+  }
+  last_json.v = next
+  apply(next)
+}
+
+///| Injectable callbacks for tray/menu-bar actions so routing is unit-testable without a host window.
+pub struct TrayMenuActions {
+  pub show_window : () -> Unit
+  pub has_accounts : () -> Bool
+  pub open_compose : () -> Unit
+  pub open_add_account : () -> Unit
+  pub trigger_sync : () -> Unit
+  pub check_updates : () -> Unit
+}
+
+///| Dispatches a single menu action identifier from `hostapi::SystemSaid::Menu(action)`.
+pub fn dispatch_tray_menu_action(
+  action : String,
+  has_updater : Bool,
+  actions : TrayMenuActions,
+) -> Bool {
+  match action {
+    "tray.compose" => {
+      (actions.show_window)()
+      if (actions.has_accounts)() {
+        (actions.open_compose)()
+      } else {
+        (actions.open_add_account)()
+      }
+      true
+    }
+    "tray.sync" => {
+      (actions.trigger_sync)()
+      true
+    }
+    "tray.check_updates" =>
+    if has_updater {
+      (actions.show_window)()
+      (actions.check_updates)()
+      true
+    } else {
+      false
+    }
+    _ => false
+  }
+}
+
+///| Parses a `hostapi::system_channel` JSON payload via `hostapi::system_said` and routes any menu actions.
+pub fn handle_system_message(
+  raw_json : String,
+  has_updater : Bool,
+  actions : TrayMenuActions,
+) -> Int {
+  let mut handled = 0
+  for said in hostapi::system_said(raw_json) {
+    match said {
+      .Menu(action) =>
+      if dispatch_tray_menu_action(action, has_updater, actions) {
+        handled = handled + 1
+      }
+      _ => ()
+    }
+  }
+  handled
+}

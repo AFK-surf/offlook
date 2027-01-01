@@ -1,0 +1,180 @@
+import "json"
+import "signals"
+
+fn parse_json_arr(raw : String) -> Array[json::JsonValue] {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid menu json: " + e)
+  }
+  match json::as_arr(doc) {
+    Some(xs) => xs
+    None => panic("expected top-level JSON array")
+  }
+}
+
+fn items_of(menu : json::JsonValue) -> Array[json::JsonValue] {
+  match json::obj_get(menu, "items") {
+    Some(v) =>
+    match json::as_arr(v) {
+      Some(xs) => xs
+      None => panic("expected items array")
+    }
+    None => panic("missing items field")
+  }
+}
+
+fn has_item_action(items : Array[json::JsonValue], action : String) -> Bool {
+  for item in items {
+    if j_str(item, "action") == action {
+      return true
+    }
+  }
+  false
+}
+
+fn has_item_role(items : Array[json::JsonValue], role : String) -> Bool {
+  for item in items {
+    if j_str(item, "role") == role {
+      return true
+    }
+  }
+  false
+}
+
+test "Windows/Linux tray menu JSON covers roles, tooltip clamping, and MSIX updater omission" {
+  let with_upd = build_menus_json(false, 0, true)
+  let arr = parse_json_arr(with_upd)
+  assert(arr.length() == 1)
+  let tray = arr[0]
+  assert(j_str(tray, "title") == "Offlook")
+  assert(j_str(tray, "role") == "tray")
+  assert(j_str(tray, "tooltip") == "Offlook")
+  assert(json::obj_get(tray, "macos") is None)
+  assert(json::obj_get(tray, "left") is None)
+  assert(json::obj_get(tray, "right") is None)
+
+  let items = items_of(tray)
+  assert(items.length() == 6)
+  assert(items.length() <= 16)
+  assert(j_str(items[0], "title") == "打开 Offlook" && j_str(items[0], "role") == "show")
+  assert(j_str(items[1], "title") == "写新邮件" && j_str(items[1], "action") == "tray.compose")
+  assert(j_str(items[2], "title") == "立即同步" && j_str(items[2], "action") == "tray.sync")
+  assert(j_bool(items[3], "separator"))
+  assert(j_str(items[4], "title") == "检查更新…" && j_str(items[4], "action") == "tray.check_updates")
+  assert(j_str(items[5], "title") == "退出 Offlook" && j_str(items[5], "role") == "quit")
+
+  let msix_unread = build_menus_json(false, 7, false)
+  let msix_arr = parse_json_arr(msix_unread)
+  assert(msix_arr.length() == 1)
+  assert(j_str(msix_arr[0], "tooltip") == "Offlook · 7 封未读")
+  let msix_items = items_of(msix_arr[0])
+  assert(msix_items.length() == 5)
+  assert(msix_items.length() <= 16)
+  assert(!has_item_action(msix_items, "tray.check_updates"))
+  assert(has_item_role(msix_items, "show") && has_item_role(msix_items, "quit"))
+
+  let neg_unread = build_menus_json(false, -3, false)
+  let neg_arr = parse_json_arr(neg_unread)
+  assert(j_str(neg_arr[0], "tooltip") == "Offlook")
+}
+
+test "macOS menu JSON prepends native menu bar groups and omits macos tray opt-in" {
+  let raw = build_menus_json(true, 4, true)
+  let arr = parse_json_arr(raw)
+  assert(arr.length() == 5)
+
+  assert(j_str(arr[0], "title") == "Offlook")
+  let app_items = items_of(arr[0])
+  assert(has_item_role(app_items, "about"))
+  assert(has_item_action(app_items, "tray.check_updates"))
+  assert(has_item_role(app_items, "hide"))
+  assert(has_item_role(app_items, "hideOthers"))
+  assert(has_item_role(app_items, "showAll"))
+  assert(has_item_role(app_items, "quit"))
+
+  assert(j_str(arr[1], "title") == "文件")
+  let file_items = items_of(arr[1])
+  assert(j_str(file_items[0], "action") == "tray.compose" && j_str(file_items[0], "keys") == "Mod+N")
+  assert(j_str(file_items[1], "action") == "tray.sync" && j_str(file_items[1], "keys") == "Mod+Shift+R")
+  assert(j_bool(file_items[2], "separator"))
+  assert(j_str(file_items[3], "role") == "close")
+
+  assert(j_str(arr[2], "title") == "编辑")
+  let edit_items = items_of(arr[2])
+  assert(has_item_role(edit_items, "undo") && has_item_role(edit_items, "redo"))
+  assert(has_item_role(edit_items, "cut") && has_item_role(edit_items, "copy"))
+  assert(has_item_role(edit_items, "paste") && has_item_role(edit_items, "selectAll"))
+
+  assert(j_str(arr[3], "title") == "窗口" && j_str(arr[3], "role") == "window")
+  let win_items = items_of(arr[3])
+  assert(has_item_role(win_items, "minimize") && has_item_role(win_items, "zoom"))
+
+  let tray = arr[4]
+  assert(j_str(tray, "role") == "tray")
+  assert(json::obj_get(tray, "macos") is None)
+  assert(j_str(tray, "tooltip") == "Offlook · 4 封未读")
+  assert(items_of(tray).length() <= 16)
+
+  let no_upd_arr = parse_json_arr(build_menus_json(true, 0, false))
+  assert(!has_item_action(items_of(no_upd_arr[0]), "tray.check_updates"))
+  assert(!has_item_action(items_of(no_upd_arr[4]), "tray.check_updates"))
+}
+
+test "sync_tray_menu deduplicates identical payloads and updates on unread change" {
+  let last_json : signals::Ref[String] = signals::ref_new("")
+  let applied : Array[String] = []
+  let apply = fn(raw : String) -> Unit { applied.push(raw) }
+
+  sync_tray_menu(false, 0, true, last_json, apply)
+  assert(applied.length() == 1)
+
+  sync_tray_menu(false, 0, true, last_json, apply)
+  sync_tray_menu(false, -2, true, last_json, apply)
+  assert(applied.length() == 1)
+
+  sync_tray_menu(false, 5, true, last_json, apply)
+  assert(applied.length() == 2)
+  assert(j_str(parse_json_arr(applied[1])[0], "tooltip") == "Offlook · 5 封未读")
+
+  sync_tray_menu(false, 5, true, last_json, apply)
+  assert(applied.length() == 2)
+}
+
+test "handle_system_message routes tray actions, falls back on zero accounts, and ignores unknown events" {
+  let shown = signals::ref_new(0)
+  let composed = signals::ref_new(0)
+  let added = signals::ref_new(0)
+  let synced = signals::ref_new(0)
+  let checked = signals::ref_new(0)
+  let has_acct = signals::ref_new(true)
+
+  let actions = TrayMenuActions::{
+    show_window: fn() { shown.v = shown.v + 1 },
+    has_accounts: fn() { has_acct.v },
+    open_compose: fn() { composed.v = composed.v + 1 },
+    open_add_account: fn() { added.v = added.v + 1 },
+    trigger_sync: fn() { synced.v = synced.v + 1 },
+    check_updates: fn() { checked.v = checked.v + 1 },
+  }
+
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, actions) == 1)
+  assert(shown.v == 1 && composed.v == 1 && added.v == 0)
+
+  has_acct.v = false
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, actions) == 1)
+  assert(shown.v == 2 && composed.v == 1 && added.v == 1)
+
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, actions) == 1)
+  assert(synced.v == 1)
+
+  assert(handle_system_message("{\"menu\":\"tray.check_updates\",\"wid\":0}", true, actions) == 1)
+  assert(shown.v == 3 && checked.v == 1)
+
+  assert(handle_system_message("{\"menu\":\"tray.check_updates\",\"wid\":0}", false, actions) == 0)
+  assert(shown.v == 3 && checked.v == 1)
+
+  assert(handle_system_message("{\"menu\":\"tray.unknown\",\"wid\":0}", true, actions) == 0)
+  assert(handle_system_message("{\"network\":true}", true, actions) == 0)
+  assert(handle_system_message("not-json", true, actions) == 0)
+  assert(shown.v == 3 && composed.v == 1 && added.v == 1 && synced.v == 1 && checked.v == 1)
+}

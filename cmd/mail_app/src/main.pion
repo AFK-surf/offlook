@@ -180,6 +180,7 @@ pub fn main(world : World) -> Int {
   let exe = os::current_exe(world).unwrap_or("")
   let updates = installed_updates(exe)
   let is_win = os::os_name() == "windows"
+  let is_mac = os::os_name() == "macos"
   let local_app_data = if is_win { hostapi::env("LOCALAPPDATA") } else { "" }
   let cli_path = companion_path(exe, is_win, local_app_data)
   let data_dir = resolve_data_dir()
@@ -394,12 +395,37 @@ pub fn main(world : World) -> Int {
       },
       callbacks=cbs,
     )
-    match updates {
-      Some(cfg) => start_updates(app_world,cfg,root,state)
-      None => ()
+    let has_updater = match updates {
+      Some(cfg) => {
+        start_updates(app_world, cfg, root, state)
+        state.on_update.v is Some(_)
+      }
+      None => false
     }
     state.cli_path.v=cli_path
     state_ref.v = Some(state)
+
+    let last_menu_json : signals::Ref[String] = signals::ref_new("")
+    sync_tray_menu(is_mac, 0, has_updater, last_menu_json, hostapi::menu_setup)
+
+    let tray_actions = TrayMenuActions::{
+      show_window: fn() { hostapi::window_show() },
+      has_accounts: fn() { state.snapshot.untracked().accounts.length() > 0 },
+      open_compose: fn() { state.open_compose() },
+      open_add_account: fn() { state.open_add_account() },
+      trigger_sync: fn() {
+        let _ = worker.send(.PeriodicSync(ui::wall_ms().to_int64()))
+      },
+      check_updates: fn() {
+        match state.on_update.v {
+          Some(act) => act(.Check)
+          None => ()
+        }
+      },
+    }
+    ui::on_message(hostapi::system_channel, fn(raw : String, _bytes : Option[Bytes]) -> Unit {
+      let _ = handle_system_message(raw, has_updater, tray_actions)
+    })
 
     // Bind worker responses to render thread.
     let marked_ready = signals::ref_new(false)
@@ -448,7 +474,10 @@ pub fn main(world : World) -> Int {
         .NoticeShow(tag, title, body, opens, silent) =>
         host_show_notice(tag, title, body, opens, silent=silent)
         .NoticeCancel(tag) => host_cancel_notice(tag)
-        .SetBadge(n) => host_set_badge(n)
+        .SetBadge(n) => {
+          host_set_badge(n)
+          sync_tray_menu(is_mac, n, has_updater, last_menu_json, hostapi::menu_setup)
+        }
       }
     })
 
