@@ -262,36 +262,16 @@ pub fn format_invite_display(inv : mail_core::CalendarInvite, tz_offset_min : In
 ///| Computes the reply recipients for the active thread by filtering out the user's own accounts
 ///| (matched case-insensitively against `snap.accounts`).
 pub fn reply_recipients(snap : mail_core::MailboxSnapshot) -> Array[mail_core::Address] {
-  let msgs = snap.active_messages
-  if msgs.is_empty() {
-    return []
-  }
-  let own_emails : Array[String] = []
-  for a in snap.accounts {
-    let low = ascii_lower(a.email.trim().to_string())
-    if low != "" && !own_emails.contains(low) {
-      own_emails.push(low)
-    }
-  }
-  let is_self = fn(addr : mail_core::Address) -> Bool {
-    let low = ascii_lower(addr.email.trim().to_string())
-    low != "" && own_emails.contains(low)
-  }
-  let mut i = msgs.length() - 1
-  while i >= 0 {
-    let m = msgs[i]
-    if !is_self(m.from) {
-      let out : Array[mail_core::Address] = [m.from]
-      for r in m.to {
-        if !is_self(r) && !out.contains(r) {
-          out.push(r)
-        }
+  match mail_core::reply_draft(snap.active_messages, snap.accounts, "", "") {
+    Some(draft) => {
+      let out = draft.to
+      for addr in draft.cc {
+        out.push(addr)
       }
-      return out
+      out
     }
-    i = i - 1
+    None => []
   }
-  msgs[0].to
 }
 
 ///| Returns attachments excluding `.ics` / `text/calendar` invite payloads so non-invite attachments stay visible.

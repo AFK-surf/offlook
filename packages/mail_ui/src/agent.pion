@@ -1,0 +1,108 @@
+import "desktop_ui"
+import "desktop_tokens"
+import "json"
+import "mail_core"
+import "signals"
+import "view"
+import "ui"
+
+fn pending_for(s:mail_core::MailboxSnapshot,tid:String)->Option[mail_core::AgentDraft]{
+  for a in s.pending_drafts{
+    if (tid!="" && a.thread_id==tid) || (a.thread_id=="" && a.draft.draft_id==tid){return Some(a)}
+  }
+  None
+}
+
+fn MailUiState::review_first(self:MailUiState)->Unit{
+  let drafts=self.snapshot.untracked().pending_drafts
+  if !drafts.is_empty(){
+    self.close_reply()
+    self.review_request.set(drafts[0].draft.draft_id)
+    self.emit(.ReviewAgentDraft(drafts[0].draft.draft_id))
+  }
+}
+
+fn MailUiState::confirm_agent(self:MailUiState,a:mail_core::AgentDraft,field:ui::Field)->Unit{
+  if field.text().trim()!=""{self.emit(.ConfirmAgentDraft(a.draft.draft_id,field.text()))}
+}
+
+#render_thread
+fn agent_banner(parent:view::View,state:MailUiState)->Unit{
+  parent.pick(fn(){!state.snapshot.get().pending_drafts.is_empty()},fn(slot,show){
+    if show{
+      let _=slot.box(fn(row){
+        let _=row.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).padding(.Is((desktop_tokens::sp_20,0.0,desktop_tokens::sp_12,desktop_tokens::sp_4)))
+        let _=desktop_ui::Label(row,text=fn(){state.snapshot.get().pending_drafts.length().to_string()+" 封草稿等你确认"},style=.Footnote,ink=.Secondary)
+        let _=row.box(fn(sp){let _=sp.grow(.Is(1.0))})
+        let _=desktop_ui::Button(row,label=fn(){"查看"},kind=.Ghost,size=.S,on_press=fn(){state.review_first()})
+      })
+    }
+  },at_once=true,contents=true)
+}
+
+#render_thread
+fn agent_card(parent:view::View,state:MailUiState,a:mail_core::AgentDraft)->Unit{
+  let d=a.draft
+  let field=match state.agent_fields.get(d.draft_id){
+    Some(existing)=>existing
+    None=>{
+      let f=ui::Field::new()
+      f.set(d.body_text)
+      state.agent_fields.set(d.draft_id,f)
+      f
+    }
+  }
+  let _=desktop_ui::Surface(parent,kind=.Field,radius=.Step(.Ml),children=fn(box){
+    let _=box.fills_across(.Is(true)).padding(.Is((desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12))).gap(desktop_tokens::sp_8).edge(.By(fn(){(desktop_tokens::hair_w,desktop_tokens::theme(box).hair)}))
+    box.reacts(fn() { state.review_request.get() }, fn(target) {
+      if target == d.draft_id {
+        box.tree.show_in_sight(box.id())
+        state.review_request.set("")
+      }
+    }, at_start=true)
+    let _=desktop_ui::Label(box,text=fn(){"✎ "+a.actor+" 起草，等你确认"},style=.Footnote,ink=.Secondary)
+    let _=desktop_ui::Label(box,text=fn(){"收件人  "+join_email_list(d.to)+if d.cc.is_empty(){""}else{"  抄送  "+join_email_list(d.cc)}},style=.Footnote,ink=.Secondary,lines=.Wrap)
+    let _=desktop_ui::Textarea(box,field~,placeholder=fn(){"写邮件"},label=fn(){"草稿正文"},rows=4,max_rows=12,size=.M,on_submit=fn(_){state.confirm_agent(a,field)})
+    let _=box.box(fn(foot){
+      let _=foot.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).gap(desktop_tokens::sp_8)
+      let _=desktop_ui::Button(foot,label=fn(){if desktop_tokens::platform_now(foot)==.Mac{"发送 ⌘↩"}else{"发送 Ctrl ↩"}},kind=.Ink,size=.S,disabled=fn(){field.text().trim()==""},on_press=fn(){state.confirm_agent(a,field)})
+      let _=desktop_ui::Button(foot,label=fn(){"丢弃"},kind=.Ghost,size=.S,on_press=fn(){state.emit(.DiscardAgentDraft(d.draft_id))})
+      let _=foot.box(fn(sp){let _=sp.grow(.Is(1.0))})
+      let _=desktop_ui::Label(foot,text=fn(){match find_account(state.snapshot.get(),d.account_id){Some(acc)=>"从 "+acc.email+" 发出" None=>""}},style=.Footnote,ink=.Secondary,lines=.One)
+    })
+  })
+}
+
+fn agent_command(path:String,index:Int)->String{
+  let exe = if path.contains("\\") || path.ends_with(".exe") {
+    "\"" + path.replace("\"", "\\\"") + "\""
+  } else {
+    "'" + path.replace("'", "'\\''") + "'"
+  }
+  match index{
+    0=>"claude mcp add offlook -- "+exe+" mcp --actor Claude"
+    1=>"codex mcp add offlook -- "+exe+" mcp --actor Codex"
+    _=>json::stringify(.JObj([json::field("mcpServers",.JObj([json::field("offlook",.JObj([json::field("command",.JStr(path)),json::field("args",.JArr([.JStr("mcp")]))]))]))]))
+  }
+}
+
+#render_thread
+pub fn show_agent_dialog(state:MailUiState)->Unit{
+  let tab=signals::signal(0)
+  let command=fn(){agent_command(state.cli_path.v,tab.get())}
+  state.agent_dialog.show(title=fn(){"接入 Agent"},size=.Wide,actions=[],body=fn(body){
+    let _=body.fills_across(.Is(true)).gap(desktop_tokens::sp_12)
+    let _=desktop_ui::Segmented(body,labels=fn(){["Claude","Codex","其他 MCP"]},selected=fn(){tab.get()},on_select=fn(i){tab.set(i)},label=fn(){"选择 Agent"},fill=true)
+    let _=desktop_ui::Surface(body,kind=.Well,radius=.Step(.Md),children=fn(row){
+      let _=row.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).gap(desktop_tokens::sp_12).padding(.Is((desktop_tokens::sp_12,desktop_tokens::sp_8,desktop_tokens::sp_8,desktop_tokens::sp_8)))
+      let _=row.box(fn(slot){
+        let _=slot.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
+        let _=desktop_ui::Label(slot,text=command,style=.Footnote,lines=.Wrap)
+      })
+      let _=desktop_ui::Button(row,label=fn(){"复制"},kind=.Ghost,size=.S,on_press=fn(){
+        ui::clipboard_set_then(command(),fn(ok){let _=state.notices.show(fn(){if ok{"已复制"}else{"复制失败"}},id="agent-copy")})
+      })
+    })
+    let _=desktop_ui::Label(body,text=fn(){"没有开关要配。也可以直接在终端里敲 offlook 命令。"},style=.Footnote,ink=.Secondary,lines=.Wrap)
+  })
+}

@@ -1,7 +1,15 @@
 ///| Single source of truth protocol between UI and background worker.
 
 #derive(Eq)
+pub struct AgentDraft {
+  pub thread_id : String
+  pub actor : String
+  pub draft : DraftPayload
+}
+
+#derive(Eq)
 pub struct MailboxSnapshot {
+  pub pending_drafts : Array[AgentDraft]
   pub accounts : Array[Account]
   pub active_account_id : Option[String]
   pub active_folder : FolderKind
@@ -16,7 +24,7 @@ pub struct MailboxSnapshot {
 
 pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
   MailboxSnapshot::{
-    accounts: [],
+    accounts: [],pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
     search_text: "",
@@ -47,6 +55,9 @@ pub enum AppCommand {
   SetRead(Array[String], Bool)
   SetStarred(String, Bool)
   QueueSend(DraftPayload)
+  ReviewAgentDraft(String)
+  ConfirmAgentDraft(String,String)
+  DiscardAgentDraft(String)
   TriggerUndo(Option[Int64])
   RespondInvite(String, String, String, RsvpStatus)
   SetAccountMuted(String, Bool)
@@ -59,6 +70,7 @@ pub enum AppEvent {
   SendCommitted(String)
   SendCancelled(String)
   SendFailed(String, String)
+  DraftReady(String)
   Toast(String)
   ErrorRaised(String)
 }

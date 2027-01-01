@@ -2,6 +2,7 @@
 ///| undoable actions, 5-second undo-send outbox state machine, and CRUD.
 
 import "mail_core"
+import "sqlite"
 
 fn sample_account(
   id : String,
@@ -1019,6 +1020,9 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
   assert(claimed.length() == 1)
   assert(claimed[0].id == id2)
   assert(claimed[0].state == .Sending)
+  let client=match MailStore::open(db_path,external=true){Ok(s)=>s Err(e)=>panic(e.message())}
+  let _=client.close()
+  assert(store1.get_outbox_item(id2)==Ok(Some(claimed[0])))
   let _ = store1.close()
 
   // Reopen: stale `sending` row is automatically marked `failed` (never silently resent).
@@ -1410,6 +1414,36 @@ test "v1 to v2 upgrade preserves legacy inline cid lookup via attachments_json f
   assert(store.get_account_initial_sync_done("acc-leg") == Ok(false))
   assert(store.set_account_initial_sync_done("acc-leg", true, now_ms=200L) == Ok(()))
   assert(store.get_account_initial_sync_done("acc-leg") == Ok(true))
+  let _ = store.close()
+  cleanup_temp_dir(dir)
+}
+
+test "retry persists the exact draft bytes passed to the signer" {
+  let dir = make_temp_dir("outbox_retry")
+  let path = dir + "/outbox.db"
+  let store = match MailStore::open(path) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let draft = mail_core::DraftPayload::{
+    draft_id: "retry", account_id: "acc-1", to: [mail_core::Address::new("Kai", "kai@example.org")],
+    cc: [], subject: "Retry", body_text: "Reviewed", in_reply_to: None, references: [], ical_reply: None,
+  }
+  let sign = fn(raw : String) -> String { "signed:" + raw }
+  let verify = fn(raw : String, mac : String) -> Bool { mac == sign(raw) }
+  let id = store.enqueue_send(draft, 0L, sign=Some(sign)).unwrap_or("")
+  let claimed = store.claim_due_sends(5000L, verify=Some(verify)).unwrap_or([])
+  assert(claimed.length() == 1)
+  // Simulate a different serialization remaining on disk after the verified claim.
+  let db = match sqlite::Db::open(path) {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  assert(db.exec("UPDATE outbox SET draft_json = ' ' || draft_json") is Ok(_))
+  let _ = db.close()
+  assert(store.requeue_send_retry(id, 6000L, 1, "retry", trusted_retry=Some((claimed[0], sign))) == Ok(()))
+  let retried = store.claim_due_sends(6000L, verify=Some(verify)).unwrap_or([])
+  assert(retried.length() == 1 && retried[0].draft == draft)
   let _ = store.close()
   cleanup_temp_dir(dir)
 }

@@ -1,0 +1,146 @@
+import "mail_core"
+import "sqlite"
+import "json"
+
+/// Text parameters only. SQLite affinity converts timestamps in INTEGER columns.
+fn query_text(db:sqlite::Db,sql:String,args:Array[String],width~:Int=0)->Result[Array[Array[String]],StoreError] {
+  let q=match db.prepare(sql){Ok(s)=>s Err(e)=>return Err(map_sql_err(e))}
+  let res=read_text_rows(q,args,width)
+  let _=q.finalize()
+  res
+}
+
+fn read_text_rows(q:sqlite::Stmt,args:Array[String],width:Int)->Result[Array[Array[String]],StoreError] {
+  let rows:Array[Array[String]]=[]
+  let mut i=1
+  for arg in args {
+    match q.bind_text(i,arg){Ok(_)=>() Err(e)=>return Err(map_sql_err(e))}
+    i=i+1
+  }
+  while true {
+    match q.step() {
+      Ok(.Done)=>break
+      Err(e)=>return Err(map_sql_err(e))
+      Ok(.Row)=>{
+        let row:Array[String]=[]
+        i=0
+        while i<width {
+          match q.column_text(i){Ok(s)=>row.push(s) Err(e)=>return Err(map_sql_err(e))}
+          i=i+1
+        }
+        rows.push(row)
+      }
+    }
+  }
+  Ok(rows)
+}
+
+pub fn MailStore::meta(self:MailStore,key:String)->Result[String,StoreError]{
+  let rows=query_text(self.db,"SELECT value FROM runtime_meta WHERE key=?",[key],width=1)?
+  Ok(if rows.is_empty(){""}else{rows[0][0]})
+}
+
+pub fn MailStore::timestamp(self:MailStore,key:String)->Int64{
+  parse_i64_decimal(self.meta(key).unwrap_or("")).unwrap_or(0L)
+}
+
+pub fn MailStore::put_meta(self:MailStore,key:String,value:String)->Result[Unit,StoreError]{
+  let _=query_text(self.db,"INSERT OR REPLACE INTO runtime_meta VALUES(?,?)",[key,value])?
+  Ok(())
+}
+
+fn MailStore::publish(self:MailStore,actor:String,kind:String,count:Int,undo_id:Int64,thread_id:String)->Result[Unit,StoreError]{
+  self.put_meta("external_event",json::stringify(.JObj([
+    json::field("actor",.JStr(actor)),json::field("kind",.JStr(kind)),json::field("count",.JInt(count.to_int64())),
+    json::field("undo_id",.JInt(undo_id)),json::field("thread_id",.JStr(thread_id))
+  ])))?
+  let _=query_text(self.db,"INSERT INTO runtime_meta VALUES('external_change_seq','1') ON CONFLICT(key) DO UPDATE SET value=value+1",[])?
+  Ok(())
+}
+
+pub fn MailStore::thread_messages(self:MailStore,tid:String)->Result[Array[mail_core::Message],StoreError]{
+  let rows=load_thread_messages(self.db,tid,None)?
+  if rows.is_empty(){return Err(.NotFound(tid))}
+  Ok(rows)
+}
+
+pub fn MailStore::unread_count(self:MailStore,account:String)->Result[Int64,StoreError]{
+  let rows=query_text(self.db,"SELECT CAST(count(*) AS TEXT) FROM messages WHERE account_id=? AND unread=1 AND folder='inbox'",[account],width=1)?
+  parse_i64_decimal(rows[0][0])
+}
+
+/// Local state, exact inverse, deferred remote targets and notification commit together.
+pub fn MailStore::mark_external(self:MailStore,ids:Array[String],action:String,actor:String,now:Int64)->Result[(Int64,Int),StoreError]{
+  let (column,target,kind,label)=match action {
+    "read"=>("unread","0","read","标为已读")
+    "unread"=>("unread","1","read","标为未读")
+    "star"=>("starred","1","star","加星")
+    "unstar"=>("starred","0","star","取消星标")
+    "archive"=>("folder","archive","archive","归档")
+    _=>return Err(.InvalidInput("unknown action"))
+  }
+  if ids.is_empty() || actor.trim()=="" {return Err(.InvalidInput("missing thread or actor"))}
+  self.db.transaction_err(fn(tx:sqlite::Db)->Result[(Int64,Int),StoreError]{
+    let groups:Map[String,Array[String]]=Map::new()
+    let folders:Array[UndoFolderItem]=[]
+    let flags:Array[UndoBoolItem]=[]
+    for tid in ids {
+      let rows=query_text(tx,"SELECT account_id,id,CAST("+column+" AS TEXT) FROM messages WHERE thread_id=?",[tid],width=3)?
+      if rows.is_empty(){return Err(.NotFound(tid))}
+      for row in rows {
+        let aid=row[0]
+        let mid=row[1]
+        if row[2]==target {continue}
+        if kind=="archive" {
+          folders.push(UndoFolderItem::{account_id:aid,id:mid,folder:row[2]})
+        }else{
+          flags.push(UndoBoolItem::{account_id:aid,id:mid,value:row[2]=="1"})
+        }
+        let mids=groups.get(aid).unwrap_or([])
+        mids.push(mid)
+        groups.set(aid,mids)
+      }
+      let _=query_text(tx,"UPDATE messages SET "+column+"=?,updated_at_ms=? WHERE thread_id=? AND "+column+"<>?",[target,now.to_string(),tid,target])?
+    }
+    let n=folders.length()+flags.length()
+    if n==0{return Ok((0L,0))}
+    let title=actor+" 将 "+n.to_string()+" 封"+label
+    let payload=if kind=="archive"{encode_undo_folder_payload(title,folders)}else{encode_undo_bool_payload(title,flags)}
+    let deadline=now+mail_core::undo_send_window_ms
+    let uid=insert_undo_row(tx,single_account_or_empty(groups.keys()),kind,payload,now,deadline)?
+    let _=query_text(tx,"UPDATE undo_log SET actor=? WHERE id=?",[actor,uid.to_string()])?
+    for aid in groups.keys(){
+      let _=self.enqueue_pending_action(uid,aid,action,groups.get(aid).unwrap_or([]),deadline,now)?
+    }
+    self.publish(actor,action,n,uid,ids[0])?
+    Ok((uid,n))
+  },map_sql_err)
+}
+
+pub fn MailStore::create_agent_draft(self:MailStore,tid:String,actor:String,d:mail_core::DraftPayload,now:Int64)->Result[String,StoreError]{
+  self.db.transaction_err(fn(tx:sqlite::Db)->Result[String,StoreError]{
+    let id="agent-"+query_text(tx,"SELECT lower(hex(randomblob(16)))",[],width=1)?[0][0]
+    let _=query_text(tx,"INSERT INTO agent_drafts(id,thread_id,account_id,actor,to_json,cc_json,subject,body_text,in_reply_to,references_json,created_at_ms,updated_at_ms,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'pending')",
+      [id,tid,d.account_id,actor,encode_addresses(d.to),encode_addresses(d.cc),d.subject,d.body_text,d.in_reply_to.unwrap_or(""),encode_string_array(d.references),now.to_string(),now.to_string()])?
+    self.publish(actor,"draft",1,0L,tid)?
+    Ok(id)
+  },map_sql_err)
+}
+
+/// Hide drafts in the active send window. Cancellation or failure reveals the edited draft again.
+pub fn MailStore::pending_drafts(self:MailStore,thread_id~:Option[String]=None)->Result[Array[mail_core::AgentDraft],StoreError]{
+  let (filter,args)=match thread_id{Some(t)=>(" AND thread_id=?",[t]) None=>("",[])}
+  let rows=query_text(self.db,"SELECT id,thread_id,account_id,actor,to_json,cc_json,subject,body_text,coalesce(in_reply_to,''),references_json FROM agent_drafts d WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id=d.account_id AND o.draft_id=d.id AND o.draft_id!='' AND o.state IN ('pending','sending'))"+filter+" ORDER BY created_at_ms,id",args,width=10)?
+  let result:Array[mail_core::AgentDraft]=[]
+  for r in rows {
+    let draft=mail_core::DraftPayload::{draft_id:r[0],account_id:r[2],to:decode_addresses(r[4])?,cc:decode_addresses(r[5])?,subject:r[6],body_text:r[7],in_reply_to:if r[8]==""{None}else{Some(r[8])},references:decode_string_array(r[9])?,ical_reply:None}
+    result.push(mail_core::AgentDraft::{thread_id:r[1],actor:r[3],draft})
+  }
+  Ok(result)
+}
+
+pub fn MailStore::update_agent_draft(self:MailStore,id:String,status:String,now:Int64,body~:Option[String]=None)->Result[Unit,StoreError]{
+  let (extra,params)=match body{Some(s)=>(",body_text=?",[status,now.to_string(),s,id]) None=>("",[status,now.to_string(),id])}
+  let _=query_text(self.db,"UPDATE agent_drafts SET status=?,updated_at_ms=?"+extra+" WHERE id=? AND status='pending'",params)?
+  Ok(())
+}

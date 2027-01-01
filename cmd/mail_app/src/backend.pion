@@ -6,6 +6,7 @@
 ///| - Transient network/5xx backoff retry for outbox sends & deferred remote actions
 ///| - On-demand `cid:` inline attachment loading & cookie-less `/rimg/` remote image proxy
 
+import "base64"
 import "crypto"
 import "fs_ops"
 import "http_client"
@@ -421,6 +422,10 @@ pub struct AppBackend {
   pub mut active_folder : mail_core::FolderKind
   pub mut search_text : String
   pub mut selected_thread_id : Option[String]
+  outbox_key:Option[Bytes]
+  mut last_heartbeat:Int64
+  mut last_external:Int64
+  mut previews:Array[mail_core::AgentDraft]
   pending_sends : Array[PendingSendTrack]
   delivered_notices : Map[String, Array[String]]
   mut next_send_undo_id : Int64
@@ -435,8 +440,8 @@ pub fn AppBackend::open(
   google_client_secret~ : String = "",
   microsoft_client_secret~ : String = "",
 ) -> Result[AppBackend, String] {
-  let db_path = strs::trim_suffix(data_dir, "/") + "/offlook.db"
-  let cache_dir = strs::trim_suffix(data_dir, "/") + "/attachments"
+  let db_path = mail_core::data_path(data_dir, "offlook.db")
+  let cache_dir = mail_core::data_path(data_dir, "attachments")
   let store = match mail_store::MailStore::open(db_path) {
     Ok(s) => s
     Err(e) => return Err("无法打开本地邮件数据库：" + e.message())
@@ -449,6 +454,10 @@ pub fn AppBackend::open(
     }
   }
   Ok(AppBackend::{
+    outbox_key:load_outbox_key(creds),
+    last_heartbeat:0L,
+    last_external:store.timestamp("external_change_seq"),
+    previews:[],
     store,
     cache,
     creds,
@@ -511,6 +520,7 @@ pub fn AppBackend::snapshot(self : AppBackend, now_ms : Int64) -> mail_core::Mai
     Ok(s) => s
     Err(_) => mail_core::MailboxSnapshot::empty()
   }
+  self.previews=snap.pending_drafts
   // Overlay the newest active pending send ONLY if it is newer than the newest undo_log entry
   // in the active account scope.
   match self.latest_pending_send_for_scope() {
@@ -1018,6 +1028,10 @@ pub fn AppBackend::sync_account(
   let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
   emit(.SyncStatusChanged(account_id, .Idle))
 
+  if reached_end {
+    let _=self.store.put_meta("sync:"+account_id,now_ms.to_string())
+    let _=self.store.put_meta("last_sync_at_ms",now_ms.to_string())
+  }
   // Emit OS notifications ONLY for newly arrived non-bulk unread Inbox messages on unmuted accounts
   // after initial sync is complete.
   for m in new_notify_candidates {
@@ -1223,7 +1237,8 @@ pub fn AppBackend::tick(
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
 ) -> Unit {
-  // 1. Flush due persistent archive / trash remote mutations from SQLite `pending_actions`.
+  self.poll_external(now_ms,emit)
+  // Flush deferred remote mutations only after their undo window.
   let due_actions = match self.store.list_due_pending_actions(now_ms) {
     Ok(xs) => xs
     Err(_) => []
@@ -1235,10 +1250,12 @@ pub fn AppBackend::tick(
       match self.build_provider(acc, now_ms) {
         Ok(prov) => {
           for mid in pa.remote_ids {
-            let res = if pa.action == "archive" {
-              prov.archive_message(mid)
-            } else {
-              prov.trash_message(mid)
+            let res = match pa.action {
+              "archive"=>prov.archive_message(mid)
+              "trash"=>prov.trash_message(mid)
+              "read"|"unread"=>prov.set_read(mid,pa.action=="unread")
+              "star"|"unstar"=>prov.set_starred(mid,pa.action=="star")
+              _=>Err(mail_proto::ProtoError::InvalidConfig("未知操作"))
             }
             match res {
               Ok(_) => ()
@@ -1273,9 +1290,20 @@ pub fn AppBackend::tick(
   }
 
   // 2. Claim and deliver due 5-second delayed outbox sends.
-  let claimed = match self.store.claim_due_sends(now_ms) {
+  let key=match self.outbox_key{Some(k)=>k None=>return}
+  let sign=fn(raw:String)->String{crypto::hmac_sha256_hex(key,raw.to_bytes())}
+  let verify=fn(raw:String,mac:String)->Bool{
+    mac.length()==64 && crypto::ct_eq_slices(sign(raw).to_bytes(),0,mac.to_bytes(),0,64)
+  }
+  let rejected:Array[String]=[]
+  let claimed = match self.store.claim_due_sends(now_ms,verify=Some(verify),rejected~) {
     Ok(xs) => xs
     Err(_) => []
+  }
+  if !rejected.is_empty(){
+   for id in rejected{self.remove_pending_send_track(id)}
+   emit(.SnapshotUpdated(self.snapshot(now_ms)))
+   emit(.ErrorRaised("发件记录未通过校验，已拒绝发送"))
   }
   if !claimed.is_empty() {
     let mut changed = false
@@ -1296,7 +1324,7 @@ pub fn AppBackend::tick(
       }
       match send_res {
         Ok(sent_info) => {
-          let _ = self.store.mark_send_sent(item.id)
+          let _ = self.store.mark_send_sent(item.id, delivered=Some((item.draft.draft_id, now_ms)))
           match sender_acc {
             Some(acc) => {
               let local_id = if sent_info.remote_id.trim() != "" {
@@ -1340,7 +1368,7 @@ pub fn AppBackend::tick(
         Err(e) =>
         if is_transient_proto_error(e) && attempts < max_send_retries {
           let next_ms = now_ms + backoff_delay_ms(attempts)
-          let _ = self.store.requeue_send_retry(item.id, next_ms, attempts + 1, e.to_string())
+          let _ = self.store.requeue_send_retry(item.id, next_ms, attempts + 1, e.to_string(),trusted_retry=Some((item,sign)))
           changed = true
         } else {
           let err_msg = e.to_string()
@@ -1557,23 +1585,39 @@ pub fn AppBackend::handle_command(
         Err(_) => ()
       }
     }
-    .QueueSend(draft) => {
-      match self.store.enqueue_send(draft, now_ms, delay_ms=mail_core::undo_send_window_ms) {
-        Ok(outbox_id) => {
-          let uid = self.next_send_undo_id
-          self.next_send_undo_id = self.next_send_undo_id - 1L
-          self.pending_sends.push(PendingSendTrack::{
-            undo_id: uid,
-            outbox_id,
-            draft_id: draft.draft_id,
-            account_id: draft.account_id,
-            created_at_ms: now_ms,
-            send_after_ms: now_ms + mail_core::undo_send_window_ms,
-          })
-          emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    .QueueSend(draft)=>self.queue_signed(draft,None,now_ms,emit)
+    .ConfirmAgentDraft(id,body)=>{
+      for a in self.previews {
+        if a.draft.draft_id==id && body.trim()!=""{
+          self.queue_signed(mail_core::DraftPayload::{..a.draft,body_text:body},Some(a),now_ms,emit)
+          return
         }
-        Err(e) => emit(.ErrorRaised("加入发件队列失败：" + e.message()))
       }
+      emit(.ErrorRaised("请重新查看草稿"))
+    }
+    .ReviewAgentDraft(id)=>{
+     for a in self.previews{
+      if a.draft.draft_id==id{
+       if a.thread_id != "" {
+         match self.store.thread_messages(a.thread_id) {
+           Ok(messages) => self.active_folder = messages[messages.length() - 1].folder
+           Err(_) => {
+             emit(.ErrorRaised("找不到草稿对应的会话"))
+             return
+           }
+         }
+       }
+       self.active_account_id=Some(a.draft.account_id)
+       self.search_text=""
+       self.selected_thread_id=Some(if a.thread_id==""{id}else{a.thread_id})
+       emit(.SnapshotUpdated(self.snapshot(now_ms)))
+       return
+      }
+     }
+    }
+    .DiscardAgentDraft(id)=>{
+      if self.store.update_agent_draft(id,"discarded",now_ms) is Err(_){emit(.ErrorRaised("丢弃草稿失败"))}
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .TriggerUndo(opt_id) => {
       match opt_id {
@@ -1612,12 +1656,7 @@ pub fn AppBackend::handle_command(
             }
           } else {
             // Targeted SQLite undo_log entry: only cancel matching pending_actions on success.
-            match self.store.undo_by_id(target_uid, now_ms) {
-              Ok(true) => {
-                let _ = self.store.cancel_pending_action_by_undo(target_uid)
-              }
-              _ => ()
-            }
+            let _ = self.store.undo_by_id(target_uid, now_ms)
             emit(.SnapshotUpdated(self.snapshot(now_ms)))
             return
           }
@@ -1655,12 +1694,7 @@ pub fn AppBackend::handle_command(
             }
           }
           // Otherwise undo the newest undo_log entry and cancel ONLY its matching pending_action (P0-4).
-          match self.store.undo_last_id(now_ms, account_id=self.active_account_id) {
-            Ok(Some(undone_uid)) => {
-              let _ = self.store.cancel_pending_action_by_undo(undone_uid)
-            }
-            _ => ()
-          }
+          let _ = self.store.undo_last_id(now_ms, account_id=self.active_account_id)
           emit(.SnapshotUpdated(self.snapshot(now_ms)))
         }
       }
@@ -1732,5 +1766,77 @@ pub fn AppBackend::handle_command(
         Err(e) => emit(.ErrorRaised("更新通知设置失败：" + e.message()))
       }
     }
+  }
+}
+
+// Do not replace a temporarily inaccessible key. Mail remains readable, sends fail closed.
+fn load_outbox_key(creds:mail_proto::CredentialStore)->Option[Bytes]{
+ let name="outbox-hmac-key"
+ match creds.load_secret(name){
+  Ok(Some(encoded))=>match base64::url_decode_no_pad(encoded){
+   Ok(key)=>if key.length()==32{Some(key)}else{None}
+   Err(_)=>None
+  }
+  Ok(None)=>{
+   let key=match fs_ops::random_bytes(32){Ok(k)=>k Err(_)=>return None}
+   match creds.save_secret(name,base64::url_encode_no_pad(key)){Ok(_)=>Some(key) Err(_)=>None}
+  }
+  Err(_)=>None
+ }
+}
+
+fn AppBackend::queue_signed(self:AppBackend,draft:mail_core::DraftPayload,preview:Option[mail_core::AgentDraft],now_ms:Int64,emit:(mail_core::AppEvent)->Unit)->Unit{
+ let key=match self.outbox_key{Some(k)=>k None=>{
+  emit(.SendFailed(draft.draft_id,"无法访问发件钥匙串"))
+  return
+ }}
+      match self.store.enqueue_send(draft, now_ms, sign=Some(fn(raw){crypto::hmac_sha256_hex(key,raw.to_bytes())}),reviewed=preview) {
+        Ok(outbox_id) => {
+          let uid = self.next_send_undo_id
+          self.next_send_undo_id = self.next_send_undo_id - 1L
+          self.pending_sends.push(PendingSendTrack::{
+            undo_id: uid,
+            outbox_id,
+            draft_id: draft.draft_id,
+            account_id: draft.account_id,
+            created_at_ms: now_ms,
+            send_after_ms: now_ms + mail_core::undo_send_window_ms,
+          })
+          emit(.SnapshotUpdated(self.snapshot(now_ms)))
+        }
+        Err(e) => emit(.ErrorRaised("加入发件队列失败：" + e.message()))
+      }
+    }
+
+fn AppBackend::poll_external(
+  self : AppBackend,
+  now : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Unit {
+  if self.last_heartbeat == 0L || now - self.last_heartbeat >= 2000L || now < self.last_heartbeat {
+    if self.store.put_meta("app_heartbeat_ms", now.to_string()) is Ok(_) {
+      self.last_heartbeat = now
+    }
+  }
+  let seq = self.store.timestamp("external_change_seq")
+  if seq == self.last_external || seq == 0L {
+    return
+  }
+  self.last_external = seq
+  // Several writes can land in one tick. A mark can overwrite the last draft event.
+  let known : Map[String, Bool] = Map::new()
+  for a in self.previews {
+    known.set(a.draft.draft_id, true)
+  }
+  let snap = self.snapshot(now)
+  emit(.SnapshotUpdated(snap))
+  let counts : Map[String, Int] = Map::new()
+  for a in snap.pending_drafts {
+    if !known.contains(a.draft.draft_id) {
+      counts.set(a.actor, counts.get(a.actor).unwrap_or(0) + 1)
+    }
+  }
+  for actor in counts.keys() {
+    emit(.DraftReady(actor + " 起草了 " + counts.get(actor).unwrap_or(0).to_string() + " 封草稿"))
   }
 }

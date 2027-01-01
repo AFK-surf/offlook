@@ -250,6 +250,18 @@ fn thread_content(
   cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
   body_slot? : MessageBodySlot,
 ) -> Unit {
+  if tid.starts_with("agent-"){
+    parent.pick(fn(){pending_for(state.snapshot.get(),tid)},fn(slot,a){
+      match a{
+        Some(d)=>{
+          let _=desktop_ui::Label(slot,text=fn(){d.draft.subject},style=desktop_tokens::TextStyle::Title2,weight=desktop_tokens::w_semibold,lines=desktop_ui::Lines::Wrap)
+          agent_card(slot,state,d)
+        }
+        None=>read_empty_state(slot)
+      }
+    },at_once=true,contents=true)
+    return
+  }
   // Thread subject
   let _ = desktop_ui::Label(
     parent,
@@ -352,7 +364,12 @@ fn thread_content(
   )
 
   // Bottom inline quick reply bar
-  inline_reply_section(parent, state, tid)
+  parent.pick(fn(){if state.reply_open_for.get()==Some(tid){None}else{pending_for(state.snapshot.get(),tid)}},fn(slot,a){
+    match a{
+      Some(d)=>agent_card(slot,state,d)
+      None=>inline_reply_section(slot,state,tid)
+    }
+  },at_once=true,contents=true)
 }
 
 ///| Folded earlier message row: single-line summary with `sp_8` horizontal padding & AA contrast.

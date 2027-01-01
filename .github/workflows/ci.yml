@@ -146,6 +146,8 @@ jobs:
           "$PIONC" check .
           "$PIONC" check cmd/mail_app
           "$PIONC" test .
+          "$PIONC" build cmd/offlook_cli -o "$RUNNER_TEMP/offlook"
+          timeout --foreground 30 python3 scripts/test-agent.py "$RUNNER_TEMP/offlook"
 
       - name: Pack pionc CAS before save
         id: pack-cas

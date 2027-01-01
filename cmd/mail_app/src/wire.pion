@@ -298,6 +298,9 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
       json::field("tid", json::JsonValue::JStr(tid)),
       json::field("v", json::JsonValue::JBool(starred)),
     ])
+    .ReviewAgentDraft(id)=>json::JsonValue::JObj([json::field("t",.JStr("review_agent")),json::field("id",.JStr(id))])
+    .ConfirmAgentDraft(id,body)=>json::JsonValue::JObj([json::field("t",.JStr("confirm_agent")),json::field("id",.JStr(id)),json::field("body",.JStr(body))])
+    .DiscardAgentDraft(id)=>json::JsonValue::JObj([json::field("t",.JStr("discard_agent")),json::field("id",.JStr(id))])
     .QueueSend(draft) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("queue_send")),
@@ -356,7 +359,9 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.SetRead(j_strs(doc, "tids"), j_bool(doc, "v")))
   } else if t == "set_starred" {
     Some(.SetStarred(j_str(doc, "tid"), j_bool(doc, "v")))
-  } else if t == "queue_send" {
+  } else if t=="review_agent"{Some(.ReviewAgentDraft(j_str(doc,"id")))}else if t=="confirm_agent"{Some(.ConfirmAgentDraft(j_str(doc,"id"),j_str(doc,"body")))}
+  else if t=="discard_agent"{Some(.DiscardAgentDraft(j_str(doc,"id")))}
+  else if t == "queue_send" {
     match json::obj_get(doc, "draft") {
       Some(dv) => Some(.QueueSend(dec_draft(dv)))
       None => None
@@ -377,6 +382,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
 }
 
 fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
+ let drafts:Array[json::JsonValue]=[]
+ for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
   let accts : Array[json::JsonValue] = []
   for a in s.accounts {
     accts.push(
@@ -476,6 +483,7 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     None => json::JsonValue::JNull
   }
   json::JsonValue::JObj([
+    json::field("drafts",.JArr(drafts)),
     json::field("accounts", json::JsonValue::JArr(accts)),
     json::field("active_account_id", enc_opt_str(s.active_account_id)),
     json::field("active_folder", json::JsonValue::JStr(folder_str(s.active_folder))),
@@ -638,8 +646,12 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     Some(json::JsonValue::JInt(n)) => Some(n)
     _ => None
   }
-  mail_core::MailboxSnapshot::{
-    accounts,
+  let pending_drafts:Array[mail_core::AgentDraft]=[]
+ for a in json::as_arr(json::obj_get(v,"drafts").unwrap_or(.JNull)).unwrap_or([]){
+   pending_drafts.push(mail_core::AgentDraft::{thread_id:j_str(a,"tid"),actor:j_str(a,"actor"),draft:dec_draft(json::obj_get(a,"draft").unwrap_or(.JNull))})
+ }
+ mail_core::MailboxSnapshot::{
+    accounts,pending_drafts,
     active_account_id: j_opt_str(v, "active_account_id"),
     active_folder: str_folder(j_str(v, "active_folder")),
     search_text: j_str(v, "search_text"),
@@ -682,6 +694,7 @@ pub fn encode_event(ev : mail_core::AppEvent) -> String {
       json::field("id", json::JsonValue::JStr(did)),
       json::field("m", json::JsonValue::JStr(err)),
     ])
+    .DraftReady(msg)=>json::JsonValue::JObj([json::field("t",.JStr("draft_ready")),json::field("m",.JStr(msg))])
     .Toast(msg) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("toast")),
@@ -719,7 +732,7 @@ pub fn decode_event(raw : String) -> Option[mail_core::AppEvent] {
     Some(.SendCancelled(j_str(doc, "id")))
   } else if t == "send_failed" {
     Some(.SendFailed(j_str(doc, "id"), j_str(doc, "m")))
-  } else if t == "toast" {
+  } else if t=="draft_ready"{Some(.DraftReady(j_str(doc,"m")))} else if t == "toast" {
     Some(.Toast(j_str(doc, "m")))
   } else if t == "error" {
     Some(.ErrorRaised(j_str(doc, "m")))

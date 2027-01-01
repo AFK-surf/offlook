@@ -15,8 +15,10 @@ ver="${ver:-0.1.0}"
 app="$root/out/build/Offlook.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$root/out/Release/Offlook" "$app/Contents/MacOS/Offlook"
-chmod 755 "$app/Contents/MacOS/Offlook"
+cp "$root/out/Release/Offlook" "$app/Contents/MacOS/OfflookDesktop"
+# The default macOS volume cannot distinguish Offlook from offlook.
+"$PIONC" build --release cmd/offlook_cli -o "$app/Contents/MacOS/offlook"
+chmod 755 "$app/Contents/MacOS/OfflookDesktop" "$app/Contents/MacOS/offlook"
 
 python3 "$root/scripts/generate-app-icon.py" --icns "$app/Contents/Resources/AppIcon.icns"
 if [ ! -s "$app/Contents/Resources/AppIcon.icns" ]; then
@@ -31,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>Offlook</string>
-  <key>CFBundleExecutable</key><string>Offlook</string>
+  <key>CFBundleExecutable</key><string>OfflookDesktop</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>surf.afk.offlook</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

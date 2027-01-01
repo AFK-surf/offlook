@@ -83,6 +83,7 @@ test "desktop_audit light and dark native gates + laid==0 + idle_2s==0" {
 test "0-account onboarding renders cleanly and auto-transitions to two-pane UI when account arrives" {
   let empty_snap = mail_core::MailboxSnapshot::{
     accounts: [],
+    pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
     search_text: "",
@@ -756,6 +757,7 @@ test "Removing last account after Connected resets onboarding back to PickProvid
   // Host removes the last account -> empty accounts snapshot arrives
   let empty_snap = mail_core::MailboxSnapshot::{
     accounts: [],
+    pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
     search_text: "",
@@ -1193,4 +1195,59 @@ test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-
   desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-manage-accounts-icons-idle")
   assert_steady_laid_zero(t, "manage-accounts")
   t.dispose()
+}
+
+test "agent review card, send intent and setup dialog pass desktop audit"{
+  let base=MailUiState::demo().snapshot.untracked()
+  let cmds:Array[mail_core::AppCommand]=[]
+  let tid=base.threads[0].thread_id
+  let draft=mail_core::DraftPayload::{draft_id:"agent-1",account_id:base.threads[0].account_id,to:[mail_core::Address::new("Kai","kai@example.com")],cc:[],subject:"Contract",body_text:"Thanks!",in_reply_to:None,references:[],ical_reply:None}
+  let a=mail_core::AgentDraft::{thread_id:tid,actor:"Claude",draft}
+  let snap=mail_core::MailboxSnapshot::{..base,selected_thread_id:Some(tid),active_messages:[],pending_drafts:[a]}
+  let state=MailUiState::new(snapshot=signals::signal(snap),on_command=fn(c){cmds.push(c)})
+  let t=ui::Tester::tree(fn(root){MailAppView(root,state,body_slot=demo_body_slot())},w=1280.0,h=800.0,words_over_held=false)
+  step_frames(t)
+  desktop_audit::walk_on(t,20)
+  assert_contains_text(t,"1 封草稿等你确认")
+  assert_contains_text(t,"Claude 起草")
+  assert_contains_text(t,"kai@example.com")
+  desktop_audit::assert_desktop_native(t,label="offlook-agent-review")
+  t.tap_text("查看")
+  step_frames(t)
+  assert(cmds.contains(.ReviewAgentDraft("agent-1")))
+  assert(state.review_request.untracked() == "")
+  let f=match state.agent_fields.get("agent-1"){Some(x)=>x None=>panic("missing editor")}
+  assert(f.text()=="Thanks!")
+  f.set("edited")
+  state.apply_event(.SnapshotUpdated(snap))
+  step_frames(t)
+  assert(f.text()=="edited")
+  f.focus()
+  step_frames(t)
+  t.key(ui::key_code_enter,mods=ui::mod_cmd)
+  step_frames(t)
+  assert(cmds.contains(.ConfirmAgentDraft("agent-1","edited")))
+  t.tap_text("丢弃")
+  step_frames(t)
+  assert(cmds.contains(.DiscardAgentDraft("agent-1")))
+  state.apply_event(.SnapshotUpdated(base))
+  step_frames(t)
+  assert_not_contains_text(t,"封草稿等你确认")
+  show_agent_dialog(state)
+  step_frames(t)
+  desktop_audit::walk_on(t,20)
+  assert_contains_text(t,"接入 Agent")
+  desktop_audit::assert_desktop_native(t,label="offlook-agent-dialog")
+  t.tap_text("Codex")
+  step_frames(t)
+  t.tap_text("复制")
+  step_frames(t)
+  assert(t.clipboard().contains("codex mcp add offlook"))
+  t.dispose()
+}
+
+test "Windows setup command quotes paths for cmd and PowerShell" {
+  let path = "C:\\Program Files\\Offlook\\offlook-cli.exe"
+  assert(agent_command(path, 1) == "codex mcp add offlook -- \"" + path + "\" mcp --actor Codex")
+  assert(agent_command("C:\\a\"b.exe", 0).contains("\"C:\\a\\\"b.exe\""))
 }

@@ -64,6 +64,7 @@ pub fn mount_overlays(root : view::View, state : MailUiState) -> Unit {
     },
     at_start=false,
   )
+  let _=desktop_ui::Dialog(root,host=state.agent_dialog)
   let _ = desktop_ui::Dialog(root, host=state.manage_dialog)
   let _ = desktop_ui::AlertDialog(root, host=state.confirm_remove_dialog)
   let _ = desktop_ui::Sonner(root, host=state.notices, position=desktop_ui::SonnerPosition::BottomStart)

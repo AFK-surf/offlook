@@ -1,0 +1,16 @@
+[package]
+name = "offlook_cli"
+version = "0.2.0"
+license = "MIT"
+
+[dependencies]
+json = { std = true }
+os = { std = true }
+fs = { std = true }
+mail_core = { workspace = true }
+mail_html = { workspace = true }
+mail_store = { workspace = true }
+fs_ops = { workspace = true }
+
+[native]
+allow_deps = ["fs_ops", "sqlite"]

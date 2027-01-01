@@ -31,28 +31,7 @@ fn has_demo_flag(args : Array[String]) -> Bool {
 
 ///| Resolves the platform-appropriate Offlook data directory (overridable via `OFFLOOK_DATA_DIR`).
 pub fn resolve_data_dir() -> String {
-  let override_dir = hostapi::env("OFFLOOK_DATA_DIR").trim()
-  if override_dir != "" {
-    return override_dir
-  }
-  let os_kind = os::os_name()
-  if os_kind == "macos" {
-    let home = hostapi::env("HOME").trim()
-    if home != "" {
-      return strs::trim_suffix(home, "/") + "/Library/Application Support/Offlook"
-    }
-  } else if os_kind == "windows" {
-    let local_app = hostapi::env("LOCALAPPDATA").trim()
-    if local_app != "" {
-      return strs::trim_suffix(local_app, "\\") + "\\Offlook"
-    }
-  } else {
-    let home = hostapi::env("HOME").trim()
-    if home != "" {
-      return strs::trim_suffix(home, "/") + "/.local/share/offlook"
-    }
-  }
-  ".offlook-data"
+  mail_core::data_dir(os::os_name(),hostapi::env)
 }
 
 ///| Resolves the platform-appropriate Downloads directory (overridable via `OFFLOOK_DOWNLOADS_DIR`).
@@ -198,6 +177,7 @@ pub fn main(world : World) -> Int {
     return 0
   }
 
+  let cli_path=companion_path(os::current_exe(world).unwrap_or(""),os::os_name()=="windows")
   let data_dir = resolve_data_dir()
   let downloads_dir = resolve_downloads_dir()
   let kr_dir = hostapi::env("OFFLOOK_KEYRING_DIR").trim()
@@ -238,6 +218,7 @@ pub fn main(world : World) -> Int {
     }
     // Local-first startup: emit initial SQLite snapshot immediately before any network sync (P1-7).
     let init_now = clock_now_ms(bg_world)
+    backend.poll_external(init_now,fn(ev){ctx.emit(.Event(encode_event(ev)))})
     let init_snap = backend.snapshot(init_now)
     ctx.emit(.Event(encode_event(.SnapshotUpdated(init_snap))))
     flush_worker_notices(notice_bridge, last_badge, fn(r) { ctx.emit(r) })
@@ -409,6 +390,7 @@ pub fn main(world : World) -> Int {
       },
       callbacks=cbs,
     )
+    state.cli_path.v=cli_path
     state_ref.v = Some(state)
 
     // Bind worker responses to render thread.
@@ -531,4 +513,10 @@ pub fn main(world : World) -> Int {
     mail_ui::mail_app_with_state(root, state, body_slot=body_slot)
   })
   0
+}
+
+fn companion_path(exe:String,windows:Bool)->String{
+ let mut i=exe.length()
+ while i>0 && exe.code_unit_at(i-1)!=47 && exe.code_unit_at(i-1)!=92{i=i-1}
+ exe.slice(0,i)+if windows{"offlook-cli.exe"}else{"offlook"}
 }

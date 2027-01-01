@@ -1,0 +1,95 @@
+import "mail_core"
+import "mail_proto"
+import "mail_store"
+import "proc"
+import "sqlite"
+
+test "external WAL mark, undo, draft review, signed cancel and unsigned or modified send rejection" (w:World){
+ let dir=e2e_temp_dir("agent")
+ let creds=mail_proto::CredentialStore::memory()
+ let b=match AppBackend::open(dir,creds,NoticeSink::new(),mail_proto::TlsOptions::for_loopback_test()){
+  Ok(x)=>x Err(e)=>panic(e)
+ }
+ let db=match sqlite::Db::open(dir+"/offlook.db"){Ok(x)=>x Err(e)=>panic(e.message)}
+ let seed="INSERT INTO accounts(id,display_name,email,provider,status_kind,updated_at_ms) VALUES('a','Work','lin@example.com','gmail','idle',0);"+
+ "INSERT INTO messages(account_id,id,thread_id,folder,message_id,references_json,from_name,from_email,to_json,cc_json,subject,body_text,sent_at_ms,unread,starred,attachments_json,updated_at_ms) VALUES('a','m','t','inbox','<m@example.com>','[]','Kai','kai@example.com','[]','[]','Hi','Hey',1,1,0,'[]',1);"
+ assert(db.exec(seed) is Ok(_))
+ let events:Array[mail_core::AppEvent]=[]
+ let emit=fn(e:mail_core::AppEvent){events.push(e)}
+ let now=clock_now_ms(w)
+ b.tick(now,emit)
+ assert(b.store.timestamp("app_heartbeat_ms")==now)
+ assert(b.snapshot(now).threads[0].unread_count==1)
+ let client=match mail_store::MailStore::open(dir+"/offlook.db",external=true){Ok(x)=>x Err(e)=>panic(e.message())}
+ let binary=env_get(w,"OFFLOOK_TEST_CLI").unwrap_or("")
+ let cli=fn(args:Array[String]){
+  let argv=[binary,"--data-dir",dir,"--actor","Claude"]
+  for s in args{argv.push(s)}
+  match proc::output(w,argv,proc::spawn_options(),proc::output_options()){
+   Ok(out)=>assert(out.status.success(),out.stderr.to_string())
+   Err(_)=>panic("failed to launch companion CLI")
+  }
+ }
+ if binary!=""{cli(["mark","--read","t"])}else{assert(client.mark_external(["t"],"read","Claude",now) is Ok(_))}
+ b.tick(now+1000L,emit)
+ let snap=match events[0]{.SnapshotUpdated(s)=>s _=>panic("missing external refresh")}
+ assert(snap.threads[0].unread_count==0)
+ assert(snap.pending_undo_label==Some("Claude 将 1 封标为已读"))
+ b.handle_command(.TriggerUndo(snap.pending_undo_id),now+1100L,emit)
+ assert(b.store.list_due_pending_actions(now+10000L)==Ok([]))
+ assert(b.snapshot(now).threads[0].unread_count==1)
+ let draft=mail_core::DraftPayload::{account_id:"a",draft_id:"",to:[mail_core::Address::new("","kai@example.com")],cc:[],subject:"Re: Hi",body_text:"test",in_reply_to:Some("<m@example.com>"),references:["<m@example.com>"],ical_reply:None}
+ if binary!=""{cli(["draft","--reply","t","--body","test"])}else{assert(client.create_agent_draft("t","Claude",draft,now) is Ok(_))}
+ // A later mark overwrites external_event, but the new draft must still be announced.
+ if binary != "" {
+   cli(["mark", "--star", "t"])
+ } else {
+   assert(client.mark_external(["t"], "star", "Claude", now) is Ok(_))
+ }
+ b.tick(now+2000L,emit)
+ assert(events[events.length() - 1] == .DraftReady("Claude 起草了 1 封草稿"))
+ let ready=events[events.length()-2]
+ assert(decode_event(encode_event(ready))==Some(ready))
+ let a=match ready{.SnapshotUpdated(s)=>s.pending_drafts[0] _=>panic("missing pending draft")}
+ let id=a.draft.draft_id
+ let mark = match ready { .SnapshotUpdated(s) => s.pending_undo_id _ => None }
+ assert(mark is Some(_))
+ b.handle_command(.TriggerUndo(mark), now + 2001L, emit)
+ for origin in [mail_core::FolderKind::Archive, mail_core::FolderKind::Sent] {
+   b.handle_command(.SelectFolder(origin), now + 2010L, emit)
+   assert(b.snapshot(now).threads.is_empty())
+   b.handle_command(.ReviewAgentDraft(id), now + 2020L, emit)
+   let review = match events[events.length() - 1] {
+     .SnapshotUpdated(s) => s
+     _ => panic("missing review snapshot")
+   }
+   assert(review.active_folder == .Inbox)
+   assert(review.selected_thread_id == Some("t") && review.active_account_id == Some("a"))
+   // The top bar enables its five actions only for a selection present in threads.
+   assert(review.threads.length() == 1 && Some(review.threads[0].thread_id) == review.selected_thread_id)
+ }
+ assert(b.store.list_outbox()==Ok([]))
+ let confirm=mail_core::AppCommand::ConfirmAgentDraft(id,"edited")
+ assert(decode_command(encode_command(confirm))==Some(confirm))
+ b.handle_command(confirm,now+2200L,emit)
+ let queued=b.snapshot(now+2300L)
+ assert(queued.pending_drafts.is_empty())
+ assert(b.store.list_outbox().unwrap_or([])[0].draft.body_text=="edited")
+ b.handle_command(.TriggerUndo(queued.pending_undo_id),now+2400L,emit)
+ assert(b.snapshot(now).pending_drafts[0].draft.body_text=="edited")
+ b.handle_command(confirm,now+2500L,emit)
+ assert(db.exec("UPDATE outbox SET draft_json=replace(draft_json,'edited','tampered') WHERE state='pending';"+
+ "INSERT INTO outbox(id,account_id,draft_id,draft_json,send_after_ms,state,created_at_ms) SELECT 'unsigned',account_id,'forged',draft_json,send_after_ms,'pending',created_at_ms FROM outbox WHERE state='pending';"+
+ "INSERT INTO outbox(id,account_id,draft_id,draft_json,send_after_ms,state,created_at_ms) VALUES('invalid','a','invalid','bad-json',1,'pending',0)") is Ok(_))
+ b.tick(now+8000L,emit)
+ let q=match db.prepare("SELECT count(*) FROM outbox WHERE state='rejected_untrusted'"){Ok(s)=>s Err(e)=>panic(e.message)}
+ assert(q.step() is Ok(.Row))
+ assert(q.column_int64(0).unwrap_or(-1L)==3L)
+ let _=q.finalize()
+ b.handle_command(.DiscardAgentDraft(id),now+8001L,emit)
+ assert(b.snapshot(now).pending_drafts.is_empty())
+ let _=db.close()
+ let _=client.close()
+ b.close()
+ e2e_cleanup(dir)
+}

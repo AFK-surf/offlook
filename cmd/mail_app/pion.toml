@@ -4,6 +4,7 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
+proc = { std = true }
 json = { std = true }
 rand = { std = true }
 os = { std = true }

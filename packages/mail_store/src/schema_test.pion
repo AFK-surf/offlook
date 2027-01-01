@@ -92,3 +92,18 @@ test "file-backed MailStore enables WAL journal mode" {
   let _ = store.close()
   cleanup_temp_dir(dir)
 }
+
+test "legacy v1 and v2 upgrade to v3 once, preserving users and unsigned queue rows"{
+  for v in [1L,2L]{
+    let db=match sqlite::Db::open_in_memory(){Ok(d)=>d Err(e)=>panic(e.message)}
+    assert(schema_version(db)==Ok(0L))
+    assert(apply_migration_v1(db,0L)==Ok(()))
+    if v==2L {assert(apply_migration_v2(db,0L)==Ok(()))}
+    assert(schema_version(db)==Ok(v))
+    assert(db.exec("INSERT INTO undo_log(action_kind,payload_json,created_at_ms,expires_at_ms) VALUES('read','{}',0,0); INSERT INTO outbox(id,account_id,draft_id,draft_json,send_after_ms,state,created_at_ms) VALUES('id','a','d','{}',1,'pending',0)") is Ok(_))
+    assert(migrate(db)==Ok(3L))
+    assert(migrate(db)==Ok(3L))
+    assert(query_text(db,"SELECT actor,auth_mac FROM undo_log,outbox",[],width=2)==Ok([["",""]]))
+    let _=db.close()
+  }
+}

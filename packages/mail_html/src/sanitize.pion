@@ -1746,3 +1746,30 @@ pub fn write_escaped_attr(sb : StringBuilder, s : String) -> Unit {
     sb.write_substring(s, chunk_start, n)
   }
 }
+
+/// Extract readable text only after the same sanitizer used for mail display.
+pub fn plain_text(raw:String)->String{
+  let clean=sanitize_html(raw,SanitizeOptions::{..SanitizeOptions::default(),collapse_quotes:false})
+  let doc=match html::Document::parse_with_options(clean.html,html::ParseOptions::{limits:html::Limits::{max_depth:512,max_nodes:200000,max_attributes:50000}}){
+    Ok(d)=>d Err(_)=>return ""
+  }
+  let stack=[find_body_or_root(doc.root())]
+  let out=StringBuilder::new()
+  while !stack.is_empty(){
+    let n=stack[stack.length()-1]
+    let _=stack.pop()
+    if n.is_text(){out.write_string(n.text().unwrap_or(""))}else{
+      if n.is_element(){
+        match n.tag_name(){
+          "br"|"p"|"div"|"li"|"tr"|"blockquote"=>out.write_string("\n")
+          _=>()
+        }
+      }
+      let kids=n.children()
+      let mut i=kids.length()
+      while i>0{i=i-1
+        stack.push(kids[i])}
+    }
+  }
+  out.to_string().trim()
+}
