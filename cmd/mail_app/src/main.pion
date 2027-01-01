@@ -284,7 +284,10 @@ pub fn main(world : World) -> Int {
           }
         }
         .Tick(t_ms) => backend.tick(t_ms, emit_ev)
-        .PeriodicSync(t_ms) => backend.sync_all(None, t_ms, emit_ev)
+        .PeriodicSync(t_ms) => {
+          backend.sync_all(None, t_ms, emit_ev)
+          reply(.SyncDone)
+        }
         .NoticeOpened(tid) => {
           let _ = backend.open_notification_thread(tid, now_ms, emit_ev)
         }
@@ -408,14 +411,13 @@ pub fn main(world : World) -> Int {
     let last_menu_json : signals::Ref[String] = signals::ref_new("")
     sync_tray_menu(is_mac, 0, has_updater, last_menu_json, hostapi::menu_setup)
 
-    let tray_actions = TrayMenuActions::{
+    let tray_rt = TrayMenuRuntime::new()
+    let send_sync = fn() -> Bool {
+      worker.send(.PeriodicSync(ui::wall_ms().to_int64()))
+    }
+    let tray_host = TrayMenuHost::{
       show_window: fn() { hostapi::window_show() },
-      has_accounts: fn() { state.snapshot.untracked().accounts.length() > 0 },
-      open_compose: fn() { state.open_compose() },
-      open_add_account: fn() { state.open_add_account() },
-      trigger_sync: fn() {
-        let _ = worker.send(.PeriodicSync(ui::wall_ms().to_int64()))
-      },
+      send_sync,
       check_updates: fn() {
         match state.on_update.v {
           Some(act) => act(.Check)
@@ -424,8 +426,22 @@ pub fn main(world : World) -> Int {
       },
     }
     ui::on_message(hostapi::system_channel, fn(raw : String, _bytes : Option[Bytes]) -> Unit {
-      let _ = handle_system_message(raw, has_updater, tray_actions)
+      let _ = handle_system_message(raw, has_updater, state, tray_rt, tray_host)
     })
+    if is_mac {
+      ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+        handle_macos_window_key(
+          is_mac,
+          code,
+          mods,
+          ui::window_key_is_repeat(),
+          has_updater,
+          state,
+          tray_rt,
+          tray_host,
+        )
+      })
+    }
 
     // Bind worker responses to render thread.
     let marked_ready = signals::ref_new(false)
@@ -435,6 +451,9 @@ pub fn main(world : World) -> Int {
         match decode_event(raw) {
           Some(ev) => {
             state.apply_event(ev)
+            if ev is .SnapshotUpdated(_) {
+              on_tray_snapshot_updated(state, tray_rt)
+            }
             mark_ready_after_snapshot(ev, marked_ready)
           }
           None => ()
@@ -478,6 +497,7 @@ pub fn main(world : World) -> Int {
           host_set_badge(n)
           sync_tray_menu(is_mac, n, has_updater, last_menu_json, hostapi::menu_setup)
         }
+        .SyncDone => on_sync_finished(tray_rt)
       }
     })
 
@@ -509,10 +529,11 @@ pub fn main(world : World) -> Int {
       }
     })
 
-    // 60-second background incremental sync timer.
+    // 60-second background incremental sync timer (coalesced with manual sync).
     schedule_repeating(root, 60000.0, fn() -> Unit {
-      let now = ui::wall_ms().to_int64()
-      let _ = worker.send(.PeriodicSync(now))
+      if tray_rt.has_initial_snapshot.v && !state.snapshot.untracked().accounts.is_empty() {
+        let _ = request_coalesced_sync(tray_rt, send_sync)
+      }
     })
 
     let body_slot = offlook_html_body_slot(

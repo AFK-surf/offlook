@@ -1,9 +1,12 @@
 ///| Native system tray menu (Windows/Linux) and macOS top menu bar builder,
-///| deduplicated `hostapi::menu_setup` sync, and `hostapi::system_channel` action routing.
+///| deduplicated `hostapi::menu_setup` sync, macOS window shortcut dispatch,
+///| and `hostapi::system_channel` action routing.
 
 import "hostapi"
 import "json"
+import "mail_ui"
 import "signals"
+import "ui"
 
 fn menu_sep() -> json::JsonValue {
   json::JsonValue::JObj([json::field("separator", json::JsonValue::JBool(true))])
@@ -37,9 +40,10 @@ fn tray_tooltip(unread : Int) -> String {
 }
 
 ///| Builds the `hostapi::menu_setup` JSON array.
-///| On macOS (`is_mac == true`), prepends native top menu bar groups (`Offlook`, `文件`, `编辑`, `窗口`).
-///| Always appends the `"role": "tray"` menu last for Windows/Linux native tray (omitting `"macos": true`,
-///| `"left": "event"`, and `"right": "event"` to keep native left-click restore and right-click menu).
+///| - macOS (`is_mac == true`): returns only the 4 native top menu bar groups (`Offlook`, `文件`, `编辑`, `窗口`)
+///|   without a `"role": "tray"` entry, so unread badge updates never trigger a full `NSApp.mainMenu` rebuild.
+///| - Windows / Linux (`is_mac == false`): returns only the `"role": "tray"` menu with unread tooltip and native
+///|   left-click restore / right-click popup behavior (omitting `"macos": true`, `"left"`, and `"right"`).
 pub fn build_menus_json(is_mac : Bool, unread : Int, has_updater : Bool) -> String {
   let menus : Array[json::JsonValue] = []
   if is_mac {
@@ -102,6 +106,7 @@ pub fn build_menus_json(is_mac : Bool, unread : Int, has_updater : Bool) -> Stri
         json::field("items", json::JsonValue::JArr(window_items)),
       ]),
     )
+    return json::stringify(json::JsonValue::JArr(menus))
   }
 
   let tray_items : Array[json::JsonValue] = [
@@ -143,40 +148,121 @@ pub fn sync_tray_menu(
   apply(next)
 }
 
-///| Injectable callbacks for tray/menu-bar actions so routing is unit-testable without a host window.
-pub struct TrayMenuActions {
+///| Host-side effects injected into tray/menu-bar routing so all paths stay unit-testable.
+pub struct TrayMenuHost {
   pub show_window : () -> Unit
-  pub has_accounts : () -> Bool
-  pub open_compose : () -> Unit
-  pub open_add_account : () -> Unit
-  pub trigger_sync : () -> Unit
+  pub send_sync : () -> Bool
   pub check_updates : () -> Unit
 }
 
-///| Dispatches a single menu action identifier from `hostapi::SystemSaid::Menu(action)`.
+///| Render-thread coordination state for cold-start snapshot gating and sync coalescing.
+pub struct TrayMenuRuntime {
+  pub has_initial_snapshot : signals::Ref[Bool]
+  pub pending_compose : signals::Ref[Bool]
+  pub sync_in_flight : signals::Ref[Bool]
+}
+
+pub fn TrayMenuRuntime::new() -> TrayMenuRuntime {
+  TrayMenuRuntime::{
+    has_initial_snapshot: signals::ref_new(false),
+    pending_compose: signals::ref_new(false),
+    sync_in_flight: signals::ref_new(false),
+  }
+}
+
+fn close_transient_overlays(state : mail_ui::MailUiState) -> Unit {
+  if state.settings_menu_open.untracked() {
+    state.settings_menu_open.set(false)
+  }
+  if state.compose_from_menu_open.untracked() {
+    state.compose_from_menu_open.set(false)
+  }
+  if state.sidebar_drawer_open.untracked() {
+    state.sidebar_drawer_open.set(false)
+  }
+}
+
+fn open_compose_or_add_account(state : mail_ui::MailUiState) -> Unit {
+  if state.has_modal_open() {
+    return
+  }
+  close_transient_overlays(state)
+  if state.snapshot.untracked().accounts.length() > 0 {
+    state.open_compose()
+  } else {
+    state.open_add_account()
+  }
+}
+
+///| Coalesces manual and periodic sync requests so slow networks never pile up in the worker queue.
+pub fn request_coalesced_sync(rt : TrayMenuRuntime, send_sync : () -> Bool) -> Bool {
+  if rt.sync_in_flight.v {
+    return false
+  }
+  rt.sync_in_flight.v = true
+  if !send_sync() {
+    rt.sync_in_flight.v = false
+    return false
+  }
+  true
+}
+
+///| Releases the in-flight sync guard once the background worker finishes `sync_all`.
+pub fn on_sync_finished(rt : TrayMenuRuntime) -> Unit {
+  rt.sync_in_flight.v = false
+}
+
+///| Marks initial snapshot readiness and flushes any deferred cold-start `tray.compose` intent.
+pub fn on_tray_snapshot_updated(state : mail_ui::MailUiState, rt : TrayMenuRuntime) -> Unit {
+  if !rt.has_initial_snapshot.v {
+    rt.has_initial_snapshot.v = true
+  }
+  if rt.pending_compose.v {
+    rt.pending_compose.v = false
+    open_compose_or_add_account(state)
+  }
+}
+
+///| Dispatches a single menu action identifier from `hostapi::SystemSaid::Menu(action)` or macOS key handler.
 pub fn dispatch_tray_menu_action(
   action : String,
   has_updater : Bool,
-  actions : TrayMenuActions,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
 ) -> Bool {
   match action {
     "tray.compose" => {
-      (actions.show_window)()
-      if (actions.has_accounts)() {
-        (actions.open_compose)()
-      } else {
-        (actions.open_add_account)()
+      (host.show_window)()
+      if state.has_modal_open() {
+        return true
       }
+      if !rt.has_initial_snapshot.v {
+        rt.pending_compose.v = true
+        return true
+      }
+      open_compose_or_add_account(state)
       true
     }
     "tray.sync" => {
-      (actions.trigger_sync)()
+      if !rt.has_initial_snapshot.v {
+        return true
+      }
+      if state.snapshot.untracked().accounts.is_empty() {
+        (host.show_window)()
+        if !state.has_modal_open() {
+          close_transient_overlays(state)
+          state.open_add_account()
+        }
+        return true
+      }
+      let _ = request_coalesced_sync(rt, host.send_sync)
       true
     }
     "tray.check_updates" =>
     if has_updater {
-      (actions.show_window)()
-      (actions.check_updates)()
+      (host.show_window)()
+      (host.check_updates)()
       true
     } else {
       false
@@ -185,17 +271,56 @@ pub fn dispatch_tray_menu_action(
   }
 }
 
+///| Matches macOS menu bar shortcuts (`⌘N` -> `tray.compose`, `⇧⌘R` -> `tray.sync`).
+///| Requires exact modifiers (no extra Ctrl/Alt/Shift), ignores auto-repeat, and is inactive off macOS.
+pub fn macos_menu_shortcut_action(
+  is_mac : Bool,
+  code : Int,
+  mods : Int,
+  is_repeat : Bool,
+) -> Option[String] {
+  if !is_mac || is_repeat {
+    return None
+  }
+  if mods == ui::mod_cmd && code == ui::key_of_char('n') {
+    return Some("tray.compose")
+  }
+  if mods == (ui::mod_cmd | ui::mod_shift_key) && code == ui::key_of_char('r') {
+    return Some("tray.sync")
+  }
+  None
+}
+
+///| Window-level macOS shortcut handler sharing `dispatch_tray_menu_action` and modal guards.
+pub fn handle_macos_window_key(
+  is_mac : Bool,
+  code : Int,
+  mods : Int,
+  is_repeat : Bool,
+  has_updater : Bool,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
+) -> Bool {
+  match macos_menu_shortcut_action(is_mac, code, mods, is_repeat) {
+    Some(action) => dispatch_tray_menu_action(action, has_updater, state, rt, host)
+    None => false
+  }
+}
+
 ///| Parses a `hostapi::system_channel` JSON payload via `hostapi::system_said` and routes any menu actions.
 pub fn handle_system_message(
   raw_json : String,
   has_updater : Bool,
-  actions : TrayMenuActions,
+  state : mail_ui::MailUiState,
+  rt : TrayMenuRuntime,
+  host : TrayMenuHost,
 ) -> Int {
   let mut handled = 0
   for said in hostapi::system_said(raw_json) {
     match said {
       .Menu(action) =>
-      if dispatch_tray_menu_action(action, has_updater, actions) {
+      if dispatch_tray_menu_action(action, has_updater, state, rt, host) {
         handled = handled + 1
       }
       _ => ()
