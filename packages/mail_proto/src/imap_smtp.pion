@@ -965,6 +965,209 @@ pub fn ImapSmtpProvider::set_read(
   res
 }
 
+fn sort_dedup_uids(uids : Array[Int64]) -> Array[Int64] {
+  let sorted : Array[Int64] = []
+  for u in uids {
+    sorted.push(u)
+  }
+  let n = sorted.length()
+  let mut i = 1
+  while i < n {
+    let key = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && sorted[j] > key {
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    }
+    sorted[j + 1] = key
+    i = i + 1
+  }
+  let dedup : Array[Int64] = []
+  for u in sorted {
+    if dedup.is_empty() || dedup[dedup.length() - 1] != u {
+      dedup.push(u)
+    }
+  }
+  dedup
+}
+
+///| Formats sorted unique UIDs into compact RFC 3501 sequence-set chunks (each <= `max_len` bytes).
+fn chunk_imap_uid_sets(sorted_uids : Array[Int64], max_len : Int) -> Array[String] {
+  if sorted_uids.is_empty() {
+    return []
+  }
+  let ranges : Array[String] = []
+  let mut start = sorted_uids[0]
+  let mut prev = sorted_uids[0]
+  let mut i = 1
+  while i < sorted_uids.length() {
+    let cur = sorted_uids[i]
+    if cur == prev + 1L {
+      prev = cur
+    } else {
+      if start == prev {
+        ranges.push(start.to_string())
+      } else {
+        ranges.push(start.to_string() + ":" + prev.to_string())
+      }
+      start = cur
+      prev = cur
+    }
+    i = i + 1
+  }
+  if start == prev {
+    ranges.push(start.to_string())
+  } else {
+    ranges.push(start.to_string() + ":" + prev.to_string())
+  }
+  let chunks : Array[String] = []
+  let mut cur_chunk = ""
+  for r in ranges {
+    if cur_chunk == "" {
+      cur_chunk = r
+    } else if cur_chunk.length() + 1 + r.length() <= max_len {
+      cur_chunk = cur_chunk + "," + r
+    } else {
+      chunks.push(cur_chunk)
+      cur_chunk = r
+    }
+  }
+  if cur_chunk != "" {
+    chunks.push(cur_chunk)
+  }
+  chunks
+}
+
+///| Batch-updates the `\Seen` flag on IMAP messages via coalesced `UID STORE <uid_set>` commands.
+///| - Skips non-IMAP local IDs (e.g. `sent-*` / local drafts) instead of failing the entire batch.
+///| - Groups valid IDs by `UIDVALIDITY`, executes chunks matching the mailbox's current
+///|   `UIDVALIDITY`, and reports stale `UIDVALIDITY` IDs as permanent failures without blocking
+///|   valid IDs.
+pub fn ImapSmtpProvider::mark_read_batch_detailed(
+  self : ImapSmtpProvider,
+  ids : Array[String],
+  read : Bool,
+) -> BatchReadOutcome {
+  let transient_failed_ids : Array[String] = []
+  let permanent_failed : Array[(String, ProtoError)] = []
+  let mut first_transient_error : Option[ProtoError] = None
+  if ids.is_empty() {
+    return BatchReadOutcome::ok()
+  }
+  let groups : Map[Int64, Array[(Int64, String)]] = Map::new()
+  for raw_id in ids {
+    match parse_imap_message_id(raw_id) {
+      Ok((uv, uid)) =>
+      match groups.get(uv) {
+        Some(xs) => xs.push((uid, raw_id))
+        None => groups.set(uv, [(uid, raw_id)])
+      }
+      // Non-remote local IDs (e.g. locally-written sent-* IDs) are skipped cleanly.
+      Err(_) => ()
+    }
+  }
+  if groups.is_empty() {
+    return BatchReadOutcome::ok()
+  }
+  let sess = match imap_connect_and_select(self.config) {
+    Ok(s) => s
+    Err(e) => {
+      let is_trans = match e {
+        ProtoError::Transport(_) => true
+        _ => false
+      }
+      for uv in groups.keys() {
+        match groups.get(uv) {
+          Some(pairs) => {
+            for p in pairs {
+              if is_trans {
+                transient_failed_ids.push(p.1)
+                if first_transient_error is None {
+                  first_transient_error = Some(e)
+                }
+              } else {
+                permanent_failed.push((p.1, e))
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      return BatchReadOutcome::{ transient_failed_ids, permanent_failed, first_transient_error }
+    }
+  }
+  let op = if read { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" }
+  for uv in groups.keys() {
+    let pairs = match groups.get(uv) {
+      Some(xs) => xs
+      None => continue
+    }
+    match ImapSmtpProvider::imap_verify_uidvalidity(sess, uv) {
+      Err(e) => {
+        for p in pairs {
+          permanent_failed.push((p.1, e))
+        }
+        continue
+      }
+      Ok(_) => ()
+    }
+    let uids : Array[Int64] = []
+    for p in pairs {
+      uids.push(p.0)
+    }
+    let sorted_uids = sort_dedup_uids(uids)
+    let uid_sets = chunk_imap_uid_sets(sorted_uids, 400)
+    let mut group_err : Option[ProtoError] = None
+    for uid_set in uid_sets {
+      match sess.send_cmd("UID STORE " + uid_set + " " + op) {
+        Ok(_) => ()
+        Err(e) => {
+          group_err = Some(e)
+          break
+        }
+      }
+    }
+    match group_err {
+      None => ()
+      Some(e) => {
+        let is_trans = match e {
+          ProtoError::Transport(_) => true
+          _ => false
+        }
+        for p in pairs {
+          if is_trans {
+            transient_failed_ids.push(p.1)
+            if first_transient_error is None {
+              first_transient_error = Some(e)
+            }
+          } else {
+            permanent_failed.push((p.1, e))
+          }
+        }
+      }
+    }
+  }
+  sess.logout_and_close()
+  BatchReadOutcome::{ transient_failed_ids, permanent_failed, first_transient_error }
+}
+
+///| Batch-updates the `\Seen` flag on IMAP messages via coalesced `UID STORE <uid_set>` commands
+///| over a single connection (`read = true` adds `\Seen`, `false` removes `\Seen`).
+pub fn ImapSmtpProvider::mark_read_batch(
+  self : ImapSmtpProvider,
+  ids : Array[String],
+  read : Bool,
+) -> Result[Unit, ProtoError] {
+  let out = self.mark_read_batch_detailed(ids, read)
+  if !out.permanent_failed.is_empty() {
+    return Err(out.permanent_failed[0].1)
+  }
+  match out.first_transient_error {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
 ///| Updates the `\Flagged` flag on an IMAP message via `UID STORE` after verifying `UIDVALIDITY`.
 pub fn ImapSmtpProvider::set_starred(
   self : ImapSmtpProvider,

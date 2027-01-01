@@ -1,5 +1,5 @@
 test "reply skips own inbox or archived follow-ups and deduplicates addresses and references" {
-  let accounts = [Account::{id:"a", email:"Lin@example.com", display_name:"Work", provider:.Gmail,
+  let accounts = [Account::{id:"a", email:"Lin@example.com", display_name:"Work", local_label:"", provider:.Gmail,
     cursor:None, status:.Idle, muted:false}]
   let own = Address::new("Me", "LIN@example.com")
   let maya = Address::new("Maya", "maya@example.org")

@@ -109,8 +109,15 @@ pub fn MailStore::mark_external(self:MailStore,ids:Array[String],action:String,a
     let deadline=now+mail_core::undo_send_window_ms
     let uid=insert_undo_row(tx,single_account_or_empty(groups.keys()),kind,payload,now,deadline)?
     let _=query_text(tx,"UPDATE undo_log SET actor=? WHERE id=?",[actor,uid.to_string()])?
+    let pending_action = if action == "read" {
+      "mark_read"
+    } else if action == "unread" {
+      "mark_unread"
+    } else {
+      action
+    }
     for aid in groups.keys(){
-      let _=self.enqueue_pending_action(uid,aid,action,groups.get(aid).unwrap_or([]),deadline,now)?
+      let _=self.enqueue_pending_action(uid,aid,pending_action,groups.get(aid).unwrap_or([]),deadline,now)?
     }
     self.publish(actor,action,n,uid,ids[0])?
     Ok((uid,n))

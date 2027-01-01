@@ -292,6 +292,14 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
       json::field("tids", enc_strs(tids)),
       json::field("v", json::JsonValue::JBool(read)),
     ])
+    .MarkAllRead(folder, aid, search_text, watermark_ms) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("mark_all_read")),
+      json::field("f", json::JsonValue::JStr(folder_str(folder))),
+      json::field("id", enc_opt_str(aid)),
+      json::field("q", json::JsonValue::JStr(search_text)),
+      json::field("wm", json::JsonValue::JInt(watermark_ms)),
+    ])
     .SetStarred(tid, starred) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("set_starred")),
@@ -330,6 +338,12 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
       json::field("id", json::JsonValue::JStr(aid)),
       json::field("v", json::JsonValue::JBool(muted)),
     ])
+    .RenameAccount(aid, name) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("rename_account")),
+      json::field("id", json::JsonValue::JStr(aid)),
+      json::field("n", json::JsonValue::JStr(name)),
+    ])
   }
   json::stringify(obj)
 }
@@ -357,6 +371,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.TrashThreads(j_strs(doc, "tids")))
   } else if t == "set_read" {
     Some(.SetRead(j_strs(doc, "tids"), j_bool(doc, "v")))
+  } else if t == "mark_all_read" {
+    Some(.MarkAllRead(str_folder(j_str(doc, "f")), j_opt_str(doc, "id"), j_str(doc, "q"), j_i64(doc, "wm")))
   } else if t == "set_starred" {
     Some(.SetStarred(j_str(doc, "tid"), j_bool(doc, "v")))
   } else if t=="review_agent"{Some(.ReviewAgentDraft(j_str(doc,"id")))}else if t=="confirm_agent"{Some(.ConfirmAgentDraft(j_str(doc,"id"),j_str(doc,"body")))}
@@ -376,6 +392,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.RespondInvite(j_str(doc, "aid"), j_str(doc, "mid"), j_str(doc, "uid"), str_rsvp(j_str(doc, "st"))))
   } else if t == "set_muted" {
     Some(.SetAccountMuted(j_str(doc, "id"), j_bool(doc, "v")))
+  } else if t == "rename_account" {
+    Some(.RenameAccount(j_str(doc, "id"), j_str(doc, "n")))
   } else {
     None
   }
@@ -390,6 +408,7 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
       json::JsonValue::JObj([
         json::field("id", json::JsonValue::JStr(a.id)),
         json::field("display_name", json::JsonValue::JStr(a.display_name)),
+        json::field("local_label", json::JsonValue::JStr(a.local_label)),
         json::field("email", json::JsonValue::JStr(a.email)),
         json::field("provider", json::JsonValue::JStr(provider_str(a.provider))),
         json::field("status", enc_sync_status(a.status)),
@@ -478,6 +497,15 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
       ]),
     )
   }
+  let unread_acct_arr : Array[json::JsonValue] = []
+  for pair in s.unread_by_account {
+    unread_acct_arr.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(pair.0)),
+        json::field("n", json::JsonValue::JInt(pair.1.to_int64())),
+      ]),
+    )
+  }
   let undo_id_v = match s.pending_undo_id {
     Some(n) => json::JsonValue::JInt(n)
     None => json::JsonValue::JNull
@@ -494,6 +522,8 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     json::field("pending_undo_id", undo_id_v),
     json::field("pending_undo_label", enc_opt_str(s.pending_undo_label)),
     json::field("unread_by_folder", json::JsonValue::JArr(unread_arr)),
+    json::field("unread_by_account", json::JsonValue::JArr(unread_acct_arr)),
+    json::field("snapshot_watermark_ms", json::JsonValue::JInt(s.snapshot_watermark_ms)),
   ])
 }
 
@@ -511,6 +541,7 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
           accounts.push(mail_core::Account::{
             id: j_str(item, "id"),
             display_name: j_str(item, "display_name"),
+            local_label: j_str(item, "local_label"),
             email: j_str(item, "email"),
             provider: str_provider(j_str(item, "provider")),
             cursor: None,
@@ -642,6 +673,19 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     }
     None => ()
   }
+  let unread_by_account : Array[(String, Int)] = []
+  match json::obj_get(v, "unread_by_account") {
+    Some(x) =>
+    match json::as_arr(x) {
+      Some(xs) => {
+        for item in xs {
+          unread_by_account.push((j_str(item, "id"), j_i64(item, "n").to_int()))
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
   let pending_undo_id = match json::obj_get(v, "pending_undo_id") {
     Some(json::JsonValue::JInt(n)) => Some(n)
     _ => None
@@ -661,6 +705,8 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     pending_undo_id,
     pending_undo_label: j_opt_str(v, "pending_undo_label"),
     unread_by_folder,
+    unread_by_account,
+    snapshot_watermark_ms: j_i64(v, "snapshot_watermark_ms"),
   }
 }
 

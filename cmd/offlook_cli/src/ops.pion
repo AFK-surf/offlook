@@ -57,7 +57,7 @@ fn status(c:Context,_:json::JsonValue)->Result[json::JsonValue,mail_store::Store
   let accounts:Array[json::JsonValue]=[]
   for a in c.store.list_accounts()? {
     accounts.push(.JObj([
-      json::field("id",.JStr(a.id)),json::field("display_name",.JStr(a.display_name)),json::field("email",.JStr(a.email)),
+      json::field("id",.JStr(a.id)),json::field("display_name",.JStr(a.display_name)),json::field("local_label",.JStr(a.local_label)),json::field("email",.JStr(a.email)),
       json::field("provider",.JStr(mail_store::provider_to_str(a.provider))),json::field("unread_count",.JInt(c.store.unread_count(a.id)?)),json::field("last_sync_at_ms",.JInt(c.store.timestamp("sync:"+a.id)))
     ]))
   }
@@ -72,7 +72,7 @@ fn account_id(c:Context,s:String)->Result[String,mail_store::StoreError]{
   let mut id=""
   for a in c.store.list_accounts()? {
     if a.id==s{return Ok(a.id)}
-    if a.display_name==s || a.email==s{
+    if a.display_name==s || a.email==s || (a.local_label!="" && a.local_label==s){
       if id!="" {return Err(.InvalidInput("ambiguous account"))}
       id=a.id
     }

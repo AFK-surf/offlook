@@ -272,15 +272,19 @@ fn show_compose_modal(state : MailUiState) -> Unit {
           label=fn() { "选择发件账号" },
           host=state.compose_from_menu,
           entries=fn() {
+            let s = state.snapshot.get()
             let out : Array[desktop_ui::MenuEntry] = []
-            for a in state.snapshot.get().accounts {
+            for a in s.accounts {
               let aid = a.id
+              let prov = a.provider
+              let short = mail_core::account_short_name(s.accounts, aid)
               out.push(
                 desktop_ui::MenuEntry::radio(
-                  a.email,
+                  short,
                   chosen=fn() { state.compose_account_id.get() == aid },
                   on_choose=fn() { state.compose_account_id.set(aid) },
-                  note=provider_label(a.provider),
+                  lead=fn(at : view::View) -> Unit { provider_color_icon(at, prov, size=13.0) },
+                  detail=a.email,
                 ),
               )
             }
@@ -947,13 +951,85 @@ fn show_manage_accounts_modal(state : MailUiState) -> Unit {
 
               let _ = row.box(fn(info : view::View) -> Unit {
                 let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
-                let _ = desktop_ui::Label(
-                  info,
-                  text=fn() { acct_sig.get().email },
-                  style=desktop_tokens::TextStyle::Body,
-                  weight=desktop_tokens::w_medium,
-                  ink=desktop_ui::Ink::Primary,
-                  lines=desktop_ui::Lines::One,
+                info.pick(
+                  fn() { state.renaming_account_id.get() == Some(aid) },
+                  fn(name_slot : view::View, is_renaming : Bool) -> Unit {
+                    if is_renaming {
+                      let _ = name_slot.box(fn(edit_row : view::View) -> Unit {
+                        let _ = edit_row
+                        .row(view::Live::Is(true))
+                        .fills_across(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .gap(desktop_tokens::sp_6)
+                        let _ = edit_row.box(fn(inp_slot : view::View) -> Unit {
+                          let _ = inp_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = desktop_ui::Input(
+                            inp_slot,
+                            field=state.rename_account_field,
+                            placeholder=fn() { "短名称，如 工作 / 个人" },
+                            label=fn() { "账号名称" },
+                            size=desktop_tokens::FieldSize::S,
+                            on_submit=fn(_) { state.commit_rename_account() },
+                          )
+                        })
+                        let _ = desktop_ui::Button(
+                          edit_row,
+                          label=fn() { "保存" },
+                          kind=desktop_ui::ButtonKind::Ink,
+                          size=desktop_ui::ButtonSize::Xs,
+                          on_press=fn() { state.commit_rename_account() },
+                        )
+                        let _ = desktop_ui::Button(
+                          edit_row,
+                          label=fn() { "取消" },
+                          kind=desktop_ui::ButtonKind::Ghost,
+                          size=desktop_ui::ButtonSize::Xs,
+                          on_press=fn() { state.cancel_rename_account() },
+                        )
+                      })
+                    } else {
+                      let _ = name_slot.box(fn(title_line : view::View) -> Unit {
+                        let _ = title_line
+                        .row(view::Live::Is(true))
+                        .fills_across(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .gap(desktop_tokens::sp_6)
+                        let _ = desktop_ui::Label(
+                          title_line,
+                          text=fn() {
+                            let s = state.snapshot.get()
+                            mail_core::account_short_name(s.accounts, aid)
+                          },
+                          style=desktop_tokens::TextStyle::Body,
+                          weight=desktop_tokens::w_medium,
+                          ink=desktop_ui::Ink::Primary,
+                          lines=desktop_ui::Lines::NoCut,
+                        )
+                        let _ = title_line.box(fn(em_slot : view::View) -> Unit {
+                          let _ = em_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = desktop_ui::Label(
+                            em_slot,
+                            text=fn() { acct_sig.get().email },
+                            style=desktop_tokens::TextStyle::Footnote,
+                            ink=desktop_ui::Ink::Secondary,
+                            lines=desktop_ui::Lines::One,
+                          )
+                        })
+                        let _ = desktop_ui::Button(
+                          title_line,
+                          label=fn() { "改名" },
+                          kind=desktop_ui::ButtonKind::Ghost,
+                          size=desktop_ui::ButtonSize::Xs,
+                          on_press=fn() {
+                            let cur_name = mail_core::account_short_name(state.snapshot.untracked().accounts, aid)
+                            state.start_rename_account(aid, cur_name)
+                          },
+                        )
+                      })
+                    }
+                  },
+                  at_once=true,
+                  contents=true,
                 )
                 let _ = desktop_ui::Label(
                   info,

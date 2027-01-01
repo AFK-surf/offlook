@@ -797,6 +797,116 @@ pub fn GmailProvider::set_read(
   }
 }
 
+fn is_gmail_transient(e : ProtoError) -> Bool {
+  match e {
+    ProtoError::Transport(_) => true
+    ProtoError::Http(code, _) => code == 429 || code >= 500
+    _ => false
+  }
+}
+
+///| Batch-updates the `UNREAD` label via `POST /gmail/v1/users/me/messages/batchModify`
+///| in independent chunks of at most 1000 IDs, returning detailed transient vs permanent accounting.
+pub fn GmailProvider::mark_read_batch_detailed(
+  self : GmailProvider,
+  ids : Array[String],
+  read : Bool,
+) -> BatchReadOutcome {
+  let transient_failed_ids : Array[String] = []
+  let permanent_failed : Array[(String, ProtoError)] = []
+  let mut first_transient_error : Option[ProtoError] = None
+  if ids.is_empty() {
+    return BatchReadOutcome::ok()
+  }
+  let validated : Array[String] = []
+  for raw_id in ids {
+    match validate_gmail_remote_id(raw_id) {
+      Ok(safe_id) => validated.push(safe_id)
+      Err(e) => permanent_failed.push((raw_id, e))
+    }
+  }
+  let chunk_size = 1000
+  let mut offset = 0
+  while offset < validated.length() {
+    let end = if offset + chunk_size < validated.length() {
+      offset + chunk_size
+    } else {
+      validated.length()
+    }
+    let id_vals : Array[json::JsonValue] = []
+    let mut i = offset
+    while i < end {
+      id_vals.push(json::JsonValue::JStr(validated[i]))
+      i = i + 1
+    }
+    let fields : Array[json::JsonField] = [
+      json::field("ids", json::JsonValue::JArr(id_vals)),
+    ]
+    if read {
+      fields.push(
+        json::field(
+          "removeLabelIds",
+          json::JsonValue::JArr([json::JsonValue::JStr("UNREAD")]),
+        ),
+      )
+    } else {
+      fields.push(
+        json::field(
+          "addLabelIds",
+          json::JsonValue::JArr([json::JsonValue::JStr("UNREAD")]),
+        ),
+      )
+    }
+    let payload = json::stringify(json::JsonValue::JObj(fields))
+    let chunk_err : Option[ProtoError] = match
+    self.gmail_request("POST", "/gmail/v1/users/me/messages/batchModify", payload) {
+      Ok(resp) =>
+      if resp.status >= 200 && resp.status < 300 {
+        None
+      } else {
+        Some(ProtoError::Http(resp.status, resp.body.to_string()))
+      }
+      Err(e) => Some(e)
+    }
+    match chunk_err {
+      None => ()
+      Some(e) => {
+        let mut j = offset
+        while j < end {
+          if is_gmail_transient(e) {
+            transient_failed_ids.push(validated[j])
+            if first_transient_error is None {
+              first_transient_error = Some(e)
+            }
+          } else {
+            permanent_failed.push((validated[j], e))
+          }
+          j = j + 1
+        }
+      }
+    }
+    offset = end
+  }
+  BatchReadOutcome::{ transient_failed_ids, permanent_failed, first_transient_error }
+}
+
+///| Batch-updates the `UNREAD` label via `POST /gmail/v1/users/me/messages/batchModify`
+///| in chunks of at most 1000 IDs (`read = true` removes `UNREAD`, `false` adds `UNREAD`).
+pub fn GmailProvider::mark_read_batch(
+  self : GmailProvider,
+  ids : Array[String],
+  read : Bool,
+) -> Result[Unit, ProtoError] {
+  let out = self.mark_read_batch_detailed(ids, read)
+  if !out.permanent_failed.is_empty() {
+    return Err(out.permanent_failed[0].1)
+  }
+  match out.first_transient_error {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
 ///| Sets or clears the `STARRED` label on a Gmail message.
 pub fn GmailProvider::set_starred(
   self : GmailProvider,

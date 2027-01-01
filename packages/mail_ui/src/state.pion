@@ -150,6 +150,13 @@ pub struct MailUiState {
   pub compose_open_req : signals::Signal[Int]
   pub add_open_req : signals::Signal[Int]
   pub manage_open_req : signals::Signal[Int]
+  ///| Inline account rename state inside "管理账号" modal.
+  pub renaming_account_id : signals::Signal[Option[String]]
+  pub rename_account_field : ui::Field
+  ///| Optimistic in-flight read target `(target_is_read, seq)` per thread_id so rapid
+  ///| double-toggles alternate cleanly even if an unrelated earlier SnapshotUpdated arrives.
+  optimistic_read : Map[String, (Bool, Int)]
+  optimistic_read_seq : signals::Ref[Int]
 }
 
 ///| Default host wall-clock ms (no blocking IO, delegates to Invar's host clock).
@@ -274,6 +281,10 @@ fn make_state_core(
     compose_open_req: signals::signal(0),
     add_open_req: signals::signal(0),
     manage_open_req: signals::signal(0),
+    renaming_account_id: signals::signal(None),
+    rename_account_field: ui::Field::new(),
+    optimistic_read: Map::new(),
+    optimistic_read_seq: ui::ref_new(0),
   }
 }
 
@@ -322,10 +333,44 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         Some(uid) => self.attach_undo_id_to_latest_send(uid)
         None => ()
       }
-      for id in self.agent_fields.keys(){
-        let mut keep=false
-        for a in next.pending_drafts{if a.draft.draft_id==id{keep=true}}
-        if !keep{self.agent_fields.remove(id)}
+      for id in self.agent_fields.keys() {
+        let mut keep = false
+        for a in next.pending_drafts {
+          if a.draft.draft_id == id {
+            keep = true
+          }
+        }
+        if !keep {
+          self.agent_fields.remove(id)
+        }
+      }
+      // Only clear an optimistic_read entry once the snapshot actually confirms that target read
+      // state (or the thread left the view), so unrelated earlier SnapshotUpdated echoes never
+      // wipe an in-flight toggle.
+      let to_clear : Array[String] = []
+      for tid in self.optimistic_read.keys() {
+        match self.optimistic_read.get(tid) {
+          Some((target_read, _)) => {
+            let mut found = false
+            let mut confirmed = false
+            for t in next.threads {
+              if t.thread_id == tid {
+                found = true
+                if (t.unread_count == 0) == target_read {
+                  confirmed = true
+                }
+                break
+              }
+            }
+            if !found || confirmed {
+              to_clear.push(tid)
+            }
+          }
+          None => ()
+        }
+      }
+      for tid in to_clear {
+        self.optimistic_read.remove(tid)
       }
       self.snapshot.set(next)
       self.sync_undo_toast(next)
@@ -766,6 +811,59 @@ pub fn MailUiState::trash_selected(self : MailUiState) -> Unit {
   }
 }
 
+///| Toggles read/unread on a specific thread without changing current selection.
+///| Tracks optimistic target state so rapid double-toggles before worker echo never emit duplicates.
+pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unread : Bool) -> Unit {
+  let target_read = match self.optimistic_read.get(tid) {
+    Some((prev_read, _)) => !prev_read
+    None => is_unread
+  }
+  self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
+  self.optimistic_read.set(tid, (target_read, self.optimistic_read_seq.v))
+  self.emit(.SetRead([tid], target_read))
+}
+
+///| Marks all unread messages in the current visible view (`active_folder` x `active_account_id` x `search_text`)
+///| as read using the snapshot's watermark (never sender's `sent_at_ms`).
+///| Ignored when the search input has uncommitted typing (`search_field.text() != snap.search_text`).
+pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
+  let snap = self.snapshot.untracked()
+  if self.search_field.text() != snap.search_text {
+    return
+  }
+  if unread_in_view(snap) <= 0 {
+    return
+  }
+  let wm = if snap.snapshot_watermark_ms > 0L { snap.snapshot_watermark_ms } else { (self.now_ms)() }
+  self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
+}
+
+///| Begins lightweight inline rename for an account inside the Manage Accounts modal.
+pub fn MailUiState::start_rename_account(self : MailUiState, aid : String, current_name : String) -> Unit {
+  self.rename_account_field.set(current_name)
+  self.renaming_account_id.set(Some(aid))
+  self.rename_account_field.focus()
+}
+
+///| Commits the inline account rename via `AppCommand::RenameAccount`.
+pub fn MailUiState::commit_rename_account(self : MailUiState) -> Unit {
+  match self.renaming_account_id.untracked() {
+    Some(aid) => {
+      let next_name = self.rename_account_field.text().trim().to_string()
+      self.renaming_account_id.set(None)
+      self.rename_account_field.let_go()
+      self.emit(.RenameAccount(aid, next_name))
+    }
+    None => ()
+  }
+}
+
+///| Cancels inline account rename without emitting a command.
+pub fn MailUiState::cancel_rename_account(self : MailUiState) -> Unit {
+  self.renaming_account_id.set(None)
+  self.rename_account_field.let_go()
+}
+
 ///| Toggles read/unread on the currently selected thread.
 pub fn MailUiState::toggle_read_selected(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
@@ -778,7 +876,7 @@ pub fn MailUiState::toggle_read_selected(self : MailUiState) -> Unit {
           break
         }
       }
-      self.emit(.SetRead([tid], is_unread))
+      self.toggle_read_thread(tid, is_unread)
     }
     None => ()
   }

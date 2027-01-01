@@ -555,3 +555,213 @@ test "build_draft_mime ical_reply rejects CRLF header injection and RFC 2047 enc
   expect_test(raw.contains("text/calendar; charset=\"utf-8\"; method=REPLY"), "contains text/calendar REPLY part")
   expect_test(!raw.contains("Bcc:"), "no injected Bcc header")
 }
+
+fn serve_graph_batch_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  batch_ch : Channel[String],
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    match http::read_http_request(w, fd) {
+      Ok(req) => {
+        let resp = if req.method == "POST" && req.path == "/$batch" {
+          let _ = batch_ch.send(req.body)
+          let mut sub_resps : Array[json::JsonValue] = []
+          let mut mode = 0
+          match json::parse(req.body) {
+            Ok(doc) =>
+            match json::obj_get(doc, "requests") {
+              Some(rv) =>
+              match json::as_arr(rv) {
+                Some(items) => {
+                  for item in items {
+                    let id_s = match json::obj_get(item, "id") {
+                      Some(v) => json::as_str(v).unwrap_or("1")
+                      None => "1"
+                    }
+                    let url_s = match json::obj_get(item, "url") {
+                      Some(v) => json::as_str(v).unwrap_or("")
+                      None => ""
+                    }
+                    if url_s.contains("empty-resp") {
+                      mode = 1
+                    } else if url_s.contains("omit-id") {
+                      continue
+                    } else if url_s.contains("dup-id") {
+                      sub_resps.push(
+                        json::JsonValue::JObj([
+                          json::field("id", json::JsonValue::JStr(id_s)),
+                          json::field("status", json::JsonValue::JInt(500L)),
+                        ]),
+                      )
+                      sub_resps.push(
+                        json::JsonValue::JObj([
+                          json::field("id", json::JsonValue::JStr(id_s)),
+                          json::field("status", json::JsonValue::JInt(200L)),
+                        ]),
+                      )
+                    } else if url_s.contains("bad-status") {
+                      sub_resps.push(
+                        json::JsonValue::JObj([
+                          json::field("id", json::JsonValue::JStr(id_s)),
+                          json::field("status", json::JsonValue::JStr("ok")),
+                        ]),
+                      )
+                    } else {
+                      let st = if url_s.contains("fail-item") {
+                        500L
+                      } else if url_s.contains("perm-404") {
+                        404L
+                      } else {
+                        200L
+                      }
+                      sub_resps.push(
+                        json::JsonValue::JObj([
+                          json::field("id", json::JsonValue::JStr(id_s)),
+                          json::field("status", json::JsonValue::JInt(st)),
+                        ]),
+                      )
+                    }
+                  }
+                }
+                None => ()
+              }
+              None => ()
+            }
+            Err(_) => ()
+          }
+          if mode == 1 {
+            stub_http_json(200, "")
+          } else {
+            stub_http_json(
+              200,
+              json::stringify(
+                json::JsonValue::JObj([
+                  json::field("responses", json::JsonValue::JArr(sub_resps)),
+                ]),
+              ),
+            )
+          }
+        } else {
+          stub_http_json(404, "{\"error\":\"unknown\"}")
+        }
+        let _ = http::write_http_response_ka(w, fd, resp, false)
+      }
+      _ => ()
+    }
+    let _ = tcp_close(w, fd)
+  }
+  batch_ch.close()
+}
+
+test "microsoft graph mark_read_batch uses /$batch and chunks at 20 requests" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let batch_ch : Channel[String] = Channel::new(16)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_graph_batch_stub(w, listener, stop, batch_ch)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let cfg = GraphConfig::new(
+      "acc-m365",
+      "lin@example.org",
+      "graph-tok-batch",
+      tls,
+      base_url="http://127.0.0.1:" + port.to_string(),
+    )
+    let provider = MailProvider::Graph(GraphProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      let ids : Array[String] = []
+      let mut i = 0
+      while i < 25 {
+        ids.push("g-" + i.to_string())
+        i = i + 1
+      }
+      match provider.mark_read_batch(ids, true) {
+        Ok(_) => ()
+        Err(e) => return Err("graph mark_read_batch(true) failed: " + e.to_string())
+      }
+      match provider.mark_read_batch(["g-0", "g-1"], false) {
+        Ok(_) => ()
+        Err(e) => return Err("graph mark_read_batch(false) failed: " + e.to_string())
+      }
+      check_ok(
+        provider.mark_read_batch(["fail-item"], true) is Err(ProtoError::Http(500, _)),
+        "sub-response 500 must surface as Http(500)",
+      )?
+      // Strict validation: empty body, omitted id, non-integer status MUST all fail
+      check_ok(
+        provider.mark_read_batch(["empty-resp"], true) is Err(ProtoError::Parse(_)),
+        "empty 200 body must fail as Parse",
+      )?
+      check_ok(
+        provider.mark_read_batch(["omit-id"], true) is Err(ProtoError::Parse(_)),
+        "missing response id must fail as Parse",
+      )?
+      check_ok(
+        provider.mark_read_batch(["bad-status"], true) is Err(ProtoError::Parse(_)),
+        "non-integer status must fail as Parse",
+      )?
+      let dup_out = provider.mark_read_batch_detailed(["dup-id"], true)
+      check_eq_int(dup_out.transient_failed_ids.length(), 1, "duplicate id must be unconfirmed transient")?
+      check_eq_str(dup_out.transient_failed_ids[0], "dup-id", "duplicate id tracked")?
+      // Multi-chunk independent accounting: 21 items where item 0 fails permanently (404)
+      // and item 1 fails transiently (500) -> chunk 2 (item 20) STILL executes and succeeds!
+      let mixed : Array[String] = ["perm-404", "fail-item"]
+      let mut k = 2
+      while k < 21 {
+        mixed.push("ok-" + k.to_string())
+        k = k + 1
+      }
+      let out = provider.mark_read_batch_detailed(mixed, true)
+      check_eq_int(out.permanent_failed.length(), 1, "exactly 1 permanent failure")?
+      check_eq_str(out.permanent_failed[0].0, "perm-404", "permanent id")?
+      check_eq_int(out.transient_failed_ids.length(), 1, "exactly 1 transient failure")?
+      check_eq_str(out.transient_failed_ids[0], "fail-item", "transient id")?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let bodies = drain_channel(batch_ch)
+  expect_test(bodies.length() == 10, "expected 10 /$batch calls (20+5 + 2 + 1 + 4 strict + 20+1 mixed)")
+  let doc0 = match json::parse(bodies[0]) {
+    Ok(v) => v
+    Err(e) => panic("invalid json chunk 0: " + e)
+  }
+  let reqs0 = match json::obj_get(doc0, "requests") {
+    Some(v) => json::as_arr(v).unwrap_or([])
+    None => []
+  }
+  expect_test(reqs0.length() == 20, "first Graph batch must have 20 requests")
+  expect_test(bodies[0].contains("\"isRead\":true"), "chunk 0 sets isRead=true")
+  let doc1 = match json::parse(bodies[1]) {
+    Ok(v) => v
+    Err(e) => panic("invalid json chunk 1: " + e)
+  }
+  let reqs1 = match json::obj_get(doc1, "requests") {
+    Some(v) => json::as_arr(v).unwrap_or([])
+    None => []
+  }
+  expect_test(reqs1.length() == 5, "second Graph batch must have 5 requests")
+  expect_test(bodies[2].contains("\"isRead\":false"), "chunk 2 sets isRead=false")
+}

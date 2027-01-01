@@ -93,6 +93,8 @@ test "0-account onboarding renders cleanly and auto-transitions to two-pane UI w
     pending_undo_id: None,
     pending_undo_label: None,
     unread_by_folder: [],
+    unread_by_account: [],
+    snapshot_watermark_ms: 0L,
   }
   let snap_sig = signals::signal(empty_snap)
   let state = MailUiState::new(
@@ -453,13 +455,14 @@ test "Single-account view hides provider badges and multi-account same provider 
   if state.snapshot.untracked().active_account_id != Some("acct-gmail") {
     panic("expected active_account_id to be Some('acct-gmail')")
   }
-  // Multi-account disambiguation: two Gmail accounts show local-part alias instead of colliding "Gmail"
+  // Multi-account disambiguation: private local_label wins; display_name real name never leaks into badge
   let two_gmail_accts : Array[mail_core::Account] = [
     mail_core::Account::{
       id: "g1",
       provider: .Gmail,
       email: "alex.work@example.com",
-      display_name: "Alex Work",
+      display_name: "Alex Chen",
+      local_label: "",
       status: .Idle,
       cursor: None,
       muted: false,
@@ -468,7 +471,8 @@ test "Single-account view hides provider badges and multi-account same provider 
       id: "g2",
       provider: .Gmail,
       email: "alex.home@example.com",
-      display_name: "Alex Home",
+      display_name: "Alex Chen",
+      local_label: "个人",
       status: .Idle,
       cursor: None,
       muted: false,
@@ -477,17 +481,34 @@ test "Single-account view hides provider badges and multi-account same provider 
       id: "o1",
       provider: .Outlook,
       email: "alex@example.org",
-      display_name: "Alex Org",
+      display_name: "Alex Chen",
+      local_label: "",
+      status: .Idle,
+      cursor: None,
+      muted: false,
+    },
+    mail_core::Account::{
+      id: "i1",
+      provider: .Imap,
+      email: "lin@example.net",
+      display_name: "Lin Chen",
+      local_label: "",
       status: .Idle,
       cursor: None,
       muted: false,
     },
   ]
   if account_badge_label(two_gmail_accts, "g1") != "alex.work" {
-    panic("expected disambiguated alias 'alex.work' for duplicate Gmail provider")
+    panic("expected disambiguated alias 'alex.work' for bare-default duplicate Gmail provider")
+  }
+  if account_badge_label(two_gmail_accts, "g2") != "个人" {
+    panic("expected custom display_name '个人' to be preserved")
   }
   if account_badge_label(two_gmail_accts, "o1") != "Outlook" {
     panic("expected provider label 'Outlook' for unique provider")
+  }
+  if account_badge_label(two_gmail_accts, "i1") != "Example" {
+    panic("expected IMAP domain body 'Example' for empty display_name")
   }
   t.dispose()
 }
@@ -767,6 +788,8 @@ test "Removing last account after Connected resets onboarding back to PickProvid
     pending_undo_id: None,
     pending_undo_label: None,
     unread_by_folder: [],
+    unread_by_account: [],
+    snapshot_watermark_ms: 0L,
   }
   state.apply_event(.SnapshotUpdated(empty_snap))
   step_frames(t)
@@ -903,7 +926,8 @@ test "Search backflow protects active typing from stale async echoes and still s
 test "30 threads J/K scroll-follow keeps selected row strictly inside list viewport" {
   let acct = mail_core::Account::{
     id: "acct-1",
-    display_name: "Gmail",
+    display_name: "Lin Chen",
+    local_label: "",
     email: "lin@example.com",
     provider: .Gmail,
     cursor: None,
@@ -1197,47 +1221,60 @@ test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-
   t.dispose()
 }
 
-test "agent review card, send intent and setup dialog pass desktop audit"{
-  let base=MailUiState::demo().snapshot.untracked()
-  let cmds:Array[mail_core::AppCommand]=[]
-  let tid=base.threads[0].thread_id
-  let draft=mail_core::DraftPayload::{draft_id:"agent-1",account_id:base.threads[0].account_id,to:[mail_core::Address::new("Kai","kai@example.com")],cc:[],subject:"Contract",body_text:"Thanks!",in_reply_to:None,references:[],ical_reply:None}
-  let a=mail_core::AgentDraft::{thread_id:tid,actor:"Claude",draft}
-  let snap=mail_core::MailboxSnapshot::{..base,selected_thread_id:Some(tid),active_messages:[],pending_drafts:[a]}
-  let state=MailUiState::new(snapshot=signals::signal(snap),on_command=fn(c){cmds.push(c)})
-  let t=ui::Tester::tree(fn(root){MailAppView(root,state,body_slot=demo_body_slot())},w=1280.0,h=800.0,words_over_held=false)
+test "agent review card, send intent and setup dialog pass desktop audit" {
+  let base = MailUiState::demo().snapshot.untracked()
+  let cmds : Array[mail_core::AppCommand] = []
+  let tid = base.threads[0].thread_id
+  let draft = mail_core::DraftPayload::{
+    draft_id: "agent-1",
+    account_id: base.threads[0].account_id,
+    to: [mail_core::Address::new("Kai", "kai@example.com")],
+    cc: [],
+    subject: "Contract",
+    body_text: "Thanks!",
+    in_reply_to: None,
+    references: [],
+    ical_reply: None,
+  }
+  let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
+  let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), active_messages: [], pending_drafts: [a] }
+  let state = MailUiState::new(snapshot=signals::signal(snap), on_command=fn(c) { cmds.push(c) })
+  let t = ui::Tester::tree(fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) }, w=1280.0, h=800.0, words_over_held=false)
   step_frames(t)
-  desktop_audit::walk_on(t,20)
-  assert_contains_text(t,"1 封草稿等你确认")
-  assert_contains_text(t,"Claude 起草")
-  assert_contains_text(t,"kai@example.com")
-  desktop_audit::assert_desktop_native(t,label="offlook-agent-review")
+  desktop_audit::walk_on(t, 20)
+  assert_contains_text(t, "1 封草稿等你确认")
+  assert_contains_text(t, "Claude 起草")
+  assert_contains_text(t, "kai@example.com")
+  desktop_audit::assert_desktop_native(t, label="offlook-agent-review")
   t.tap_text("查看")
   step_frames(t)
   assert(cmds.contains(.ReviewAgentDraft("agent-1")))
   assert(state.review_request.untracked() == "")
-  let f=match state.agent_fields.get("agent-1"){Some(x)=>x None=>panic("missing editor")}
-  assert(f.text()=="Thanks!")
+  let f = match state.agent_fields.get("agent-1") {
+    Some(x) => x
+    None => panic("missing editor")
+  }
+  assert(f.text() == "Thanks!")
   f.set("edited")
   state.apply_event(.SnapshotUpdated(snap))
   step_frames(t)
-  assert(f.text()=="edited")
+  assert(f.text() == "edited")
   f.focus()
   step_frames(t)
-  t.key(ui::key_code_enter,mods=ui::mod_cmd)
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
   step_frames(t)
-  assert(cmds.contains(.ConfirmAgentDraft("agent-1","edited")))
+  assert(cmds.contains(.ConfirmAgentDraft("agent-1", "edited")))
   t.tap_text("丢弃")
   step_frames(t)
   assert(cmds.contains(.DiscardAgentDraft("agent-1")))
   state.apply_event(.SnapshotUpdated(base))
   step_frames(t)
-  assert_not_contains_text(t,"封草稿等你确认")
+  assert_not_contains_text(t, "封草稿等你确认")
   show_agent_dialog(state)
   step_frames(t)
-  desktop_audit::walk_on(t,20)
-  assert_contains_text(t,"接入 Agent")
-  desktop_audit::assert_desktop_native(t,label="offlook-agent-dialog")
+  desktop_audit::walk_on(t, 20)
+  assert_contains_text(t, "接入 Agent")
+  desktop_audit::assert_desktop_native(t, label="offlook-agent-dialog")
   t.tap_text("Codex")
   step_frames(t)
   t.tap_text("复制")
@@ -1250,4 +1287,219 @@ test "Windows setup command quotes paths for cmd and PowerShell" {
   let path = "C:\\Program Files\\Offlook\\offlook-cli.exe"
   assert(agent_command(path, 1) == "codex mcp add offlook -- \"" + path + "\" mcp --actor Codex")
   assert(agent_command("C:\\a\"b.exe", 0).contains("\"C:\\a\\\"b.exe\""))
+}
+
+test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+I marks all read with 5s undo, inline rename works" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) { cmds.push(c) },
+  )
+  let t = ui::Tester::tree(
+    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
+    w=1440.0,
+    h=900.0,
+    words_over_held=false,
+  )
+  step_frames(t)
+
+  // 1. Unread hint row is visible with "5 封未读" and "全部已读", and source names are visible
+  assert_contains_text(t, "5 封未读")
+  assert_contains_text(t, "全部已读")
+  assert_contains_text(t, "工作")
+  assert_contains_text(t, "个人")
+  assert_contains_text(t, "Outlook")
+  assert_contains_text(t, "Studio")
+
+  // 2. Real pointer click on unread dot ("标为已读") marks threads[1] read WITHOUT changing selected_thread_id
+  let orig_sel = state.snapshot.untracked().selected_thread_id
+  if state.snapshot.untracked().threads[1].unread_count <= 0 {
+    panic("expected threads[1] to start unread")
+  }
+  t.tap_by_name("标为已读")
+  step_frames(t)
+  if state.snapshot.untracked().selected_thread_id != orig_sel {
+    panic("clicking unread dot must NOT change selected_thread_id")
+  }
+  if state.snapshot.untracked().threads[1].unread_count != 0 {
+    panic("clicking unread dot must mark threads[1] read")
+  }
+  if state.snapshot.untracked().pending_undo_id is Some(_) {
+    panic("single-thread quick read must NOT push an undo toast")
+  }
+  assert_contains_text(t, "4 封未读")
+
+  // 3. Pressing U toggles read/unread on currently selected thread (threads[0] starts read -> becomes unread)
+  t.key(ui::key_of_char('u'), mods=0)
+  step_frames(t)
+  if state.snapshot.untracked().threads[0].unread_count <= 0 {
+    panic("pressing U on read selected thread should mark it unread")
+  }
+  t.key(ui::key_of_char('u'), mods=0)
+  step_frames(t)
+  if state.snapshot.untracked().threads[0].unread_count != 0 {
+    panic("pressing U again should mark it back to read")
+  }
+
+  // 4. Pressing Shift+I marks all remaining 4 unread threads as read -> hint row disappears, undo toast appears
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  if unread_in_view(state.snapshot.untracked()) != 0 {
+    panic("expected 0 unread after Shift+I")
+  }
+  assert_not_contains_text(t, "全部已读")
+  assert_contains_text(t, "已将 4 封标为已读")
+  desktop_audit::assert_desktop_native(t, label="offlook-after-mark-all-read")
+
+  // 5. Cmd+Z undoes batch mark-all-read and restores ONLY the 4 previously unread threads (threads[0] stays read!)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  step_frames(t)
+  if unread_in_view(state.snapshot.untracked()) != 4 {
+    panic("expected 4 unread restored after Cmd+Z, got \{unread_in_view(state.snapshot.untracked())}")
+  }
+  if state.snapshot.untracked().threads[0].unread_count != 0 {
+    panic("originally-read thread[0] must remain read after undoing MarkAllRead")
+  }
+
+  // 6. Real pointer click on "改名" inside Manage Accounts + Enter submits RenameAccount without touching display_name
+  state.open_manage_accounts()
+  for _ in 0..<40 {
+    t.frame()
+  }
+  t.tap_text("改名")
+  step_frames(t)
+  state.rename_account_field.set("工作室")
+  t.key(ui::key_code_enter, mods=0)
+  step_frames(t)
+  let renamed = mail_core::account_short_name(state.snapshot.untracked().accounts, "acct-gmail")
+  if renamed != "工作室" {
+    panic("expected renamed account short name '工作室', got '\{renamed}'")
+  }
+  let mut saw_rename = false
+  for c in cmds {
+    if c == .RenameAccount("acct-gmail", "工作室") {
+      saw_rename = true
+    }
+  }
+  if !saw_rename {
+    panic("expected RenameAccount command emitted")
+  }
+
+  // P2-1: Unrelated SnapshotUpdated echoing old unread state does NOT wipe in-flight optimistic_read!
+  let detached_cmds : Array[mail_core::AppCommand] = []
+  let snap_sig = signals::signal(demo_snapshot())
+  let detached = MailUiState::new(
+    snapshot=snap_sig,
+    on_command=fn(c) { detached_cmds.push(c) },
+    theme_mode=signals::signal(ThemeMode::Light),
+  )
+  let t1_id = snap_sig.untracked().threads[1].thread_id
+  detached.toggle_read_thread(t1_id, true)
+  // Simulate an unrelated earlier SnapshotUpdated arriving before SetRead is processed (t1 still unread)
+  detached.apply_event(.SnapshotUpdated(snap_sig.untracked()))
+  detached.toggle_read_thread(t1_id, true)
+  if detached_cmds.length() != 2 || detached_cmds[0] != .SetRead([t1_id], true) || detached_cmds[1] != .SetRead([t1_id], false) {
+    panic("expected rapid double toggle across unrelated SnapshotUpdated to alternate true -> false")
+  }
+  t.dispose()
+}
+
+test "P2-4: Demo MarkAllRead timer expires only its own uid and never advances global logical_now_ms to kill a newer batch" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = ui::Tester::tree(
+    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
+    w=1440.0,
+    h=900.0,
+    words_over_held=false,
+  )
+  step_frames(t)
+
+  // Batch 1: select Gmail account and Shift+I (schedules 5000ms timer for uid1)
+  state.emit(.SelectAccount(Some("acct-gmail")))
+  step_frames(t)
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  let uid1 = match state.snapshot.untracked().pending_undo_id {
+    Some(id) => id
+    None => panic("expected uid1 after batch 1 MarkAllRead")
+  }
+
+  // Advance 2000ms, then Batch 2: select Outlook account and Shift+I (schedules 5000ms timer for uid2)
+  t.advance(2000.0)
+  state.emit(.SelectAccount(Some("acct-outlook")))
+  step_frames(t)
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  let uid2 = match state.snapshot.untracked().pending_undo_id {
+    Some(id) => id
+    None => panic("expected uid2 after batch 2 MarkAllRead")
+  }
+  if uid2 == uid1 {
+    panic("expected distinct uid2 for second MarkAllRead batch")
+  }
+
+  // Advance 3500ms (total 5500ms): batch 1 timer fires, batch 2 timer has 1500ms left -> uid2 MUST remain alive!
+  t.advance(3500.0)
+  step_frames(t)
+  if state.snapshot.untracked().pending_undo_id != Some(uid2) {
+    panic("batch 1 timer prematurely expired batch 2 undo toast!")
+  }
+
+  // Advance another 2000ms (total 7500ms): batch 2 timer fires -> pending_undo_id becomes None!
+  t.advance(2000.0)
+  step_frames(t)
+  if state.snapshot.untracked().pending_undo_id != None {
+    panic("expected batch 2 undo toast to expire after its own 5000ms window")
+  }
+  t.dispose()
+}
+
+test "R5 P2-2: Demo reply send timer firing at 5s never prematurely kills a newer MarkAllRead undo toast" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = ui::Tester::tree(
+    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
+    w=1440.0,
+    h=900.0,
+    words_over_held=false,
+  )
+  step_frames(t)
+
+  let initial_unread = unread_in_view(state.snapshot.untracked())
+  if initial_unread <= 0 {
+    panic("expected initial unread messages in demo")
+  }
+
+  // t=0: press R to open inline reply, type body, press Cmd+Enter to queue 5s delayed send
+  t.key(ui::key_of_char('r'), mods=0)
+  step_frames(t)
+  state.reply_field.set("收到，稍后处理。")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+
+  // t=2000ms: press Shift+I to mark all read (5s undo window lasts until t=7000ms)
+  t.advance(2000.0)
+  t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
+  step_frames(t)
+  let mark_uid = match state.snapshot.untracked().pending_undo_id {
+    Some(id) => id
+    None => panic("expected pending_undo_id after Shift+I")
+  }
+  if unread_in_view(state.snapshot.untracked()) != 0 {
+    panic("expected 0 unread after Shift+I")
+  }
+
+  // t=5300ms (+3300ms): send timer fired at t=5000ms, MarkAllRead still has 1700ms left!
+  t.advance(3300.0)
+  step_frames(t)
+  if state.snapshot.untracked().pending_undo_id != Some(mark_uid) {
+    panic("send timer prematurely killed newer MarkAllRead undo toast!")
+  }
+
+  // Cmd+Z MUST still undo the MarkAllRead batch and restore all unread threads!
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  step_frames(t)
+  if unread_in_view(state.snapshot.untracked()) != initial_unread {
+    panic("expected Cmd+Z after send timer to restore \{initial_unread} unread threads, got \{unread_in_view(state.snapshot.untracked())}")
+  }
+  t.dispose()
 }

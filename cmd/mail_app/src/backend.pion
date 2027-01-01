@@ -728,13 +728,14 @@ pub fn AppBackend::bind_imap_account(
     Ok(_) => ()
     Err(e) => return Err("保存服务器配置失败：" + e.message())
   }
-  let (prev_cursor, prev_muted) = match self.store.get_account(account_id) {
-    Ok(Some(existing)) => (existing.cursor, existing.muted)
-    _ => (None, false)
+  let (prev_cursor, prev_muted, prev_local_label) = match self.store.get_account(account_id) {
+    Ok(Some(existing)) => (existing.cursor, existing.muted, existing.local_label)
+    _ => (None, false, "")
   }
   let account = mail_core::Account::{
     id: account_id,
     display_name,
+    local_label: prev_local_label,
     email: clean_email,
     provider: .Imap,
     cursor: prev_cursor,
@@ -825,13 +826,14 @@ pub fn AppBackend::bind_oauth_account(
     Ok(_) => ()
     Err(e) => return Err("保存账号配置失败：" + e.message())
   }
-  let (prev_cursor, prev_muted) = match self.store.get_account(account_id) {
-    Ok(Some(existing)) => (existing.cursor, existing.muted)
-    _ => (None, false)
+  let (prev_cursor, prev_muted, prev_local_label) = match self.store.get_account(account_id) {
+    Ok(Some(existing)) => (existing.cursor, existing.muted, existing.local_label)
+    _ => (None, false, "")
   }
   let account = mail_core::Account::{
     id: account_id,
     display_name: profile.display_name,
+    local_label: prev_local_label,
     email: profile.email,
     provider,
     cursor: prev_cursor,
@@ -1237,36 +1239,205 @@ pub fn AppBackend::tick(
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
 ) -> Unit {
-  self.poll_external(now_ms,emit)
-  // Flush deferred remote mutations only after their undo window.
-  let due_actions = match self.store.list_due_pending_actions(now_ms) {
+  self.poll_external(now_ms, emit)
+  // 1a. Pass 1: flush due read/unread actions first (single canonical read pipeline).
+  // Any terminal read failure is reconciled persistently in SQLite (restores local unread state
+  // and splits/cancels any pending IMAP archive/trash moves for the failed IDs), surviving
+  // across ticks and app restarts.
+  let mut reconciled_read_failure = false
+  let due_pass1 = match self.store.list_due_pending_actions(now_ms) {
     Ok(xs) => xs
     Err(_) => []
   }
-  for pa in due_actions {
+  for pa in due_pass1 {
+    if pa.action != "mark_read" && pa.action != "mark_unread" && pa.action != "read" && pa.action != "unread" {
+      continue
+    }
+    let read_flag = pa.action == "mark_read" || pa.action == "read"
+    match self.store.get_account(pa.account_id) {
+      Ok(Some(acc)) => {
+        let is_imap = acc.provider == .Imap
+        match self.build_provider(acc, now_ms) {
+          Ok(prov) => {
+            let outcome = prov.mark_read_batch_detailed(pa.remote_ids, read_flag)
+            let perm_ids : Array[String] = []
+            for pf in outcome.permanent_failed {
+              perm_ids.push(pf.0)
+            }
+            let perm_err_msg = if !outcome.permanent_failed.is_empty() {
+              outcome.permanent_failed[0].1.to_string()
+            } else {
+              ""
+            }
+            if !perm_ids.is_empty() {
+              emit(.ErrorRaised("同步已读状态失败：" + perm_err_msg))
+            }
+            if !outcome.transient_failed_ids.is_empty() {
+              let err_msg = match outcome.first_transient_error {
+                Some(e) => e.to_string()
+                None => "transient batch read failure"
+              }
+              if pa.attempts < max_pending_action_retries {
+                let next_ms = now_ms + backoff_delay_ms(pa.attempts)
+                if !perm_ids.is_empty() {
+                  match
+                  self.store.complete_pending_read_with_failures(
+                    pa.id,
+                    outcome.transient_failed_ids,
+                    next_ms,
+                    pa.attempts + 1,
+                    pa.account_id,
+                    perm_ids,
+                    read_flag,
+                    is_imap,
+                    perm_err_msg,
+                    now_ms,
+                  ) {
+                    Ok(()) => reconciled_read_failure = true
+                    Err(_) => ()
+                  }
+                } else {
+                  let _ = self.store.reschedule_pending_action_ids(
+                    pa.id,
+                    outcome.transient_failed_ids,
+                    next_ms,
+                    pa.attempts + 1,
+                    err_msg,
+                  )
+                }
+              } else {
+                let all_failed : Array[String] = []
+                for mid in perm_ids {
+                  all_failed.push(mid)
+                }
+                for mid in outcome.transient_failed_ids {
+                  if !all_failed.contains(mid) {
+                    all_failed.push(mid)
+                  }
+                }
+                match
+                self.store.complete_pending_read_with_failures(
+                  pa.id,
+                  [],
+                  0L,
+                  pa.attempts,
+                  pa.account_id,
+                  all_failed,
+                  read_flag,
+                  is_imap,
+                  err_msg,
+                  now_ms,
+                ) {
+                  Ok(()) => reconciled_read_failure = true
+                  Err(_) => ()
+                }
+                emit(.ErrorRaised("同步已读状态失败：" + err_msg))
+                let _ = self.sync_account(pa.account_id, now_ms, emit)
+              }
+            } else if !perm_ids.is_empty() {
+              match
+              self.store.complete_pending_read_with_failures(
+                pa.id,
+                [],
+                0L,
+                pa.attempts,
+                pa.account_id,
+                perm_ids,
+                read_flag,
+                is_imap,
+                perm_err_msg,
+                now_ms,
+              ) {
+                Ok(()) => reconciled_read_failure = true
+                Err(_) => ()
+              }
+              let _ = self.sync_account(pa.account_id, now_ms, emit)
+            } else {
+              let _ = self.store.mark_pending_action_done(pa.id)
+            }
+          }
+          Err(e) =>
+          if is_transient_proto_error(e) && pa.attempts < max_pending_action_retries {
+            let next_ms = now_ms + backoff_delay_ms(pa.attempts)
+            let _ = self.store.reschedule_pending_action(pa.id, next_ms, pa.attempts + 1, e.to_string())
+          } else {
+            let err_msg = e.to_string()
+            match
+            self.store.complete_pending_read_with_failures(
+              pa.id,
+              [],
+              0L,
+              pa.attempts,
+              pa.account_id,
+              pa.remote_ids,
+              read_flag,
+              is_imap,
+              err_msg,
+              now_ms,
+            ) {
+              Ok(()) => reconciled_read_failure = true
+              Err(_) => ()
+            }
+            emit(.ErrorRaised("同步已读状态失败：" + err_msg))
+            let _ = self.sync_account(pa.account_id, now_ms, emit)
+          }
+        }
+      }
+      Ok(None) => {
+        let _ = self.store.mark_pending_action_done(pa.id)
+      }
+      Err(_) => ()
+    }
+  }
+  if reconciled_read_failure {
+    emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  }
+
+  // 1b. Pass 2: fresh query for due non-read actions (`archive` / `trash`).
+  // Any IMAP move targeting a message with an active pending read/unread action (undo window
+  // or transient backoff) defers until that read action settles. On DB read error, defer safely.
+  let due_pass2 = match self.store.list_due_pending_actions(now_ms) {
+    Ok(xs) => xs
+    Err(_) => []
+  }
+  for pa in due_pass2 {
+    if pa.action == "mark_read" || pa.action == "mark_unread" || pa.action == "read" || pa.action == "unread" {
+      continue
+    }
     let mut first_err : Option[mail_proto::ProtoError] = None
     match self.store.get_account(pa.account_id) {
-      Ok(Some(acc)) =>
-      match self.build_provider(acc, now_ms) {
-        Ok(prov) => {
-          for mid in pa.remote_ids {
-            let res = match pa.action {
-              "archive"=>prov.archive_message(mid)
-              "trash"=>prov.trash_message(mid)
-              "read"|"unread"=>prov.set_read(mid,pa.action=="unread")
-              "star"|"unstar"=>prov.set_starred(mid,pa.action=="star")
-              _=>Err(mail_proto::ProtoError::InvalidConfig("未知操作"))
+      Ok(Some(acc)) => {
+        if acc.provider == .Imap && (pa.action == "archive" || pa.action == "trash") {
+          match self.store.pending_read_block_until_ms(pa.account_id, pa.remote_ids) {
+            Ok(Some(until_ms)) => {
+              let defer_to = if until_ms > now_ms + 1L { until_ms } else { now_ms + 1L }
+              let _ = self.store.defer_pending_action(pa.id, defer_to)
+              continue
             }
-            match res {
-              Ok(_) => ()
-              Err(e) =>
-              if first_err is None {
-                first_err = Some(e)
+            Ok(None) => ()
+            Err(_) => continue
+          }
+        }
+        match self.build_provider(acc, now_ms) {
+          Ok(prov) => {
+            for mid in pa.remote_ids {
+              let res = match pa.action {
+                "archive" => prov.archive_message(mid)
+                "trash" => prov.trash_message(mid)
+                "star" | "unstar" => prov.set_starred(mid, pa.action == "star")
+                _ => Err(mail_proto::ProtoError::InvalidConfig("未知操作"))
+              }
+              match res {
+                Ok(_) => ()
+                Err(e) =>
+                if first_err is None {
+                  first_err = Some(e)
+                }
               }
             }
           }
+          Err(e) => first_err = Some(e)
         }
-        Err(e) => first_err = Some(e)
       }
       Ok(None) => {
         // Account was removed; mark done so it doesn't linger.
@@ -1301,9 +1472,9 @@ pub fn AppBackend::tick(
     Err(_) => []
   }
   if !rejected.is_empty(){
-   for id in rejected{self.remove_pending_send_track(id)}
-   emit(.SnapshotUpdated(self.snapshot(now_ms)))
-   emit(.ErrorRaised("发件记录未通过校验，已拒绝发送"))
+    for id in rejected{self.remove_pending_send_track(id)}
+    emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    emit(.ErrorRaised("发件记录未通过校验，已拒绝发送"))
   }
   if !claimed.is_empty() {
     let mut changed = false
@@ -1431,27 +1602,26 @@ pub fn AppBackend::handle_command(
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SelectThread(tid) => {
-      // Collect only previously unread message IDs before marking read locally.
-      let unread_pairs = self.store.get_thread_unread_message_ids(tid).unwrap_or([])
       self.selected_thread_id = Some(tid)
+      // Atomically mark read locally + prune superseded pending actions + enqueue immediate remote batch.
       // Auto mark-read on select NEVER writes to undo_log (P1-1).
-      let _ = self.store.set_read([tid], true, now_ms=now_ms, record_undo=false)
-      self.notifier.cancel_notice(tid)
-      // Local-first: emit SnapshotUpdated immediately BEFORE remote network calls (P1-7).
-      emit(.SnapshotUpdated(self.snapshot(now_ms)))
-      // Best-effort remote mark-read ONLY for messages that were actually unread.
-      for pair in unread_pairs {
-        match self.store.get_account(pair.0) {
-          Ok(Some(acc)) =>
-          match self.build_provider(acc, now_ms) {
-            Ok(prov) => {
-              let _ = prov.set_read(pair.1, false)
-            }
-            Err(_) => ()
-          }
+      match
+      self.store.set_read_changed(
+        [tid],
+        true,
+        now_ms=now_ms,
+        record_undo=false,
+        enqueue_remote_after_ms=Some(now_ms),
+      ) {
+        Ok((_, changed_pairs)) if !changed_pairs.is_empty() =>
+        match self.store.has_unsynced_non_inbox_imap(changed_pairs) {
+          Ok(true) => emit(.Toast("已更新本地已读状态（IMAP 非收件箱暂不同步远端）"))
           _ => ()
         }
+        _ => ()
       }
+      self.notifier.cancel_notice(tid)
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SetSearch(q) => {
       self.search_text = q
@@ -1535,33 +1705,66 @@ pub fn AppBackend::handle_command(
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SetRead(tids, is_read) => {
-      if is_read {
-        for tid in tids {
+      let touched_pairs : Array[(String, String)] = []
+      for tid in tids {
+        if is_read {
           self.notifier.cancel_notice(tid)
         }
-      }
-      let _ = self.store.set_read(tids, is_read, now_ms=now_ms)
-      // Local-first: emit SnapshotUpdated immediately before remote network calls (P1-7).
-      emit(.SnapshotUpdated(self.snapshot(now_ms)))
-      for tid in tids {
         match self.store.get_thread_message_ids(tid) {
           Ok(pairs) => {
-            for pair in pairs {
-              match self.store.get_account(pair.0) {
-                Ok(Some(acc)) =>
-                match self.build_provider(acc, now_ms) {
-                  Ok(prov) => {
-                    let _ = prov.set_read(pair.1, !is_read)
-                  }
-                  Err(_) => ()
-                }
-                _ => ()
-              }
+            for p in pairs {
+              touched_pairs.push(p)
             }
           }
           Err(_) => ()
         }
       }
+      // Single-thread quick read/unread toggle does not push an undo toast (click/U again to revert).
+      // Local write + superseding pending_actions prune + immediate remote enqueue in ONE transaction.
+      match
+      self.store.set_read(
+        tids,
+        is_read,
+        now_ms=now_ms,
+        record_undo=false,
+        enqueue_remote_after_ms=Some(now_ms),
+      ) {
+        Ok(_) =>
+        match self.store.has_unsynced_non_inbox_imap(touched_pairs) {
+          Ok(true) => emit(.Toast("已更新本地已读状态（IMAP 非收件箱暂不同步远端）"))
+          _ => ()
+        }
+        Err(e) => emit(.ErrorRaised("更新已读状态失败：" + e.message()))
+      }
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    }
+    .MarkAllRead(folder, account_id, search_text, watermark_ms) => {
+      match
+      self.store.mark_all_read_in_scope(
+        folder,
+        account_id,
+        search_text,
+        watermark_ms,
+        now_ms=now_ms,
+        undo_ttl_ms=undo_remote_window_ms,
+        enqueue_remote_after_ms=Some(now_ms + undo_remote_window_ms),
+      ) {
+        Ok((uid, changed_pairs)) =>
+        if uid > 0L && !changed_pairs.is_empty() {
+          for pair in changed_pairs {
+            match self.store.get_message_thread_id(pair.0, pair.1) {
+              Ok(Some(tid)) => self.notifier.cancel_notice(tid)
+              _ => ()
+            }
+          }
+          match self.store.has_unsynced_non_inbox_imap(changed_pairs) {
+            Ok(true) => emit(.Toast("已更新本地已读状态（IMAP 非收件箱暂不同步远端）"))
+            _ => ()
+          }
+        }
+        Err(e) => emit(.ErrorRaised("全部标为已读失败：" + e.message()))
+      }
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SetStarred(tid, starred) => {
       let _ = self.store.set_starred(tid, starred, now_ms=now_ms)
@@ -1596,24 +1799,24 @@ pub fn AppBackend::handle_command(
       emit(.ErrorRaised("请重新查看草稿"))
     }
     .ReviewAgentDraft(id)=>{
-     for a in self.previews{
-      if a.draft.draft_id==id{
-       if a.thread_id != "" {
-         match self.store.thread_messages(a.thread_id) {
-           Ok(messages) => self.active_folder = messages[messages.length() - 1].folder
-           Err(_) => {
-             emit(.ErrorRaised("找不到草稿对应的会话"))
-             return
-           }
-         }
-       }
-       self.active_account_id=Some(a.draft.account_id)
-       self.search_text=""
-       self.selected_thread_id=Some(if a.thread_id==""{id}else{a.thread_id})
-       emit(.SnapshotUpdated(self.snapshot(now_ms)))
-       return
+      for a in self.previews{
+        if a.draft.draft_id==id{
+          if a.thread_id != "" {
+            match self.store.thread_messages(a.thread_id) {
+              Ok(messages) => self.active_folder = messages[messages.length() - 1].folder
+              Err(_) => {
+                emit(.ErrorRaised("找不到草稿对应的会话"))
+                return
+              }
+            }
+          }
+          self.active_account_id=Some(a.draft.account_id)
+          self.search_text=""
+          self.selected_thread_id=Some(if a.thread_id==""{id}else{a.thread_id})
+          emit(.SnapshotUpdated(self.snapshot(now_ms)))
+          return
+        }
       }
-     }
     }
     .DiscardAgentDraft(id)=>{
       if self.store.update_agent_draft(id,"discarded",now_ms) is Err(_){emit(.ErrorRaised("丢弃草稿失败"))}
@@ -1766,47 +1969,53 @@ pub fn AppBackend::handle_command(
         Err(e) => emit(.ErrorRaised("更新通知设置失败：" + e.message()))
       }
     }
+    .RenameAccount(aid, display_name) => {
+      match self.store.rename_account(aid, display_name, now_ms=now_ms) {
+        Ok(_) => emit(.SnapshotUpdated(self.snapshot(now_ms)))
+        Err(e) => emit(.ErrorRaised("修改账号名称失败：" + e.message()))
+      }
+    }
   }
 }
 
 // Do not replace a temporarily inaccessible key. Mail remains readable, sends fail closed.
 fn load_outbox_key(creds:mail_proto::CredentialStore)->Option[Bytes]{
- let name="outbox-hmac-key"
- match creds.load_secret(name){
-  Ok(Some(encoded))=>match base64::url_decode_no_pad(encoded){
-   Ok(key)=>if key.length()==32{Some(key)}else{None}
-   Err(_)=>None
+  let name="outbox-hmac-key"
+  match creds.load_secret(name){
+    Ok(Some(encoded))=>match base64::url_decode_no_pad(encoded){
+      Ok(key)=>if key.length()==32{Some(key)}else{None}
+      Err(_)=>None
+    }
+    Ok(None)=>{
+      let key=match fs_ops::random_bytes(32){Ok(k)=>k Err(_)=>return None}
+      match creds.save_secret(name,base64::url_encode_no_pad(key)){Ok(_)=>Some(key) Err(_)=>None}
+    }
+    Err(_)=>None
   }
-  Ok(None)=>{
-   let key=match fs_ops::random_bytes(32){Ok(k)=>k Err(_)=>return None}
-   match creds.save_secret(name,base64::url_encode_no_pad(key)){Ok(_)=>Some(key) Err(_)=>None}
-  }
-  Err(_)=>None
- }
 }
 
 fn AppBackend::queue_signed(self:AppBackend,draft:mail_core::DraftPayload,preview:Option[mail_core::AgentDraft],now_ms:Int64,emit:(mail_core::AppEvent)->Unit)->Unit{
- let key=match self.outbox_key{Some(k)=>k None=>{
-  emit(.SendFailed(draft.draft_id,"无法访问发件钥匙串"))
-  return
- }}
-      match self.store.enqueue_send(draft, now_ms, sign=Some(fn(raw){crypto::hmac_sha256_hex(key,raw.to_bytes())}),reviewed=preview) {
-        Ok(outbox_id) => {
-          let uid = self.next_send_undo_id
-          self.next_send_undo_id = self.next_send_undo_id - 1L
-          self.pending_sends.push(PendingSendTrack::{
-            undo_id: uid,
-            outbox_id,
-            draft_id: draft.draft_id,
-            account_id: draft.account_id,
-            created_at_ms: now_ms,
-            send_after_ms: now_ms + mail_core::undo_send_window_ms,
-          })
-          emit(.SnapshotUpdated(self.snapshot(now_ms)))
-        }
-        Err(e) => emit(.ErrorRaised("加入发件队列失败：" + e.message()))
-      }
+  let key=match self.outbox_key{Some(k)=>k None=>{
+    emit(.SendFailed(draft.draft_id,"无法访问发件钥匙串"))
+    return
+  }}
+  match self.store.enqueue_send(draft, now_ms, sign=Some(fn(raw){crypto::hmac_sha256_hex(key,raw.to_bytes())}),reviewed=preview) {
+    Ok(outbox_id) => {
+      let uid = self.next_send_undo_id
+      self.next_send_undo_id = self.next_send_undo_id - 1L
+      self.pending_sends.push(PendingSendTrack::{
+        undo_id: uid,
+        outbox_id,
+        draft_id: draft.draft_id,
+        account_id: draft.account_id,
+        created_at_ms: now_ms,
+        send_after_ms: now_ms + mail_core::undo_send_window_ms,
+      })
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
+    Err(e) => emit(.ErrorRaised("加入发件队列失败：" + e.message()))
+  }
+}
 
 fn AppBackend::poll_external(
   self : AppBackend,

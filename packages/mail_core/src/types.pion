@@ -81,6 +81,7 @@ pub enum SyncStatus {
 pub struct Account {
   pub id : String
   pub display_name : String
+  pub local_label : String
   pub email : String
   pub provider : ProviderKind
   pub cursor : Option[SyncCursor]
@@ -135,5 +136,134 @@ pub fn folder_label(folder : FolderKind) -> String {
     .Drafts => "Drafts"
     .Archive => "Archive"
     .Trash => "Trash"
+  }
+}
+
+fn core_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let b = s[i]
+    let low = if b >= 65 && b <= 90 { b + 32 } else { b }
+    sb.write_byte(low.to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn core_capitalize_first_ascii(s : String) -> String {
+  if s.length() == 0 {
+    return ""
+  }
+  let b0 = s[0]
+  if b0 >= 97 && b0 <= 122 {
+    let sb = StringBuilder::new()
+    sb.write_byte((b0 - 32).to_byte())
+    let mut i = 1
+    while i < s.length() {
+      sb.write_byte(s[i].to_byte())
+      i = i + 1
+    }
+    sb.to_string()
+  } else {
+    s
+  }
+}
+
+fn core_email_local_part(email : String) -> String {
+  let s = email.trim().to_string()
+  let mut i = 0
+  while i < s.length() {
+    if s[i] == 64 {
+      return s.slice(0, i).to_string()
+    }
+    i = i + 1
+  }
+  s
+}
+
+fn core_email_domain_body(email : String) -> String {
+  let s = email.trim().to_string()
+  let mut at_idx = -1
+  let mut i = 0
+  while i < s.length() {
+    if s[i] == 64 {
+      at_idx = i
+      break
+    }
+    i = i + 1
+  }
+  if at_idx < 0 || at_idx + 1 >= s.length() {
+    return ""
+  }
+  let dom = core_ascii_lower(s.slice(at_idx + 1, s.length()).to_string())
+  let parts : Array[String] = []
+  for seg in dom.split(".") {
+    let part = seg.to_string()
+    if part != "" {
+      parts.push(part)
+    }
+  }
+  if parts.is_empty() {
+    return ""
+  }
+  let mut idx = 0
+  if parts.length() >= 3 && (parts[0] == "mail" || parts[0] == "imap" || parts[0] == "mx") {
+    idx = 1
+  }
+  core_capitalize_first_ascii(parts[idx])
+}
+
+///| Single-source short account label used across list rows, dropdown menu, and reading header:
+///| 1. Non-empty private `local_label` (never leaks to outgoing `From:` / RSVP) -> use as-is.
+///| 2. Otherwise auto-derive strictly from provider & email (ignoring `display_name` real name):
+///|    - Unique Gmail/Outlook provider -> `"Gmail"` / `"Outlook"`.
+///|    - Duplicate Gmail/Outlook provider -> email local-part before `@`.
+///|    - Custom/IMAP provider -> capitalized domain body (e.g. `lin@example.net` -> `"Example"`).
+pub fn account_short_name(accounts : Array[Account], account_id : String) -> String {
+  let mut target : Option[Account] = None
+  for a in accounts {
+    if a.id == account_id {
+      target = Some(a)
+      break
+    }
+  }
+  let acct = match target {
+    Some(a) => a
+    None => return ""
+  }
+  let custom = acct.local_label.trim().to_string()
+  if custom != "" {
+    return custom
+  }
+  match acct.provider {
+    .Imap => {
+      let body = core_email_domain_body(acct.email)
+      if body != "" {
+        body
+      } else {
+        let local = core_email_local_part(acct.email)
+        if local != "" { local } else { "IMAP" }
+      }
+    }
+    .Gmail | .Outlook => {
+      let mut same_provider = 0
+      for a in accounts {
+        if a.provider == acct.provider {
+          same_provider = same_provider + 1
+        }
+      }
+      let prov_name = match acct.provider {
+        .Gmail => "Gmail"
+        .Outlook => "Outlook"
+        .Imap => "IMAP"
+      }
+      if same_provider <= 1 {
+        prov_name
+      } else {
+        let local = core_email_local_part(acct.email)
+        if local != "" { local } else { prov_name }
+      }
+    }
   }
 }

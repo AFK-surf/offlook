@@ -115,6 +115,57 @@ pub fn MailProvider::set_read(
   }
 }
 
+///| Per-item outcome of a batched read-state update across all chunks.
+///| - `transient_failed_ids`: retryable / unconfirmed IDs (transport, 429, 5xx, malformed batch response)
+///| - `permanent_failed`: non-retryable per-ID failures (4xx, invalid input, stale UIDVALIDITY)
+#derive(Eq)
+pub struct BatchReadOutcome {
+  pub transient_failed_ids : Array[String]
+  pub permanent_failed : Array[(String, ProtoError)]
+  pub first_transient_error : Option[ProtoError]
+}
+
+pub fn BatchReadOutcome::ok() -> BatchReadOutcome {
+  BatchReadOutcome::{
+    transient_failed_ids: [],
+    permanent_failed: [],
+    first_transient_error: None,
+  }
+}
+
+pub fn BatchReadOutcome::is_ok(self : BatchReadOutcome) -> Bool {
+  self.transient_failed_ids.is_empty() && self.permanent_failed.is_empty()
+}
+
+///| Batch-updates read state (`read = true` marks read, `false` marks unread) using each
+///| provider's native batch API and returns per-chunk detailed accounting so callers can
+///| retry only transient/unconfirmed IDs and surface permanent 4xx errors.
+pub fn MailProvider::mark_read_batch_detailed(
+  self : MailProvider,
+  ids : Array[String],
+  read : Bool,
+) -> BatchReadOutcome {
+  match self {
+    Gmail(p) => p.mark_read_batch_detailed(ids, read)
+    Graph(p) => p.mark_read_batch_detailed(ids, read)
+    ImapSmtp(p) => p.mark_read_batch_detailed(ids, read)
+  }
+}
+
+///| Batch-updates read state (`read = true` marks read, `false` marks unread) using each
+///| provider's native batch API (Gmail `batchModify`, Graph `/$batch`, IMAP `UID STORE <set>`).
+pub fn MailProvider::mark_read_batch(
+  self : MailProvider,
+  ids : Array[String],
+  read : Bool,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.mark_read_batch(ids, read)
+    Graph(p) => p.mark_read_batch(ids, read)
+    ImapSmtp(p) => p.mark_read_batch(ids, read)
+  }
+}
+
 ///| Updates the starred/flagged state of a remote message.
 pub fn MailProvider::set_starred(
   self : MailProvider,

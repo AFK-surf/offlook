@@ -20,6 +20,8 @@ pub struct MailboxSnapshot {
   pub pending_undo_id : Option[Int64]
   pub pending_undo_label : Option[String]
   pub unread_by_folder : Array[(FolderKind, Int)]
+  pub unread_by_account : Array[(String, Int)]
+  pub snapshot_watermark_ms : Int64
 }
 
 pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
@@ -40,6 +42,8 @@ pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
       (.Archive, 0),
       (.Trash, 0),
     ],
+    unread_by_account: [],
+    snapshot_watermark_ms: 0L,
   }
 }
 
@@ -53,6 +57,7 @@ pub enum AppCommand {
   ArchiveThreads(Array[String])
   TrashThreads(Array[String])
   SetRead(Array[String], Bool)
+  MarkAllRead(FolderKind, Option[String], String, Int64)
   SetStarred(String, Bool)
   QueueSend(DraftPayload)
   ReviewAgentDraft(String)
@@ -61,6 +66,7 @@ pub enum AppCommand {
   TriggerUndo(Option[Int64])
   RespondInvite(String, String, String, RsvpStatus)
   SetAccountMuted(String, Bool)
+  RenameAccount(String, String)
 }
 
 #derive(Eq)

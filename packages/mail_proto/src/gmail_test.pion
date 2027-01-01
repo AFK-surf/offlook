@@ -518,3 +518,117 @@ test "gmail rest multi-page list & history sync, 404 full_reset, remote_id valid
     "sent MIME body mismatch",
   )
 }
+
+fn serve_gmail_batch_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  batch_ch : Channel[String],
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    match http::read_http_request(w, fd) {
+      Ok(req) => {
+        let resp = if req.method == "POST" && req.path == "/gmail/v1/users/me/messages/batchModify" {
+          let _ = batch_ch.send(req.body)
+          http::HttpResponse::{
+            status: 204,
+            status_text: "No Content",
+            content_type: "application/json",
+            body: "",
+          }
+        } else {
+          stub_http_json(404, "{\"error\":\"unknown route\"}")
+        }
+        let _ = http::write_http_response_ka(w, fd, resp, false)
+      }
+      _ => ()
+    }
+    let _ = tcp_close(w, fd)
+  }
+  batch_ch.close()
+}
+
+test "gmail mark_read_batch uses batchModify and chunks at 1000 IDs" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let batch_ch : Channel[String] = Channel::new(8)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_gmail_batch_stub(w, listener, stop, batch_ch)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let cfg = GmailConfig::new(
+      "acc-gmail",
+      "lin@example.com",
+      "gmail-tok-batch",
+      tls,
+      base_url="http://127.0.0.1:" + port.to_string(),
+    )
+    let provider = MailProvider::Gmail(GmailProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // Empty batch is a no-op
+      match provider.mark_read_batch([], true) {
+        Ok(_) => ()
+        Err(e) => return Err("empty batch failed: " + e.to_string())
+      }
+      // 1005 IDs -> 2 chunks (1000 + 5) removing UNREAD
+      let ids : Array[String] = []
+      let mut i = 0
+      while i < 1005 {
+        ids.push("m-" + i.to_string())
+        i = i + 1
+      }
+      match provider.mark_read_batch(ids, true) {
+        Ok(_) => ()
+        Err(e) => return Err("mark_read_batch(true) failed: " + e.to_string())
+      }
+      // Mark unread adds UNREAD
+      match provider.mark_read_batch(["m-0", "m-1"], false) {
+        Ok(_) => ()
+        Err(e) => return Err("mark_read_batch(false) failed: " + e.to_string())
+      }
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let bodies = drain_channel(batch_ch)
+  expect_test(bodies.length() == 3, "expected 3 batchModify calls (1000 + 5 + 2)")
+  let doc0 = match json::parse(bodies[0]) {
+    Ok(v) => v
+    Err(e) => panic("invalid json chunk 0: " + e)
+  }
+  let ids0 = match json::obj_get(doc0, "ids") {
+    Some(v) => json::as_arr(v).unwrap_or([])
+    None => []
+  }
+  expect_test(ids0.length() == 1000, "first chunk must have 1000 ids")
+  expect_test(bodies[0].contains("removeLabelIds") && bodies[0].contains("UNREAD"), "chunk 0 removes UNREAD")
+  let doc1 = match json::parse(bodies[1]) {
+    Ok(v) => v
+    Err(e) => panic("invalid json chunk 1: " + e)
+  }
+  let ids1 = match json::obj_get(doc1, "ids") {
+    Some(v) => json::as_arr(v).unwrap_or([])
+    None => []
+  }
+  expect_test(ids1.length() == 5, "second chunk must have 5 ids")
+  expect_test(bodies[2].contains("addLabelIds") && bodies[2].contains("UNREAD"), "chunk 2 adds UNREAD")
+}
