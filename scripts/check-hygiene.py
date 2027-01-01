@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static hygiene gate for AFK-surf/mail.
+"""Static hygiene gate for AFK-surf/offlook.
 
 Checks:
 1. No internal station/machine hostnames or private infrastructure references.

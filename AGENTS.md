@@ -1,4 +1,4 @@
-# AFK-surf/mail — Repository Guidelines
+# AFK-surf/offlook — Repository Guidelines
 
 ## Architecture Layering
 1. `packages/mail_core` — **100% pure Pion kernel** (zero `World`, zero C/FFI, zero UI dependencies).
