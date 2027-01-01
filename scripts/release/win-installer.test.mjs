@@ -69,7 +69,23 @@ test('outer NSIS script installs per-user into LocalAppData\\Programs\\Offlook w
   assert.ok(nsi.includes(`WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"`))
   assert.ok(nsi.includes('!define MUI_FINISHPAGE_RUN "$INSTDIR\\offlook.exe"'))
   assert.ok(nsi.includes('Function StopRunningOfflook'))
-  assert.ok(nsi.includes('taskkill.exe" /IM offlook.exe'))
+  assert.ok(nsi.includes('Function CheckTargetsLocked'))
+  assert.ok(nsi.includes('SetFileAttributes "$INSTDIR\\offlook.exe" NORMAL'))
+  assert.ok(nsi.includes('SetFileAttributes "$INSTDIR\\offlook-cli.exe" NORMAL'))
+  assert.ok(nsi.includes('SetFileAttributes "$INSTDIR\\offlook-updater.exe" NORMAL'))
+  assert.ok(nsi.includes('Delete "$INSTDIR\\.invar-installed-files"'))
+  assert.ok(nsi.includes('Delete "$INSTDIR\\.invar-build-id"'))
+  assert.ok(nsi.includes('SetEnvironmentVariableW(w "OFFLOOK_STOP_DIR"'))
+  assert.ok(nsi.includes('Abort "Offlook executables in $INSTDIR are still in use'))
+  assert.doesNotMatch(nsi, /taskkill/i)
+  const encodedMatches = [...nsi.matchAll(/-EncodedCommand ([A-Za-z0-9+/=]+)/g)]
+  assert.equal(encodedMatches.length, 2)
+  for (const [, b64] of encodedMatches) {
+    const ps = Buffer.from(b64, 'base64').toString('utf16le')
+    assert.ok(ps.includes('$env:OFFLOOK_STOP_DIR'))
+    assert.ok(ps.includes('StartsWith($prefix'))
+    assert.ok(ps.includes('offlook.exe') && ps.includes('offlook-cli.exe') && ps.includes('offlook-updater.exe'))
+  }
 })
 
 test('inner NSIS script generates standalone Uninstall.exe that never deletes user mail data', () => {
@@ -87,10 +103,13 @@ test('inner NSIS script generates standalone Uninstall.exe that never deletes us
   assert.ok(nsi.includes('!define MUI_UNICON "C:\\work\\offlook.ico"'))
   assert.ok(nsi.includes('WriteUninstaller "C:\\work\\stage\\Uninstall.exe"'))
   assert.ok(nsi.includes('Function un.StopRunningOfflook'))
+  assert.ok(nsi.includes('Function un.CheckTargetsLocked'))
   assert.ok(nsi.includes('Section "Uninstall"'))
   assert.ok(nsi.includes('Delete "$INSTDIR\\offlook.exe"'))
   assert.ok(nsi.includes('Delete "$INSTDIR\\offlook-cli.exe"'))
   assert.ok(nsi.includes('Delete "$INSTDIR\\offlook-updater.exe"'))
+  assert.ok(nsi.includes('Delete "$INSTDIR\\.invar-installed-files"'))
+  assert.ok(nsi.includes('Delete "$INSTDIR\\.invar-build-id"'))
   assert.ok(nsi.includes('Delete "$INSTDIR\\resources\\build.json"'))
   assert.ok(nsi.includes('RMDir "$INSTDIR\\resources"'))
   assert.ok(nsi.includes('Delete "$INSTDIR\\Uninstall.exe"'))
@@ -98,7 +117,9 @@ test('inner NSIS script generates standalone Uninstall.exe that never deletes us
   assert.ok(nsi.includes('Delete "$SMPROGRAMS\\Offlook.lnk"'))
   assert.ok(nsi.includes('Delete "$DESKTOP\\Offlook.lnk"'))
   assert.ok(nsi.includes(`DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"`))
-  // Safety: never use recursive directory wipe and never delete %LOCALAPPDATA%\Offlook.
+  // Fail-closed Abort before deleting anything; never use global taskkill, RMDir /r, or touch %LOCALAPPDATA%\Offlook.
+  assert.ok(nsi.includes('Abort "Offlook executables in $INSTDIR are still in use'))
+  assert.doesNotMatch(nsi, /taskkill/i)
   assert.doesNotMatch(nsi, /RMDir\s+\/r/i)
   assert.doesNotMatch(nsi, /\$LOCALAPPDATA\\Offlook/i)
 })

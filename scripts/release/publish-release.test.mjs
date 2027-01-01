@@ -6,7 +6,7 @@ import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {buildInfo} from './build-info.mjs'
-import {publish,signingKey,platforms,rehearsal,resolvePlatforms,buildReleaseNotes} from './publish-release.mjs'
+import {publish,signingKey,makeFeed,platforms,rehearsal,resolvePlatforms,buildReleaseNotes} from './publish-release.mjs'
 
 function dummyPE32() {
   const buf = Buffer.alloc(256)
@@ -106,6 +106,133 @@ test('single-platform releases publish only the chosen platform installer, updat
     assert.equal(sums.length,2)
     assert.ok(sums[0].endsWith('  '+expectedInstaller))
     assert.ok(sums[1].endsWith('  '+expectedZip))
+  }
+})
+
+test('single-platform release inherits verified other-platform auto-update archive and blocks cross-page downgrades',async t=>{
+  // Step 1: Historical v0.2.0 (both platforms, build 210) already live.
+  const win211 = fixture(t,{},false,'windows-x64')
+  win211.env.OFFLOOK_VERSION = '0.2.1'
+  win211.env.OFFLOOK_BUILD_NUMBER = '211'
+  // Rebuild windows-x64.zip metadata to match 0.2.1 / build 211.
+  execFileSync('python3',['-I','-c',`
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]+'/windows-x64.zip','w') as z:
+    for p in ['offlook.exe','offlook-cli.exe','offlook-updater.exe','resources/build.json']:
+        z.writestr(p,sys.argv[2])
+`,win211.dir,JSON.stringify(buildInfo(win211.env))])
+
+  const prevMacZip = Buffer.from('signed-macos-zip-v020-build-210')
+  const prevWinZip = Buffer.from('signed-windows-zip-v020-build-210')
+  const prevMacFeed = makeFeed({version:'0.2.0',build:210,channel:'stable'},'macos-arm64',prevMacZip,win211.key)
+  const prevWinFeed = makeFeed({version:'0.2.0',build:210,channel:'stable'},'windows-x64',prevWinZip,win211.key)
+
+  const v020Release = {
+    id: 10, tag_name: 'v0.2.0', draft: false, prerelease: false,
+    assets: [
+      {id: 101, name: 'latest-macos-arm64.json'},
+      {id: 102, name: prevMacFeed.file},
+      {id: 103, name: 'latest-windows-x64.json'},
+      {id: 104, name: prevWinFeed.file},
+    ]
+  }
+  const calls = []
+  const client211 = {
+    get: path => {
+      if (path === 'releases?per_page=100') return [v020Release]
+      if (path === 'releases/latest') return v020Release
+      if (path === 'releases/assets/101') return prevMacFeed
+      if (path === 'releases/assets/103') return prevWinFeed
+      return null
+    },
+    getBytes: path => {
+      if (path === 'releases/assets/102') return prevMacZip
+      throw Error('unexpected binary fetch: ' + path)
+    },
+    gh: (...args) => calls.push(args)
+  }
+
+  const summary = await publish(win211.env, win211.dir, false, client211)
+  assert.deepEqual(summary.platforms, ['windows-x64'])
+  assert.deepEqual(summary.installers, ['Offlook-Setup-0.2.1-windows-x64.exe'])
+  assert.deepEqual(summary.archives, ['Offlook-0.2.1-windows-x64-build211.zip', 'Offlook-0.2.0-macos-arm64.zip'])
+  assert.deepEqual(summary.feeds, ['latest-windows-x64.json', 'latest-macos-arm64.json'])
+  assert.deepEqual(summary.inherited, [{platform:'macos-arm64', version:'0.2.0', build:210, file:'Offlook-0.2.0-macos-arm64.zip'}])
+  assert.deepEqual(readFileSync(join(win211.dir,'release','Offlook-0.2.0-macos-arm64.zip')), prevMacZip)
+  const sums = readFileSync(join(win211.dir,'release','SHA256SUMS.txt'),'utf8')
+  assert.ok(sums.includes(prevMacFeed.sha256 + '  Offlook-0.2.0-macos-arm64.zip\n'))
+  assert.ok(calls[1].some(arg => arg.endsWith('Offlook-0.2.0-macos-arm64.zip')))
+  assert.ok(calls[2].some(arg => arg.endsWith('latest-macos-arm64.json')))
+
+  // Step 2: Subsequent macOS-only release with lower build=205 must be rejected even if previous macOS feed is on page 2.
+  const mac205 = fixture(t,{},false,'macos-arm64')
+  mac205.env.OFFLOOK_VERSION = '0.2.2'
+  mac205.env.OFFLOOK_BUILD_NUMBER = '205'
+  mac205.env.OFFLOOK_UPDATE_SIGNING_KEY = win211.env.OFFLOOK_UPDATE_SIGNING_KEY
+  mac205.env.OFFLOOK_UPDATE_PUBLIC_KEY = win211.env.OFFLOOK_UPDATE_PUBLIC_KEY
+  execFileSync('python3',['-I','-c',`
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]+'/macos-arm64.zip','w') as z:
+    for p in ['MacOS/OfflookDesktop','MacOS/offlook','MacOS/offlook-updater','Resources/build.json']:
+        z.writestr('Offlook.app/Contents/'+p,sys.argv[2])
+`,mac205.dir,JSON.stringify(buildInfo(mac205.env))])
+
+  const winOnlyLatest = {id: 11, tag_name: 'v0.2.1', draft: false, prerelease: false, assets: [{id: 111, name: 'latest-windows-x64.json'}]}
+  const filler = Array.from({length: 99}, (_, i) => ({id: 1000 + i, tag_name: 'v0.0.' + i, draft: false, prerelease: false, assets: []}))
+  const client205 = {
+    get: path => {
+      if (path === 'releases/latest') return winOnlyLatest
+      if (path === 'releases?per_page=100') return [winOnlyLatest, ...filler]
+      if (path === 'releases?per_page=100&page=2') return [v020Release]
+      if (path === 'releases/assets/101') return prevMacFeed
+      return null
+    },
+    getBytes: assert.fail,
+    gh: assert.fail
+  }
+  await assert.rejects(publish(mac205.env, mac205.dir, false, client205), /Build must increase for latest-macos-arm64\.json/)
+})
+
+test('forged or corrupted inherited platform artifacts fail closed before creating any draft',async t=>{
+  const win211 = fixture(t,{},false,'windows-x64')
+  win211.env.OFFLOOK_VERSION = '0.2.1'
+  win211.env.OFFLOOK_BUILD_NUMBER = '211'
+  execFileSync('python3',['-I','-c',`
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]+'/windows-x64.zip','w') as z:
+    for p in ['offlook.exe','offlook-cli.exe','offlook-updater.exe','resources/build.json']:
+        z.writestr(p,sys.argv[2])
+`,win211.dir,JSON.stringify(buildInfo(win211.env))])
+
+  const goodZip = Buffer.from('good-macos-zip')
+  const validFeed = makeFeed({version:'0.2.0',build:210,channel:'stable'},'macos-arm64',goodZip,win211.key)
+  const rogueKey = signingKey(randomBytes(32).toString('base64'))
+  const untrustedFeed = makeFeed({version:'0.2.0',build:210,channel:'stable'},'macos-arm64',goodZip,rogueKey)
+  const tamperedSigFeed = {...validFeed, signed: {...validFeed.signed, signature: Buffer.alloc(64, 1).toString('base64')}}
+  const mismatchedFieldFeed = {...validFeed, versionCode: 999}
+
+  const cases = [
+    {feed: untrustedFeed, bytes: goodZip, err: /untrusted key/},
+    {feed: tamperedSigFeed, bytes: goodZip, err: /Invalid Ed25519 signature/},
+    {feed: mismatchedFieldFeed, bytes: goodZip, err: /field mismatch/},
+    {feed: validFeed, bytes: Buffer.from('tampered-bytes'), err: /hash or size mismatch/},
+  ]
+  for (const c of cases) {
+    const rel = {
+      id: 20, tag_name: 'v0.2.0', draft: false, prerelease: false,
+      assets: [{id: 201, name: 'latest-macos-arm64.json'}, {id: 202, name: c.feed.file}]
+    }
+    const client = {
+      get: path => {
+        if (path === 'releases?per_page=100') return [rel]
+        if (path === 'releases/latest') return rel
+        if (path === 'releases/assets/201') return c.feed
+        return null
+      },
+      getBytes: path => path === 'releases/assets/202' ? c.bytes : assert.fail('unexpected ' + path),
+      gh: assert.fail
+    }
+    await assert.rejects(publish(win211.env, win211.dir, false, client), c.err)
   }
 })
 

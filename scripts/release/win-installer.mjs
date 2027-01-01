@@ -7,6 +7,7 @@ import {validatePE} from './sign-win.mjs'
 export const DEFAULT_INSTALL_DIR = '$LOCALAPPDATA\\Programs\\Offlook'
 export const UNINSTALL_REG_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offlook'
 export const DEFAULT_PUBLISHER = 'AFK-surf'
+export const MANAGED_EXES = ['offlook.exe', 'offlook-cli.exe', 'offlook-updater.exe']
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -36,44 +37,112 @@ export function installerFilename(version) {
   return 'Offlook-Setup-' + version + '-windows-x64.exe'
 }
 
+function psEncodedCommand(script) {
+  return Buffer.from(script, 'utf16le').toString('base64')
+}
+
+// Scoped strictly to processes whose ExecutablePath lies inside $env:OFFLOOK_STOP_DIR (never kills portable copies elsewhere).
+const PS_STOP_GRACEFUL = psEncodedCommand([
+  '$dir = $env:OFFLOOK_STOP_DIR',
+  'if (-not $dir) { exit 0 }',
+  '$prefix = [IO.Path]::GetFullPath($dir).TrimEnd("\\", "/") + "\\"',
+  '$names = @("offlook.exe", "offlook-cli.exe", "offlook-updater.exe")',
+  'Get-CimInstance Win32_Process -Filter "Name=\'offlook.exe\' OR Name=\'offlook-cli.exe\' OR Name=\'offlook-updater.exe\'" -ErrorAction SilentlyContinue | Where-Object {',
+  '  $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and',
+  '  ($names -contains [IO.Path]::GetFileName($_.ExecutablePath).ToLowerInvariant())',
+  '} | ForEach-Object {',
+  '  try {',
+  '    $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue',
+  '    if ($p -and $p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }',
+  '  } catch {}',
+  '}',
+].join('\n'))
+
+const PS_STOP_FORCE = psEncodedCommand([
+  '$dir = $env:OFFLOOK_STOP_DIR',
+  'if (-not $dir) { exit 0 }',
+  '$prefix = [IO.Path]::GetFullPath($dir).TrimEnd("\\", "/") + "\\"',
+  '$names = @("offlook.exe", "offlook-cli.exe", "offlook-updater.exe")',
+  'Get-CimInstance Win32_Process -Filter "Name=\'offlook.exe\' OR Name=\'offlook-cli.exe\' OR Name=\'offlook-updater.exe\'" -ErrorAction SilentlyContinue | Where-Object {',
+  '  $_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and',
+  '  ($names -contains [IO.Path]::GetFileName($_.ExecutablePath).ToLowerInvariant())',
+  '} | ForEach-Object {',
+  '  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}',
+  '}',
+].join('\n'))
+
+function checkTargetsLockedFunction(prefix = '') {
+  const fn = prefix + 'CheckTargetsLocked'
+  const lines = [
+    `Function ${fn}`,
+    '  StrCpy $R0 0',
+  ]
+  for (const exe of MANAGED_EXES) {
+    const nextLbl = 'chk_next_' + exe.replace(/[^a-z0-9]/gi, '_')
+    lines.push(
+      `  IfFileExists "$INSTDIR\\${exe}" 0 ${nextLbl}`,
+      `  SetFileAttributes "$INSTDIR\\${exe}" NORMAL`,
+      '  ClearErrors',
+      `  FileOpen $0 "$INSTDIR\\${exe}" a`,
+      '  IfErrors chk_locked',
+      '  FileClose $0',
+      `${nextLbl}:`,
+    )
+  }
+  lines.push(
+    '  Return',
+    'chk_locked:',
+    '  StrCpy $R0 1',
+    'FunctionEnd',
+  )
+  return lines
+}
+
 function stopRunningFunction(prefix = '') {
   const fn = prefix + 'StopRunningOfflook'
+  const checkFn = prefix + 'CheckTargetsLocked'
   return [
+    ...checkTargetsLockedFunction(prefix),
+    '',
     `Function ${fn}`,
-    '  IfFileExists "$INSTDIR\\offlook.exe" 0 stop_done',
-    '  ClearErrors',
-    '  FileOpen $0 "$INSTDIR\\offlook.exe" a',
-    '  IfErrors stop_try_graceful',
-    '  FileClose $0',
-    '  Goto stop_done',
-    'stop_try_graceful:',
-    '  nsExec::ExecToStack \'"$SYSDIR\\taskkill.exe" /IM offlook.exe\'',
+    `  Call ${checkFn}`,
+    '  IntCmp $R0 0 stop_done',
+    '',
+    '  ; Prefer native 64-bit PowerShell when running under 32-bit WoW64 NSIS.',
+    '  StrCpy $4 "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    '  IfFileExists "$WINDIR\\Sysnative\\WindowsPowerShell\\v1.0\\powershell.exe" 0 +2',
+    '    StrCpy $4 "$WINDIR\\Sysnative\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    '  StrCpy $5 "$INSTDIR"',
+    '  System::Call \'Kernel32::SetEnvironmentVariableW(w "OFFLOOK_STOP_DIR", w r5)\'',
+    '',
+    `  nsExec::ExecToStack '"$4" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${PS_STOP_GRACEFUL}'`,
     '  Pop $1',
     '  Pop $2',
     '  StrCpy $3 0',
     'stop_wait_graceful:',
-    '  ClearErrors',
-    '  FileOpen $0 "$INSTDIR\\offlook.exe" a',
-    '  IfErrors 0 stop_unlocked',
+    `  Call ${checkFn}`,
+    '  IntCmp $R0 0 stop_cleanup',
     '  IntCmp $3 15 stop_try_force',
     '  Sleep 200',
     '  IntOp $3 $3 + 1',
     '  Goto stop_wait_graceful',
     'stop_try_force:',
-    '  nsExec::ExecToStack \'"$SYSDIR\\taskkill.exe" /F /IM offlook.exe\'',
+    `  nsExec::ExecToStack '"$4" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${PS_STOP_FORCE}'`,
     '  Pop $1',
     '  Pop $2',
     '  StrCpy $3 0',
     'stop_wait_force:',
-    '  ClearErrors',
-    '  FileOpen $0 "$INSTDIR\\offlook.exe" a',
-    '  IfErrors 0 stop_unlocked',
-    '  IntCmp $3 10 stop_done',
+    `  Call ${checkFn}`,
+    '  IntCmp $R0 0 stop_cleanup',
+    '  IntCmp $3 15 stop_still_locked',
     '  Sleep 200',
     '  IntOp $3 $3 + 1',
     '  Goto stop_wait_force',
-    'stop_unlocked:',
-    '  FileClose $0',
+    'stop_still_locked:',
+    '  System::Call \'Kernel32::SetEnvironmentVariableW(w "OFFLOOK_STOP_DIR", i 0)\'',
+    '  Abort "Offlook executables in $INSTDIR are still in use. Please close Offlook and retry."',
+    'stop_cleanup:',
+    '  System::Call \'Kernel32::SetEnvironmentVariableW(w "OFFLOOK_STOP_DIR", i 0)\'',
     'stop_done:',
     'FunctionEnd',
   ]
@@ -87,10 +156,12 @@ function uninstallSection() {
     '  SetShellVarContext current',
     '  Call un.StopRunningOfflook',
     '',
-    '  ; Only delete installed application files; never touch %LOCALAPPDATA%\\Offlook user data.',
+    '  ; Only delete installed application files and Invar updater markers; never touch %LOCALAPPDATA%\\Offlook user data.',
     '  Delete "$INSTDIR\\offlook.exe"',
     '  Delete "$INSTDIR\\offlook-cli.exe"',
     '  Delete "$INSTDIR\\offlook-updater.exe"',
+    '  Delete "$INSTDIR\\.invar-installed-files"',
+    '  Delete "$INSTDIR\\.invar-build-id"',
     '  Delete "$INSTDIR\\resources\\build.json"',
     '  RMDir "$INSTDIR\\resources"',
     '  Delete "$INSTDIR\\Uninstall.exe"',
@@ -189,6 +260,10 @@ export function generateNsisScript(opts) {
     '  SetShellVarContext current',
     '  Call StopRunningOfflook',
     '',
+    '  ; Clear stale Invar portable updater markers before overwriting binaries.',
+    '  Delete "$INSTDIR\\.invar-installed-files"',
+    '  Delete "$INSTDIR\\.invar-build-id"',
+    '',
     '  SetOutPath "$INSTDIR"',
     `  File "${srcDir}\\offlook.exe"`,
     `  File "${srcDir}\\offlook-cli.exe"`,
@@ -243,7 +318,7 @@ function readBuildMeta(releaseDir) {
   const meta = JSON.parse(readFileSync(infoPath, 'utf8'))
   const iconPath = join(releaseDir, 'offlook.ico')
   if (!existsSync(iconPath)) throw Error('Missing icon file: ' + iconPath)
-  for (const bin of ['offlook.exe', 'offlook-cli.exe', 'offlook-updater.exe']) {
+  for (const bin of MANAGED_EXES) {
     validatePE(join(releaseDir, bin))
   }
   return {version: meta.version, build: meta.build, iconPath}

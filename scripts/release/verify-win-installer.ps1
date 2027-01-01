@@ -11,7 +11,7 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $absInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
 
 $tempBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
-$installDir = Join-Path $tempBase ("offlook-inst-e2e-" + $PID)
+$installDir = Join-Path $tempBase ("offlook inst e2e " + $PID)
 if (Test-Path -LiteralPath $installDir) { Remove-Item -Recurse -Force -LiteralPath $installDir }
 
 $userDataDir = Join-Path $env:LOCALAPPDATA "Offlook"
@@ -87,6 +87,22 @@ try {
         & node (Join-Path $root "scripts\release\sign-win.mjs") --verify --files @installedBins
         if ($LASTEXITCODE -ne 0) { throw "Authenticode verification of installed binaries failed" }
     }
+
+    # Simulate Invar portable updater markers left after in-app updates: verify both overwrite-install and uninstall clear them.
+    $invarFiles = Join-Path $installDir ".invar-installed-files"
+    $invarBuild = Join-Path $installDir ".invar-build-id"
+    Set-Content -LiteralPath $invarFiles -Value "offlook.exe`n" -Encoding UTF8
+    Set-Content -LiteralPath $invarBuild -Value "200`n" -Encoding UTF8
+
+    $upgrade = Start-Process -FilePath $absInstaller -ArgumentList "/S /D=$installDir" -Wait -PassThru
+    if ($upgrade.ExitCode -ne 0) { throw "Silent upgrade install failed with exit code $($upgrade.ExitCode)" }
+    if ((Test-Path -LiteralPath $invarFiles) -or (Test-Path -LiteralPath $invarBuild)) {
+        throw "Overwrite install did not clear stale .invar-* markers"
+    }
+
+    # Re-create .invar-* markers before uninstall so RMDir "$INSTDIR" proves uninstall removes them too.
+    Set-Content -LiteralPath $invarFiles -Value "offlook.exe`n" -Encoding UTF8
+    Set-Content -LiteralPath $invarBuild -Value "200`n" -Encoding UTF8
 
     Write-Host "Uninstalling silently from $installDir ..."
     $uninst = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru

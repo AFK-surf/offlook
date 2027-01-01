@@ -19,7 +19,7 @@ The job creates a draft for the build commit and uploads the selected platform a
 
 1. User-facing installers: `Offlook-<version>-macos-arm64.dmg` (UDZO disk image with `Offlook.app` and `/Applications` symlink) and/or `Offlook-Setup-<version>-windows-x64.exe` (per-user NSIS installer to `%LOCALAPPDATA%\Programs\Offlook`, isolated from `%LOCALAPPDATA%\Offlook` user mail data).
 2. Auto-updater archives and checksums: `Offlook-<version>-macos-arm64.zip`, `Offlook-<version>-windows-x64-build<NN>.zip` (Invar reads the trial build number from the ZIP basename), and `SHA256SUMS.txt` covering all installers and update archives.
-3. Signed manifests: `latest-macos-arm64.json` and/or `latest-windows-x64.json`. Each signed manifest continues to reference its platform `.zip` archive.
+3. Signed manifests: `latest-macos-arm64.json` and/or `latest-windows-x64.json`. Each signed manifest continues to reference its platform `.zip` archive. For single-platform releases, if the unselected platform already has a live release history, its latest Ed25519-verified manifest and `.zip` archive are automatically carried forward so `/releases/latest` never 404s for the other platform.
 
 One final edit publishes the draft as latest. On failure the job attempts to remove the unpublished draft and keeps any existing Git tag or live release intact.
 

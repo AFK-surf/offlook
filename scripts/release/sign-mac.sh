@@ -11,14 +11,16 @@ for arg in "$@"; do
   esac
 done
 fail() { echo "$1" >&2; exit 1; }
+if ! $required; then
+  echo "Dry run (--require-signing not set), keeping ad hoc signature"
+  exit 0
+fi
 if [[ -n ${MAC_DEVELOPER_P12_B64:-} && -n ${MAC_DEVELOPER_P12_PASSWORD:-} && -n ${MAC_SIGNING_SHA1:-} ]]; then
   use_p12=true
 elif [[ -n ${MACOS_DEVELOPER_ID_KEYCHAIN_B64_1:-} && -n ${MACOS_DEVELOPER_ID_KEYCHAIN_B64_2:-} && -n ${KEYCHAIN_PASSWORD_AFK:-} ]]; then
   use_p12=false
 else
-  if $required; then fail "Missing Developer ID P12, password and SHA1 or complete split keychain credentials"; fi
-  echo "Dry run without Developer ID credentials, keeping ad hoc signature"
-  exit 0
+  fail "Missing Developer ID P12, password and SHA1 or complete split keychain credentials"
 fi
 if $notarize; then
   [[ -n ${ASC_PRIVATE_KEY_B64:-} && -n ${ASC_KEY_ID:-} && -n ${ASC_ISSUER_ID:-} ]] || fail "Missing ASC notarization credentials"
@@ -116,9 +118,11 @@ if $notarize; then
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"
 fi
+# Clear stale unsigned/ad-hoc artifacts before writing signed outputs so a failed run never leaves mixed states.
+out_dir="$(dirname "$app")"
+rm -f "$out_dir/Offlook-mac.zip" "$out_dir/Offlook-mac.dmg"
 # The published ZIP must contain the final signature and, if requested, the ticket.
 ditto -c -k --keepParent "$app" "$tmp/Offlook-mac.zip"
-mv "$tmp/Offlook-mac.zip" "$(dirname "$app")/Offlook-mac.zip"
 
 # Build the user-facing DMG from the signed/stapled .app, then sign and notarize the DMG itself.
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -131,4 +135,5 @@ if $notarize; then
   xcrun stapler validate "$tmp/Offlook-mac.dmg"
   spctl --assess --type open --context context:primary-signature --verbose=2 "$tmp/Offlook-mac.dmg"
 fi
-mv "$tmp/Offlook-mac.dmg" "$(dirname "$app")/Offlook-mac.dmg"
+mv -f "$tmp/Offlook-mac.zip" "$out_dir/Offlook-mac.zip"
+mv -f "$tmp/Offlook-mac.dmg" "$out_dir/Offlook-mac.dmg"

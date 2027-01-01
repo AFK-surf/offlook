@@ -8,14 +8,11 @@ verify_dmg() {
   local dmg="$1"
   [[ -s "$dmg" ]] || fail "DMG missing or empty: $dmg"
   DMG_MNT=$(mktemp -d)
-  DMG_MOUNTED=false
   cleanup_verify() {
     local rc=$?
-    if [[ "${DMG_MOUNTED:-false}" == true && -n "${DMG_MNT:-}" ]]; then
-      hdiutil detach "$DMG_MNT" -quiet 2>/dev/null || hdiutil detach "$DMG_MNT" -force -quiet 2>/dev/null || true
-    fi
     if [[ -n "${DMG_MNT:-}" ]]; then
-      rmdir "$DMG_MNT" 2>/dev/null || rm -rf "$DMG_MNT"
+      hdiutil detach "$DMG_MNT" -quiet 2>/dev/null || hdiutil detach "$DMG_MNT" -force -quiet 2>/dev/null || true
+      rmdir "$DMG_MNT" 2>/dev/null || true
     fi
     exit "$rc"
   }
@@ -24,7 +21,6 @@ verify_dmg() {
   trap 'exit 143' TERM
 
   hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$DMG_MNT" "$dmg" >/dev/null
-  DMG_MOUNTED=true
   [[ -d "$DMG_MNT/Offlook.app" ]] || fail "DMG missing Offlook.app"
   [[ -x "$DMG_MNT/Offlook.app/Contents/MacOS/OfflookDesktop" ]] || fail "DMG missing OfflookDesktop binary"
   [[ -s "$DMG_MNT/Offlook.app/Contents/Resources/build.json" ]] || fail "DMG missing build.json"
@@ -34,7 +30,6 @@ verify_dmg() {
   [[ "$target" == "/Applications" ]] || fail "Applications symlink points to '$target', expected '/Applications'"
   codesign --verify --deep --strict "$DMG_MNT/Offlook.app"
   hdiutil detach "$DMG_MNT" -quiet
-  DMG_MOUNTED=false
   echo "build-dmg.sh: verified $dmg (Offlook.app + /Applications symlink)"
 }
 

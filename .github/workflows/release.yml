@@ -103,6 +103,7 @@ jobs:
       OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
       OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
       OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
+      SIGN_MAC: ${{ github.event_name == 'workflow_dispatch' && (inputs.require_mac_signing || inputs.publish_release) && 'true' || 'false' }}
     steps:
       - name: Record job start
         shell: bash
@@ -147,9 +148,9 @@ jobs:
         run: |
           bash scripts/build-mac.sh
           OFFLOOK_TEST_CLI="$PWD/out/build/Offlook.app/Contents/MacOS/offlook" "$PIONC" test cmd/mail_app
-      - name: Sign, notarize, and verify DMG
+      - name: Sign and notarize macOS app and DMG
+        if: env.SIGN_MAC == 'true'
         env:
-          REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.require_mac_signing && 'true' || 'false' }}
           MAC_DEVELOPER_P12_B64: ${{ secrets.MAC_DEVELOPER_P12_B64 }}
           MAC_DEVELOPER_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_P12_PASSWORD }}
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
@@ -160,12 +161,10 @@ jobs:
           ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+        run: bash scripts/release/sign-mac.sh --require-signing --notarize
+      - name: Stage and verify macOS archives and DMG
+        timeout-minutes: 3
         run: |
-          if [[ "$PUBLISH" == true || "$REQUIRED" == true ]]; then
-            bash scripts/release/sign-mac.sh --require-signing --notarize
-          else
-            bash scripts/release/sign-mac.sh
-          fi
           mv out/build/Offlook-mac.zip out/macos-arm64.zip
           mv out/build/Offlook-mac.dmg out/macos-arm64.dmg
           bash scripts/release/build-dmg.sh --verify out/macos-arm64.dmg
@@ -277,11 +276,14 @@ jobs:
           git -C "$src" checkout -q FETCH_HEAD
           test "$(git -C "$src" rev-parse HEAD)" = "$JSIGN_REV"
           (cd "$src" && mvn -B -q -DskipTests -pl jsign -am package)
-          cp "$src"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign.jar"
+          cp "$src"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign.jar.tmp"
+          mv -f "$RUNNER_TEMP/jsign.jar.tmp" "$RUNNER_TEMP/jsign.jar"
       - name: Verify Jsign jar
         if: env.SIGN_WIN == 'true'
         shell: bash
-        run: java -jar "$RUNNER_TEMP/jsign.jar" --version
+        run: |
+          python -I -c "import sys, os, zipfile; p=sys.argv[1]; assert os.path.isfile(p) and not os.path.islink(p); z=zipfile.ZipFile(p); assert z.testzip() is None and 'net/jsign/JsignCLI.class' in z.namelist()" "$RUNNER_TEMP/jsign.jar"
+          java -jar "$RUNNER_TEMP/jsign.jar" --version
       - name: Certum SimplySign (app binaries and Uninstall.exe)
         if: env.SIGN_WIN == 'true'
         env:

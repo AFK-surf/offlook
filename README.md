@@ -39,7 +39,7 @@ pionc test .
 pionc check cmd/mail_app
 pionc test cmd/mail_app
 
-# macOS bundle (out/Release/Offlook, out/build/Offlook.app, out/build/Offlook-mac.zip)
+# macOS bundle (out/Release/Offlook, out/build/Offlook.app, out/build/Offlook-mac.zip, out/build/Offlook-mac.dmg)
 bash scripts/build-mac.sh
 
 # Windows MSVC executable (out/Release/offlook.exe, out/build/Offlook-win-x64.zip) + tests

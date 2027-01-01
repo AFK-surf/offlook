@@ -94,5 +94,34 @@ test('legacy keychain, rejected app or DMG notarization restore search order',t=
   assert.equal(dmgFail.status,1)
   assert.match(dmgFail.stderr,/Offlook-mac\.dmg/)
   assert.match(dmgFail.stderr,/submission log 12345678/)
+  assert.ok(!existsSync(join(dmgFail.dir,'out/build/Offlook-mac.zip')))
   assert.ok(!existsSync(join(dmgFail.dir,'out/build/Offlook-mac.dmg')))
+})
+
+test('without --require-signing, sign-mac.sh never unlocks keychains even when real-format secrets are in env',t=>{
+  const dir = mkdtempSync(join(tmpdir(),'offlook-dry-sign-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const bin = join(dir,'scripts/release')
+  mkdirSync(bin,{recursive:true})
+  mkdirSync(join(dir,'out/build/Offlook.app/Contents/MacOS'),{recursive:true})
+  copyFileSync('scripts/release/sign-mac.sh',join(bin,'sign-mac.sh'))
+  for (const tool of ['security','codesign','xcrun','hdiutil']) {
+    writeFileSync(join(bin,tool),'#!/bin/bash\necho "FORBIDDEN '+tool+'" >> "$LOG"\nexit 99\n',{mode:0o755})
+  }
+  const logFile = join(dir,'forbidden.log')
+  const env = {
+    PATH: bin + ':/usr/bin:/bin',
+    TMPDIR: dir,
+    LOG: logFile,
+    MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: 'ZmFrZS1rZXljaGFpbi0x',
+    MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: 'ZmFrZS1rZXljaGFpbi0y',
+    KEYCHAIN_PASSWORD_AFK: 'fixture-pass',
+    MAC_DEVELOPER_P12_B64: 'ZmFrZS1wMTI=',
+    MAC_DEVELOPER_P12_PASSWORD: 'fixture-p12-pass',
+    MAC_SIGNING_SHA1: 'A'.repeat(40),
+  }
+  const res = spawnSync('/bin/bash',[join(bin,'sign-mac.sh')],{env,encoding:'utf8',timeout:10000})
+  assert.equal(res.status,0,res.stderr)
+  assert.match(res.stdout,/Dry run \(--require-signing not set\)/)
+  assert.ok(!existsSync(logFile),'must never invoke security, codesign, xcrun, or hdiutil without --require-signing')
 })
