@@ -1105,3 +1105,92 @@ test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback w
   }
   t.dispose()
 }
+
+test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-accounts pass desktop_audit + laid==0 + idle_2s==0 with zero bare-letter placeholders" {
+  let assert_no_bare_provider_letters = fn(t : ui::Tester) -> Unit {
+    for d in t.drawn() {
+      if d.words == "G" || d.words == "M" || d.words == "@" {
+        panic("forbidden bare-letter provider placeholder rendered: '\{d.words}'")
+      }
+    }
+  }
+  let assert_steady_laid_zero = fn(t : ui::Tester, label : String) -> Unit {
+    t.frame()
+    let p = t.frame_perf()
+    let laid = if p.tree_laid > p.laid { p.tree_laid } else { p.laid }
+    if laid != 0 {
+      panic("expected steady-state laid == 0 in \{label}, got \{laid}")
+    }
+  }
+
+  // 1. 0-account onboarding (light & dark)
+  let state_onboard = MailUiState::demo(theme_mode=ThemeMode::Light, empty_accounts=true)
+  let t_onboard = ui::Tester::tree(
+    fn(root) { MailAppView(root, state_onboard, body_slot=demo_body_slot()) },
+    w=1440.0,
+    h=900.0,
+    words_over_held=false,
+  )
+  step_frames(t_onboard)
+  desktop_audit::walk_on(t_onboard, 12)
+  desktop_audit::assert_desktop_native(t_onboard, label="offlook-onboarding-light-icons")
+  assert_no_hygiene_slop(t_onboard)
+  assert_no_bare_provider_letters(t_onboard)
+  desktop_audit::assert_idle_quiet(t_onboard, ms=2000.0, most=0, label="offlook-onboarding-light-icons-idle")
+  assert_steady_laid_zero(t_onboard, "onboarding-light")
+
+  state_onboard.theme_mode.set(ThemeMode::Dark)
+  step_frames(t_onboard)
+  desktop_audit::walk_on(t_onboard, 12)
+  desktop_audit::assert_desktop_native(t_onboard, label="offlook-onboarding-dark-icons")
+  assert_no_hygiene_slop(t_onboard)
+  assert_no_bare_provider_letters(t_onboard)
+  desktop_audit::assert_idle_quiet(t_onboard, ms=2000.0, most=0, label="offlook-onboarding-dark-icons-idle")
+  assert_steady_laid_zero(t_onboard, "onboarding-dark")
+  t_onboard.dispose()
+
+  // 2. Add Account modal (PickProvider + OAuthWaiting) & Manage Accounts modal
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = ui::Tester::tree(
+    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
+    w=1440.0,
+    h=900.0,
+    words_over_held=false,
+  )
+  step_frames(t)
+
+  state.open_add_account()
+  for _ in 0..<40 {
+    t.frame()
+  }
+  desktop_audit::walk_on(t, 12)
+  desktop_audit::assert_desktop_native(t, label="offlook-add-account-picker-icons")
+  assert_no_hygiene_slop(t)
+  assert_no_bare_provider_letters(t)
+  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-add-account-picker-idle")
+  assert_steady_laid_zero(t, "add-account-picker")
+
+  // Enter OAuth waiting state (shows compact provider icon beside spinner)
+  t.tap_text("Google")
+  step_frames(t)
+  assert_contains_text(t, "正在等待系统浏览器完成 Google 授权")
+  assert_no_bare_provider_letters(t)
+  desktop_audit::assert_desktop_native(t, label="offlook-oauth-waiting-icons")
+  state.add_dialog.close()
+  for _ in 0..<40 {
+    t.frame()
+  }
+
+  // Open Manage Accounts modal (each row displays its provider vector icon)
+  state.open_manage_accounts()
+  for _ in 0..<40 {
+    t.frame()
+  }
+  desktop_audit::walk_on(t, 12)
+  desktop_audit::assert_desktop_native(t, label="offlook-manage-accounts-icons")
+  assert_no_hygiene_slop(t)
+  assert_no_bare_provider_letters(t)
+  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-manage-accounts-icons-idle")
+  assert_steady_laid_zero(t, "manage-accounts")
+  t.dispose()
+}

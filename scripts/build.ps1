@@ -177,7 +177,16 @@ if ($p.ExitCode -ne 0) {
     throw "build failed (exit $($p.ExitCode)); full log in $buildLog"
 }
 
-# Embed RT_RCDATA "INVAR_ENV" PE resource so Invar's Windows host reads AppUserModelID & app name at runtime.
+# Generate deterministic multi-size Offlook .ico from the shared vector source.
+$icoOut = Join-Path $outDir "offlook.ico"
+$pyCmd = Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $pyCmd) { throw "python/python3 not found (required to generate offlook.ico)" }
+& $pyCmd.Source (Join-Path $root "scripts\generate-app-icon.py") --ico $icoOut
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $icoOut) -or (Get-Item $icoOut).Length -eq 0) {
+    throw "failed to generate $icoOut"
+}
+
+# Embed RT_RCDATA "INVAR_ENV" and RT_ICON / RT_GROUP_ICON PE resources into offlook.exe.
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -186,11 +195,17 @@ public static class OfflookPeRes {
     public static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr lpType, string lpName, ushort wLanguage, byte[] lpData, uint cbData);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "UpdateResourceW", SetLastError = true)]
+    public static extern bool UpdateResourceByIdW(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, byte[] lpData, uint cbData);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
 }
 "@
 $envBytes = [System.Text.Encoding]::UTF8.GetBytes("INVAR_APP_ID=surf.afk.offlook`nINVAR_APP_NAME=Offlook`n")
+$icoBytes = [System.IO.File]::ReadAllBytes($icoOut)
+$icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
+if ($icoCount -lt 1) { throw "invalid .ico file (0 images): $icoOut" }
+
 $hUpd = [OfflookPeRes]::BeginUpdateResourceW($exeOut, $false)
 if ($hUpd -eq [IntPtr]::Zero) {
     throw "BeginUpdateResourceW failed for $exeOut (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
@@ -199,6 +214,30 @@ $okRes = [OfflookPeRes]::UpdateResourceW($hUpd, [IntPtr]10, "INVAR_ENV", [uint16
 if (-not $okRes) {
     [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
     throw "UpdateResourceW(INVAR_ENV) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+}
+
+$grpStream = New-Object System.IO.MemoryStream
+$grpStream.Write($icoBytes, 0, 6)
+for ($i = 0; $i -lt $icoCount; $i++) {
+    $entryOff = 6 + $i * 16
+    $imgSize = [BitConverter]::ToInt32($icoBytes, $entryOff + 8)
+    $imgOff = [BitConverter]::ToInt32($icoBytes, $entryOff + 12)
+    $imgBuf = New-Object byte[] $imgSize
+    [Array]::Copy($icoBytes, $imgOff, $imgBuf, 0, $imgSize)
+    $iconId = $i + 1
+    if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]3, [IntPtr]$iconId, [uint16]1033, $imgBuf, [uint32]$imgBuf.Length)) {
+        [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
+        throw "UpdateResourceW(RT_ICON #$iconId) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    }
+    $grpStream.Write($icoBytes, $entryOff, 12)
+    $idBytes = [BitConverter]::GetBytes([uint16]$iconId)
+    $grpStream.Write($idBytes, 0, 2)
+}
+$grpBytes = $grpStream.ToArray()
+$grpStream.Dispose()
+if (-not [OfflookPeRes]::UpdateResourceByIdW($hUpd, [IntPtr]14, [IntPtr]1, [uint16]1033, $grpBytes, [uint32]$grpBytes.Length)) {
+    [void][OfflookPeRes]::EndUpdateResourceW($hUpd, $true)
+    throw "UpdateResourceW(RT_GROUP_ICON #1) failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
 }
 if (-not [OfflookPeRes]::EndUpdateResourceW($hUpd, $false)) {
     throw "EndUpdateResourceW failed (win32 $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
