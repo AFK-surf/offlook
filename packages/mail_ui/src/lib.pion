@@ -112,7 +112,15 @@ pub fn MailAppView(
       state.send_reply()
       return true
     }
-    false
+    let snap=state.snapshot.untracked()
+    match pending_for(snap,snap.selected_thread_id.unwrap_or("")){
+      Some(a)=>match state.agent_fields.get(a.draft.draft_id){
+        Some(field) if field.focused()=>{state.confirm_agent(a,field)
+          true}
+        _=>false
+      }
+      None=>false
+    }
   })
   let _ = root.on_action("mail.undo", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }

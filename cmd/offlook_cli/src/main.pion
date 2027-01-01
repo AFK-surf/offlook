@@ -1,0 +1,184 @@
+import "os"
+import "json"
+import "fs"
+import "fs_ops"
+import "mail_store"
+import "mail_core"
+import "strs"
+
+fn param_schema(kind:String)->json::JsonValue{
+  match kind {
+    "integer"=>.JObj([json::field("type",.JStr("integer")),json::field("minimum",.JInt(1L)),json::field("maximum",.JInt(2147483647L))])
+    "array"=>.JObj([json::field("type",.JStr("array")),json::field("items",param_schema("string")),json::field("minItems",.JInt(1L))])
+    "folder"|"action"=>.JObj([json::field("type",.JStr("string")),json::field("enum",strings(if kind=="folder"{folders}else{actions}))])
+    _=>.JObj([json::field("type",.JStr("string"))])
+  }
+}
+
+fn tools_list()->json::JsonValue{
+  let tools:Array[json::JsonValue]=[]
+  for op in operations(){
+    let props:Array[json::JsonField]=[]
+    for p in op.params{props.push(json::field(p.0,param_schema(p.1)))}
+    let schema=[json::field("type",.JStr("object")),json::field("properties",.JObj(props)),json::field("required",strings(op.required)),json::field("additionalProperties",.JBool(false))]
+    if op.name=="draft"{
+      schema.push(json::field("oneOf",.JArr([.JObj([json::field("required",strings(["reply"]))]),.JObj([json::field("required",strings(["account","to","subject"]))])])))
+    }
+    tools.push(.JObj([json::field("name",.JStr("offlook_"+op.name)),json::field("description",.JStr(op.description)),json::field("inputSchema",.JObj(schema))]))
+  }
+  .JObj([json::field("tools",.JArr(tools))])
+}
+
+fn includes(xs:Array[String],s:String)->Bool{
+  for x in xs {if s==x{return true}}
+  false
+}
+
+fn valid(kind:String,v:json::JsonValue)->Bool{
+  match (kind,v){
+    ("array",.JArr(xs))=>{
+      for x in xs{if json::as_str(x).unwrap_or("").trim()==""{return false}}
+      !xs.is_empty()
+    }
+    ("integer",.JInt(n))=>n>0L && n<=2147483647L
+    ("folder",.JStr(s))=>includes(folders,s)
+    ("action",.JStr(s))=>includes(actions,s)
+    ("string",.JStr(_))=>true
+    _=>false
+  }
+}
+
+fn run(name:String,v:json::JsonValue,dir:String,actor_name:String,now:Int64)->Result[json::JsonValue,String]{
+  for op in operations(){
+    if op.name!=name{continue}
+    let fields=match v{.JObj(xs)=>xs _=>return Err("expected object")}
+    let seen:Map[String,Bool]=Map::new()
+    for f in fields{
+      let mut ok=false
+      for p in op.params{if p.0==f.key{ok=valid(p.1,f.value)}}
+      if !ok || seen.contains(f.key){return Err("invalid or duplicate parameter: "+f.key)}
+      seen.set(f.key,true)
+    }
+    for k in op.required{if !seen.contains(k){return Err("missing "+k)}}
+    match fs_ops::mkdir_p(dir,mode=448){Ok(_)=>() Err(e)=>return Err(e.message())}
+    // Reopen on every tool call so a long-lived MCP process sees the latest App sync.
+    let hydrate=name=="search" && !mail_core::parse_query(str(v,"query")).terms.is_empty()
+    let store=match mail_store::MailStore::open(strs::trim_suffix(dir,"/")+"/offlook.db",external=true,hydrate=hydrate){
+      Ok(s)=>s Err(e)=>return Err(e.message())
+    }
+    let result=(op.execute)(Context::{store,dir,actor:actor_name,now},v)
+    let _=store.close()
+    return match result{Ok(out)=>Ok(out) Err(e)=>Err(e.message())}
+  }
+  Err("unknown operation")
+}
+
+fn rpc_error(id:json::JsonValue,code:Int64,msg:String)->String{
+  json::stringify(.JObj([json::field("jsonrpc",.JStr("2.0")),json::field("id",id),json::field("error",.JObj([json::field("code",.JInt(code)),json::field("message",.JStr(msg))]))]))
+}
+
+fn rpc(line:String,dir:String,actor_name:String,now:Int64)->String{
+  let v=match json::parse(line){Ok(x)=>x Err(_)=>return rpc_error(.JNull,-32700L,"Parse error")}
+  let id=field(v,"id")
+  let params=field(v,"params")
+  let method=str(v,"method")
+  if str(v,"jsonrpc")!="2.0" || method==""{return rpc_error(.JNull,-32600L,"Invalid Request")}
+  if json::obj_get(v,"id") is None{return ""}
+  let result:json::JsonValue=match method{
+    "initialize"=>.JObj([
+      json::field("protocolVersion",.JStr("2025-06-18")),json::field("capabilities",.JObj([json::field("tools",.JObj([]))])),
+      json::field("serverInfo",.JObj([json::field("name",.JStr("offlook")),json::field("version",.JStr("0.2.0"))]))
+    ])
+    "ping"=>.JObj([])
+    "tools/list"=>tools_list()
+    "tools/call"=>{
+      let name=str(params,"name")
+      if !name.starts_with("offlook_"){return rpc_error(id,-32602L,"Invalid tool")}
+      let args=json::obj_get(params,"arguments").unwrap_or(.JObj([]))
+      let (text,failed)=match run(name.slice(8,name.length()),args,dir,actor_name,now){
+        Ok(x)=>(json::stringify(x),false)
+        Err(e)=>(e,true)
+      }
+      .JObj([json::field("content",.JArr([.JObj([json::field("type",.JStr("text")),json::field("text",.JStr(text))])])),json::field("isError",.JBool(failed))])
+    }
+    _=>return rpc_error(id,-32601L,"Method not found")
+  }
+  json::stringify(.JObj([json::field("jsonrpc",.JStr("2.0")),json::field("id",id),json::field("result",result)]))
+}
+
+fn serve(w:World,dir:String,actor_name:String)->Int{
+  let mut line=StringBuilder::new()
+  while true{
+    let bytes=match os::stdin_read(w,16384){Ok(Some(b))=>b Ok(None)=>break Err(_)=>return 1}
+    let mut start=0
+    let mut i=0
+    while i<bytes.length(){
+      if bytes[i].to_int()==10{
+        line.write_string(bytes.slice(start,i).to_string())
+        let reply=rpc(line.to_string(),dir,actor_name,clock_now_ms(w))
+        if reply!=""{if os::stdout_write_str(w,reply+"\n") is Err(_){return 1}}
+        line=StringBuilder::new()
+        start=i+1
+      }
+      i=i+1
+    }
+    line.write_string(bytes.slice(start,bytes.length()).to_string())
+  }
+  0
+}
+
+fn cli(w:World,args:Array[String])->Result[Int,String]{
+  let mut dir=mail_core::data_dir(os::os_name(),fn(k){env_get(w,k).unwrap_or("")})
+  let mut actor_name=env_get(w,"OFFLOOK_ACTOR").unwrap_or("").trim()
+  let mut name=""
+  let fields:Array[json::JsonField]=[]
+  let positional:Array[String]=[]
+  let mut i=1
+  while i<args.length(){
+    let a=args[i]
+    i=i+1
+    if a=="--json"{continue}
+    if !a.starts_with("--"){
+      if name==""{name=a}else{positional.push(a)}
+      continue
+    }
+    let key=a.slice(2,a.length())
+    if key=="help"{
+      for op in operations(){let _=os::stdout_write_str(w,op.name+"  "+op.description+"\n")}
+      return Ok(0)
+    }
+    if includes(actions,key){fields.push(json::field("action",.JStr(key)))
+      continue}
+    if i>=args.length(){return Err("missing value for "+a)}
+    let value=args[i]
+    i=i+1
+    match key{
+      "data-dir"=>dir=value
+      "actor"=>actor_name=value.trim()
+      "body-file"=>{
+        if name!="draft"{return Err("expected draft")}
+        let body=match fs::read_to_string(w,value){Ok(s)=>s Err(_)=>return Err("cannot read body file")}
+        fields.push(json::field("body",.JStr(body)))
+      }
+      "limit"=>fields.push(json::field(key,json::parse(value).unwrap_or(.JNull)))
+      _=>fields.push(json::field(key,.JStr(value)))
+    }
+  }
+  if actor_name==""{actor_name="Agent"}
+  if name=="mcp" && fields.is_empty() && positional.is_empty(){return Ok(serve(w,dir,actor_name))}
+  if !positional.is_empty(){
+    if name=="search" && positional.length()==1{fields.push(json::field("query",.JStr(positional[0])))}
+    else{fields.push(json::field("thread_ids",strings(positional)))}
+  }
+  let result=run(name,.JObj(fields),dir,actor_name,clock_now_ms(w))?
+  let _=os::stdout_write_str(w,json::stringify(result)+"\n")
+  Ok(0)
+}
+
+pub fn main(w:World)->Int{
+  match cli(w,world_args(w)){
+    Ok(n)=>n
+    Err(e)=>{let _=os::stderr_write_str(w,e+"\n")
+      1}
+  }
+}

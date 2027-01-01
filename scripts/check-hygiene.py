@@ -11,6 +11,7 @@ Checks:
 from pathlib import Path
 import re
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -101,8 +102,27 @@ def check_workflows():
     return errors
 
 
+def check_cli():
+    """The CLI must stay local, including dependencies of sibling packages."""
+    allowed = {"json", "os", "fs", "mail_core", "mail_store", "mail_html", "fs_ops",
+               "strs", "sqlite", "fts", "html", "ical", "url", "base64"}
+    errors = []
+    for path in [ROOT / "cmd/offlook_cli/pion.toml", *(
+            ROOT / "packages" / pkg / "pion.toml" for pkg in ("mail_core", "mail_store", "mail_html"))]:
+        manifest = tomllib.loads(path.read_text())
+        for group in ("dependencies", "dev-dependencies"):
+            for name, src in manifest.get(group, {}).items():
+                if name not in allowed or not (src == {"workspace": True} or src == {"std": True}):
+                    errors.append(f"{path.name}: unexpected CLI dependency {name}")
+        for name in manifest.get("native", {}).get("allow_deps", []):
+            if name not in {"sqlite", "fs_ops"}:
+                errors.append(f"unexpected native CLI dependency {name}")
+    return errors
+
+
 def main():
     errors = []
+    errors.extend(check_cli())
     errors.extend(check_text_hygiene())
     errors.extend(check_workflows())
     if errors:

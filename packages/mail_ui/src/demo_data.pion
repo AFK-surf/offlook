@@ -564,7 +564,7 @@ pub fn build_snapshot(
       }
     }
   }
-  mail_core::MailboxSnapshot::{
+  mail_core::MailboxSnapshot::{pending_drafts:[],
     accounts,
     active_account_id,
     active_folder,
@@ -1026,6 +1026,7 @@ pub fn build_demo_state(
     }
     logical_now_ms.v = logical_now_ms.v + 1L
     match cmd {
+      .ReviewAgentDraft(_) | .ConfirmAgentDraft(_,_) | .DiscardAgentDraft(_) => ()
       .SelectAccount(aid) => {
         active_acct.v = aid
         selected_tid.v = None

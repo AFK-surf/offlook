@@ -192,7 +192,7 @@ jobs:
         timeout-minutes: 3
         with:
           name: Offlook-windows
-          path: offlook/out/build/Offlook-win.zip
+          path: offlook/out/build/Offlook-win-x64.zip
           if-no-files-found: error
 
       - name: Check 60s duration target

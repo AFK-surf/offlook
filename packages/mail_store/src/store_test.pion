@@ -1019,6 +1019,9 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
   assert(claimed.length() == 1)
   assert(claimed[0].id == id2)
   assert(claimed[0].state == .Sending)
+  let client=match MailStore::open(db_path,external=true){Ok(s)=>s Err(e)=>panic(e.message())}
+  let _=client.close()
+  assert(store1.get_outbox_item(id2)==Ok(Some(claimed[0])))
   let _ = store1.close()
 
   // Reopen: stale `sending` row is automatically marked `failed` (never silently resent).

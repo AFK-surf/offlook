@@ -133,6 +133,10 @@ pub struct MailUiState {
   pub compose_from_menu : desktop_ui::MenuCard
   pub compose_dialog : desktop_ui::DialogHost
   pub add_dialog : desktop_ui::DialogHost
+  pub agent_dialog:desktop_ui::DialogHost
+  pub cli_path:signals::Ref[String]
+  agent_fields:Map[String,ui::Field]
+  review_request:signals::Signal[Int]
   pub manage_dialog : desktop_ui::DialogHost
   pub confirm_remove_dialog : desktop_ui::AlertDialogHost
   pub notices : desktop_ui::SonnerHost
@@ -257,6 +261,10 @@ fn make_state_core(
     compose_from_menu: desktop_ui::MenuCard::new(),
     compose_dialog: desktop_ui::DialogHost::new(),
     add_dialog: desktop_ui::DialogHost::new(),
+    agent_dialog:desktop_ui::DialogHost::new(),
+    cli_path:ui::ref_new("offlook"),
+    agent_fields:Map::new(),
+    review_request:signals::signal(0),
     manage_dialog: desktop_ui::DialogHost::new(),
     confirm_remove_dialog: desktop_ui::AlertDialogHost::new(),
     notices: desktop_ui::SonnerHost::new(key="offlook-notices"),
@@ -314,6 +322,11 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         Some(uid) => self.attach_undo_id_to_latest_send(uid)
         None => ()
       }
+      for id in self.agent_fields.keys(){
+        let mut keep=false
+        for a in next.pending_drafts{if a.draft.draft_id==id{keep=true}}
+        if !keep{self.agent_fields.remove(id)}
+      }
       self.snapshot.set(next)
       self.sync_undo_toast(next)
     }
@@ -354,6 +367,9 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
       }
       let msg = if err.trim() != "" { "发送失败：" + err } else { "发送失败，草稿已保留" }
       let _ = self.notices.show(fn() { msg }, kind=desktop_ui::ToastKind::Danger, ms=5000.0, id="offlook-error")
+    }
+    .DraftReady(msg)=>{
+      let _=self.notices.show(fn(){msg},action=desktop_ui::NoticeAction::new(fn(){"查看"},fn(){self.review_first()},kind=desktop_ui::NoticeActionKind::Primary),ms=5000.0,id="agent-ready")
     }
     .Toast(msg) => {
       if msg.trim() != "" {
@@ -992,7 +1008,7 @@ pub fn MailUiState::open_link(self : MailUiState, href : String) -> Unit {
 pub fn MailUiState::has_modal_open(self : MailUiState) -> Bool {
   self.compose_dialog.is_open() ||
   self.add_dialog.is_open() ||
-  self.manage_dialog.is_open() ||
+  self.agent_dialog.is_open() || self.manage_dialog.is_open() ||
   self.confirm_remove_dialog.is_open()
 }
 

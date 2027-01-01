@@ -144,12 +144,12 @@ jobs:
           "$PIONC" check cmd/mail_app
           "$PIONC" check cmd/mail_shots
           "$PIONC" test .
-          "$PIONC" test cmd/mail_app
 
       - name: Build Offlook.app
         timeout-minutes: 3
         run: |
           bash offlook/scripts/build-mac.sh
+          (cd offlook && OFFLOOK_TEST_CLI="$PWD/out/build/Offlook.app/Contents/MacOS/offlook" "$PIONC" test cmd/mail_app)
           test -s offlook/out/build/Offlook.app/Contents/Resources/AppIcon.icns
           grep -q "<string>AppIcon</string>" offlook/out/build/Offlook.app/Contents/Info.plist
           codesign --verify --deep --strict -vv offlook/out/build/Offlook.app

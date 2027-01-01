@@ -3,7 +3,7 @@
 import "json"
 import "mail_core"
 
-fn provider_to_str(p : mail_core::ProviderKind) -> String {
+pub fn provider_to_str(p : mail_core::ProviderKind) -> String {
   match p {
     .Gmail => "gmail"
     .Outlook => "outlook"
@@ -23,7 +23,7 @@ fn provider_from_str(s : String) -> Result[mail_core::ProviderKind, StoreError] 
   }
 }
 
-fn folder_to_str(f : mail_core::FolderKind) -> String {
+pub fn folder_to_str(f : mail_core::FolderKind) -> String {
   match f {
     .Inbox => "inbox"
     .Sent => "sent"
@@ -197,7 +197,7 @@ fn json_req_bool(obj : json::JsonValue, key : String) -> Result[Bool, StoreError
   }
 }
 
-fn encode_string_array(items : Array[String]) -> String {
+pub fn encode_string_array(items : Array[String]) -> String {
   let arr : Array[json::JsonValue] = []
   for s in items {
     arr.push(json::JsonValue::JStr(s))
@@ -244,7 +244,7 @@ fn address_from_json(v : json::JsonValue) -> Result[mail_core::Address, StoreErr
   Ok(mail_core::Address::{ name, email })
 }
 
-fn encode_addresses(addrs : Array[mail_core::Address]) -> String {
+pub fn encode_addresses(addrs : Array[mail_core::Address]) -> String {
   let arr : Array[json::JsonValue] = []
   for a in addrs {
     arr.push(address_to_json(a))
@@ -319,7 +319,7 @@ fn attachment_from_json(v : json::JsonValue) -> Result[mail_core::Attachment, St
   Ok(mail_core::Attachment::{ id, filename, content_type, size_bytes, inline, content_id })
 }
 
-fn encode_attachments(atts : Array[mail_core::Attachment]) -> String {
+pub fn encode_attachments(atts : Array[mail_core::Attachment]) -> String {
   let arr : Array[json::JsonValue] = []
   for a in atts {
     arr.push(attachment_to_json(a))
@@ -347,7 +347,7 @@ fn decode_attachments(raw : String) -> Result[Array[mail_core::Attachment], Stor
   }
 }
 
-fn encode_invite(inv : mail_core::CalendarInvite) -> String {
+pub fn encode_invite(inv : mail_core::CalendarInvite) -> String {
   json::stringify(
     json::JsonValue::JObj([
       json::field("uid", json::JsonValue::JStr(inv.uid)),

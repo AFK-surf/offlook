@@ -1,0 +1,24 @@
+import "json"
+
+test "only the five declared operations are reachable through MCP" {
+  let tools = json::as_arr(field(tools_list(), "tools")).unwrap_or([])
+  assert(tools.length() == 5)
+  let names = ["status", "search", "read", "mark", "draft"]
+  let mut i = 0
+  for tool in tools {
+    assert(str(tool, "name") == "offlook_" + names[i])
+    assert(str(field(tool, "inputSchema"), "type") == "object")
+    i = i + 1
+  }
+  for name in ["send", "delete", "trash", "settings", "add-account"] {
+    assert(run(name, .JObj([]), "", "Agent", 0L) is Err(_))
+    assert(!valid("action", .JStr(name)))
+  }
+}
+
+test "invalid MCP calls cannot open files or mutate storage" {
+  assert(run("draft", .JObj([json::field("body-file", .JStr("reply.txt"))]), "", "Agent", 0L) is Err(_))
+  assert(!valid("array", .JArr([])))
+  assert(!valid("integer", .JInt(0L)))
+  assert(rpc("{", "", "Agent", 0L).contains("-32700"))
+}

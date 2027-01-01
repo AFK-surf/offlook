@@ -7,7 +7,7 @@ param(
     [switch]$Test
 )
 
-# Builds Offlook (pure Pion + Invar) into out\<Configuration>\offlook.exe and out\build\Offlook-win.zip.
+# Builds Offlook (pure Pion + Invar) into out\<Configuration>\offlook.exe and out\build\Offlook-win-x64.zip.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $appPkg = Join-Path $root "cmd\mail_app"
@@ -135,10 +135,11 @@ if ($LASTEXITCODE -ne 0) { throw "failed to build CC wrapper" }
 & $ClangBin -O2 -DIS_CXX $wrapSrc -o $cxxWrap
 if ($LASTEXITCODE -ne 0) { throw "failed to build CXX wrapper" }
 
+$cliOut = Join-Path $outDir "offlook-cli.exe"
 $exeOut = Join-Path $outDir "offlook.exe"
 $buildDir = Join-Path $root "out\build"
 New-Item -ItemType Directory -Force $buildDir | Out-Null
-$zipOut = Join-Path $buildDir "Offlook-win.zip"
+$zipOut = Join-Path $buildDir "Offlook-win-x64.zip"
 $cmdFile = Join-Path $root "out\build-$Configuration.cmd"
 $buildLog = Join-Path $root "out\build-$Configuration.log"
 $relFlag = if ($Configuration -eq "Release") { "--release" } else { "" }
@@ -162,6 +163,9 @@ $qbeLine
 @cd /d "$root"
 @"$Pionc" build $relFlag cmd\mail_app -o "$exeOut" > "$buildLog" 2>&1
 @if errorlevel 1 exit /b %ERRORLEVEL%
+@"$Pionc" build $relFlag cmd\offlook_cli -o "$cliOut" >> "$buildLog" 2>&1
+@if errorlevel 1 exit /b %ERRORLEVEL%
+@set "OFFLOOK_TEST_CLI=$cliOut"
 $testLine
 @exit /b 0
 "@ | Set-Content -Encoding ASCII $cmdFile
@@ -254,7 +258,7 @@ try {
 }
 
 if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
-Compress-Archive -Path $exeOut -DestinationPath $zipOut -Force
+Compress-Archive -Path $exeOut,$cliOut -DestinationPath $zipOut -Force
 $size = (Get-Item $exeOut).Length
 $zipSize = (Get-Item $zipOut).Length
 Write-Host "build.ps1: $exeOut ($size bytes), $zipOut ($zipSize bytes)"

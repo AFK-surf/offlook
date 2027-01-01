@@ -1,0 +1,28 @@
+fn trim_path_suffix(s:String,end:String)->String{
+  if s.ends_with(end){s.slice(0,s.length()-1)}else{s}
+}
+
+pub fn data_dir(os_kind:String,env:(String)->String)->String{
+  let override_dir = env("OFFLOOK_DATA_DIR").trim()
+  if override_dir != "" {
+    return override_dir
+  }
+
+  if os_kind == "macos" {
+    let home = env("HOME").trim()
+    if home != "" {
+      return trim_path_suffix(home, "/") + "/Library/Application Support/Offlook"
+    }
+  } else if os_kind == "windows" {
+    let local_app = env("LOCALAPPDATA").trim()
+    if local_app != "" {
+      return trim_path_suffix(local_app, "\\") + "\\Offlook"
+    }
+  } else {
+    let home = env("HOME").trim()
+    if home != "" {
+      return trim_path_suffix(home, "/") + "/.local/share/offlook"
+    }
+  }
+  ".offlook-data"
+}

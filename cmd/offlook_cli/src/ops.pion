@@ -1,0 +1,163 @@
+import "json"
+import "mail_store"
+import "mail_core"
+import "mail_html"
+import "strs"
+
+struct Context {
+  store:mail_store::MailStore
+  dir:String
+  actor:String
+  now:Int64
+}
+
+struct Operation {
+  name:String
+  description:String
+  params:Array[(String,String)]
+  required:Array[String]
+  execute:(Context,json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]
+}
+
+let actions:Array[String]=["read","unread","star","unstar","archive"]
+let folders:Array[String]=["inbox","archive","sent","drafts","trash","all"]
+
+fn operations()->Array[Operation]{
+  [
+    Operation::{name:"status",description:"Local accounts, Inbox unread counts, pending drafts and last sync (Unix ms).",params:[],required:[],execute:status},
+    Operation::{name:"search",description:"Search local mail with Offlook syntax (is:unread, from:, account:, keywords). Pass next_cursor to continue.",params:[("query","string"),("account","string"),("folder","folder"),("limit","integer"),("cursor","string")],required:["query"],execute:search},
+    Operation::{name:"read",description:"Read complete local threads as plain text without changing unread flags.",params:[("thread_ids","array")],required:["thread_ids"],execute:read_threads},
+    Operation::{name:"mark",description:"Reversibly organize threads. The app syncs these changes after the undo window.",params:[("thread_ids","array"),("action","action"),("actor","string")],required:["thread_ids","action"],execute:mark},
+    Operation::{name:"draft",description:"Save a pending reply (reply = thread ID) or new message (account, to, subject). Only the user can confirm in Offlook.",params:[("reply","string"),("account","string"),("to","string"),("subject","string"),("body","string"),("actor","string")],required:["body"],execute:draft},
+  ]
+}
+
+fn field(v:json::JsonValue,key:String)->json::JsonValue{json::obj_get(v,key).unwrap_or(.JNull)}
+fn str(v:json::JsonValue,key:String)->String{json::as_str(field(v,key)).unwrap_or("")}
+fn strings(xs:Array[String])->json::JsonValue{
+  let a:Array[json::JsonValue]=[]
+  for x in xs {a.push(.JStr(x))}
+  .JArr(a)
+}
+fn ids(v:json::JsonValue)->Array[String]{
+  let out:Array[String]=[]
+  for x in json::as_arr(field(v,"thread_ids")).unwrap_or([]){out.push(json::as_str(x).unwrap_or(""))}
+  out
+}
+fn actor(c:Context,v:json::JsonValue)->String{
+  let name=str(v,"actor").trim()
+  if name==""{c.actor}else{name}
+}
+
+fn freshness(c:Context)->Array[json::JsonField]{
+  let hb=c.store.timestamp("app_heartbeat_ms")
+  [json::field("app_running",.JBool(hb>0L && hb<=c.now && c.now-hb<=6000L)),json::field("synced_at",.JInt(c.store.timestamp("last_sync_at_ms")))]
+}
+
+fn status(c:Context,_:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
+  let accounts:Array[json::JsonValue]=[]
+  for a in c.store.list_accounts()? {
+    accounts.push(.JObj([
+      json::field("id",.JStr(a.id)),json::field("display_name",.JStr(a.display_name)),json::field("email",.JStr(a.email)),
+      json::field("provider",.JStr(mail_store::provider_to_str(a.provider))),json::field("unread_count",.JInt(c.store.unread_count(a.id)?)),json::field("last_sync_at_ms",.JInt(c.store.timestamp("sync:"+a.id)))
+    ]))
+  }
+  let out=freshness(c)
+  out.push(json::field("accounts",.JArr(accounts)))
+  out.push(json::field("pending_drafts",.JInt(c.store.pending_drafts()?.length().to_int64())))
+  out.push(json::field("data_dir",.JStr(c.dir)))
+  Ok(.JObj(out))
+}
+
+fn account_id(c:Context,s:String)->Result[String,mail_store::StoreError]{
+  let mut id=""
+  for a in c.store.list_accounts()? {
+    if a.id==s{return Ok(a.id)}
+    if a.display_name==s || a.email==s{
+      if id!="" {return Err(.InvalidInput("ambiguous account"))}
+      id=a.id
+    }
+  }
+  if id==""{return Err(.NotFound("account "+s))}
+  Ok(id)
+}
+
+fn addresses(xs:Array[mail_core::Address])->json::JsonValue{
+  json::parse(mail_store::encode_addresses(xs)).unwrap_or(.JArr([]))
+}
+
+fn search(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
+  let a=str(v,"account")
+  let aid=if a==""{None}else{Some(account_id(c,a)?)}
+  let limit=json::as_int(field(v,"limit")).unwrap_or(50L)
+  let (page,next)=c.store.search_page(aid,str(v,"folder"),str(v,"query"),limit.to_int(),str(v,"cursor"))?
+  let ts:Array[json::JsonValue]=[]
+  for t in page{
+    ts.push(.JObj([
+      json::field("thread_id",.JStr(t.thread_id)),json::field("account_id",.JStr(t.account_id)),json::field("folder",.JStr(mail_store::folder_to_str(t.folder))),
+      json::field("subject",.JStr(t.subject)),json::field("participants",addresses(t.participants)),json::field("snippet",.JStr(t.snippet)),
+      json::field("latest_at_ms",.JInt(t.latest_at_ms)),json::field("starred",.JBool(t.starred)),json::field("unread",.JBool(t.unread_count>0)),
+      json::field("unread_count",.JInt(t.unread_count.to_int64())),json::field("message_count",.JInt(t.message_count.to_int64())),json::field("has_attachment",.JBool(t.has_attachment)),json::field("has_invite",.JBool(t.has_invite))
+    ]))
+  }
+  let out=freshness(c)
+  out.push(json::field("threads",.JArr(ts)))
+  out.push(json::field("next_cursor",match next{Some(s)=>.JStr(s) None=>.JNull}))
+  Ok(.JObj(out))
+}
+
+fn read_threads(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
+  let ts:Array[json::JsonValue]=[]
+  for tid in ids(v){
+    let ms:Array[json::JsonValue]=[]
+    for m in c.store.thread_messages(tid)?{
+      let body=if m.body_text.trim()!=""{m.body_text}else{mail_html::plain_text(m.body_html.unwrap_or(""))}
+      ms.push(.JObj([
+        json::field("id",.JStr(m.id)),json::field("account_id",.JStr(m.account_id)),json::field("folder",.JStr(mail_store::folder_to_str(m.folder))),
+        json::field("message_id",.JStr(m.message_id)),json::field("in_reply_to",.JStr(m.in_reply_to.unwrap_or(""))),json::field("references",strings(m.references)),
+        json::field("from",.JObj([json::field("name",.JStr(m.from.name)),json::field("email",.JStr(m.from.email))])),
+        json::field("to",addresses(m.to)),json::field("cc",addresses(m.cc)),json::field("subject",.JStr(m.subject)),
+        json::field("sent_at_ms",.JInt(m.sent_at_ms)),json::field("unread",.JBool(m.unread)),json::field("starred",.JBool(m.starred)),json::field("is_bulk",.JBool(m.is_bulk)),
+        json::field("body_text",.JStr(body)),json::field("attachments",json::parse(mail_store::encode_attachments(m.attachments)).unwrap_or(.JArr([]))),
+        json::field("invite",match m.invite{Some(inv)=>json::parse(mail_store::encode_invite(inv)).unwrap_or(.JNull) None=>.JNull})
+      ]))
+    }
+    ts.push(.JObj([json::field("thread_id",.JStr(tid)),json::field("messages",.JArr(ms))]))
+  }
+  Ok(.JObj([json::field("threads",.JArr(ts))]))
+}
+
+fn mark(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
+  let (uid,n)=c.store.mark_external(ids(v),str(v,"action"),actor(c,v),c.now)?
+  Ok(.JObj([json::field("undo_id",.JInt(uid)),json::field("count",.JInt(n.to_int64()))]))
+}
+
+fn draft(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreError]{
+  let tid=str(v,"reply")
+  let mut to=str(v,"to").trim()
+  let mut subject=str(v,"subject")
+  let mut account=str(v,"account")
+  let mut parent:Option[String]=None
+  let refs:Array[String]=[]
+  if tid!=""{
+    if account!="" || to!="" || subject!=""{return Err(.InvalidInput("reply cannot override headers"))}
+    let ms=c.store.thread_messages(tid)?
+    let m=ms[ms.length()-1]
+    account=m.account_id
+    to=m.from.email
+    if m.folder==.Sent && !m.to.is_empty(){to=m.to[0].email}
+    subject=if strs::to_ascii_lower(m.subject).starts_with("re:"){m.subject}else{"Re: "+m.subject}
+    parent=Some(m.message_id)
+    for r in m.references{refs.push(r)}
+    refs.push(m.message_id)
+  }else{
+    if account.trim()==""{return Err(.InvalidInput("missing account"))}
+    account=account_id(c,account)?
+    if subject.trim()==""{return Err(.InvalidInput("missing subject"))}
+  }
+  if !to.contains("@") || to.contains(",") || to.contains(";") || str(v,"body").trim()==""{return Err(.InvalidInput("expected one recipient and a body"))}
+  for h in [to,subject]{if h.contains("\r") || h.contains("\n"){return Err(.InvalidInput("invalid header"))}}
+  let d=mail_core::DraftPayload::{draft_id:"",account_id:account,to:[mail_core::Address::new("",to)],cc:[],subject,body_text:str(v,"body"),in_reply_to:parent,references:refs,ical_reply:None}
+  let id=c.store.create_agent_draft(tid,actor(c,v),d,c.now)?
+  Ok(.JObj([json::field("draft_id",.JStr(id)),json::field("status",.JStr("pending")),json::field("message",.JStr("已保存待确认草稿，需在 Offlook App 中确认发送"))]))
+}

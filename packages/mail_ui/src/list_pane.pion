@@ -84,6 +84,7 @@ fn scope_menu_entries(state : MailUiState) -> Array[desktop_ui::MenuEntry] {
     ),
   )
   entries.push(desktop_ui::MenuEntry::rule())
+  entries.push(desktop_ui::MenuEntry::item("接入 Agent…",on_press=fn(){show_agent_dialog(state)}))
   entries.push(
     desktop_ui::MenuEntry::sub(
       "外观",
@@ -262,6 +263,7 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
         at_start=false,
       )
 
+      agent_banner(panel,state)
       // Search count note when actively searching
       panel.pick(
         fn() {
