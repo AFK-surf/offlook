@@ -18,7 +18,7 @@ pub fn main(world : World) -> Int {
   }
   host::install()
 
-  // 1. Light mode: Inbox + multi-message thread reading pane (matches 01-desktop-light-inbox.png)
+  // 1. Light mode: Mixed Inbox with colored source icons + account names, unread hint bar, Line-2 icons, read-pane source row
   let light_path = "\{out_dir}/offlook-desktop-light.png"
   let ok_light = film::picture(
     fn(root : view::View) {
@@ -37,18 +37,11 @@ pub fn main(world : World) -> Int {
   }
   io_println(world, "OK: \{light_path}")
 
-  // 2. Dark mode: Fieldnotes newsletter with remote images banner & hero art (matches 31-desktop-dark-html.png)
+  // 2. Dark mode: Mixed Inbox perspective in dark theme
   let dark_path = "\{out_dir}/offlook-desktop-dark.png"
   let ok_dark = film::picture(
     fn(root : view::View) {
       let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Dark)
-      let threads = state.snapshot.untracked().threads
-      if threads.length() >= 3 {
-        let news_tid = threads[2].thread_id
-        state.select_thread(news_tid)
-        let _ = state.drain_worker()
-        state.toggle_remote_images(news_tid)
-      }
       mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
     },
     path=dark_path,
@@ -101,7 +94,7 @@ pub fn main(world : World) -> Int {
   }
   io_println(world, "OK: \{onboard_dark_path}")
 
-  // 5. Manage accounts modal with per-account mute switch (light mode)
+  // 5. Manage accounts modal with per-account rename & mute switch (light mode)
   let manage_path = "\{out_dir}/offlook-manage-accounts-light.png"
   let ok_manage = film::picture(
     fn(root : view::View) {
@@ -121,21 +114,69 @@ pub fn main(world : World) -> Int {
     return 1
   }
   io_println(world, "OK: \{manage_path}")
-  for setup in [false,true]{
-   let name=if setup{"offlook-agent-setup.png"}else{"offlook-agent-review.png"}
-   if !film::picture(fn(root:view::View){
-    let state=mail_ui::MailUiState::demo(theme_mode=.Light)
-    let snap=state.snapshot.untracked()
-    let d = match mail_core::reply_draft(snap.active_messages, snap.accounts, "agent-1", "收到，谢谢！周四下午三点我会准时参加。") {
-      Some(reply) => reply
-      None => panic("missing demo recipients")
+  // 6. After triggering "全部已读": blue dots & unread hint row gone, 5s undo toast visible at bottom
+  let after_read_path = "\{out_dir}/offlook-after-mark-all-read.png"
+  let ok_after_read = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.mark_all_read_in_view()
+      let _ = state.drain_worker()
+    },
+    path=after_read_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+  )
+  if !ok_after_read {
+    io_println(world, "FAIL: failed to render \{after_read_path}")
+    return 1
+  }
+  io_println(world, "OK: \{after_read_path}")
+
+  // 7–8. Agent draft review card & Agent setup dialog (light mode)
+  for setup in [false, true] {
+    let name = if setup { "offlook-agent-setup.png" } else { "offlook-agent-review.png" }
+    let out_path = "\{out_dir}/\{name}"
+    if !film::picture(
+      fn(root : view::View) {
+        let state = mail_ui::MailUiState::demo(theme_mode=.Light)
+        let snap = state.snapshot.untracked()
+        let d = match
+        mail_core::reply_draft(
+          snap.active_messages,
+          snap.accounts,
+          "agent-1",
+          "收到，谢谢！周四下午三点我会准时参加。",
+        ) {
+          Some(reply) => reply
+          None => panic("missing demo recipients")
+        }
+        let a = mail_core::AgentDraft::{
+          thread_id: snap.selected_thread_id.unwrap_or(""),
+          actor: "Claude",
+          draft: d,
+        }
+        state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..snap, pending_drafts: [a] }))
+        state.cli_path.v = "/Applications/Offlook.app/Contents/MacOS/offlook"
+        mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+        if setup {
+          mail_ui::show_agent_dialog(state)
+        }
+      },
+      path=out_path,
+      w=1440.0,
+      h=900.0,
+      scale=2.0,
+      dark=false,
+      at=500.0,
+    ) {
+      io_println(world, "FAIL: failed to render \{out_path}")
+      return 1
     }
-    let a=mail_core::AgentDraft::{thread_id:snap.selected_thread_id.unwrap_or(""),actor:"Claude",draft:d}
-    state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{..snap,pending_drafts:[a]}))
-    state.cli_path.v="/Applications/Offlook.app/Contents/MacOS/offlook"
-    mail_ui::MailAppView(root,state,body_slot=mail_ui::demo_body_slot())
-    if setup{mail_ui::show_agent_dialog(state)}
-   },path=out_dir+"/"+name,w=1440.0,h=900.0,scale=2.0,dark=false,at=500.0){return 1}
+    io_println(world, "OK: \{out_path}")
   }
   0
 }

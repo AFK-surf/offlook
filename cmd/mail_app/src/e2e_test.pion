@@ -906,7 +906,7 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
         } else if method == "POST" && path.ends_with("/trash") {
           let _ = trash_calls.fetch_add(1)
           e2e_http_reply(w, fd, 200, "{}")
-        } else if method == "POST" && path.contains("/modify") {
+        } else if method == "POST" && (path.contains("/modify") || path == "/gmail/v1/users/me/messages/batchModify") {
           if body.contains("removeLabelIds") && body.contains("\"INBOX\"") {
             let _ = archive_calls.fetch_add(1)
           }
@@ -1060,6 +1060,7 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
       events.clear()
       let sr_before = set_read_calls.load()
       backend2.handle_command(.SelectThread(tid4), 600000L, emit)
+      backend2.tick(600000L, emit)
       for ev in events {
         match ev {
           .SnapshotUpdated(s) =>
@@ -1074,8 +1075,49 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
       }
       let sr_mid = set_read_calls.load()
       backend2.handle_command(.SelectThread(tid4), 601000L, emit)
+      backend2.tick(601000L, emit)
       if set_read_calls.load() != sr_mid {
         return Err("E2: re-selecting already-read thread must make 0 remote set_read calls")
+      }
+
+      // ---- E3. MarkAllRead (real unread flip + same-ms watermark + 5s undo cancels batchModify + post-5s fires batchModify) + RenameAccount ----
+      let unread_before_batch = backend2.store.count_unmuted_inbox_unread().unwrap_or(0)
+      if unread_before_batch <= 0 {
+        return Err("E3: expected unread inbox messages before MarkAllRead")
+      }
+      let snap_before_batch = backend2.snapshot(602000L)
+      let sr_before_batch = set_read_calls.load()
+      backend2.handle_command(.MarkAllRead(.Inbox, Some(acc.id), "", snap_before_batch.snapshot_watermark_ms), 602000L, emit)
+      if backend2.store.count_unmuted_inbox_unread().unwrap_or(-1) != 0 {
+        return Err("E3: MarkAllRead did not mark inbox messages read locally")
+      }
+      let queued_due = backend2.store.list_due_pending_actions(610000L).unwrap_or([])
+      if queued_due.is_empty() {
+        return Err("E3: MarkAllRead did not enqueue pending_actions row")
+      }
+      if set_read_calls.load() != sr_before_batch {
+        return Err("E3: MarkAllRead must defer remote batchModify until 5s undo window expires")
+      }
+      backend2.handle_command(.TriggerUndo(None), 603000L, emit)
+      if backend2.store.count_unmuted_inbox_unread().unwrap_or(0) != unread_before_batch {
+        return Err("E3: TriggerUndo did not restore unread inbox messages")
+      }
+      backend2.tick(610000L, emit)
+      if set_read_calls.load() != sr_before_batch {
+        return Err("E3: undone MarkAllRead must cancel queued remote batchModify")
+      }
+      // Run MarkAllRead again without undo -> after +5000ms tick genuinely fires remote batchModify!
+      let snap_before_batch2 = backend2.snapshot(611000L)
+      backend2.handle_command(.MarkAllRead(.Inbox, Some(acc.id), "", snap_before_batch2.snapshot_watermark_ms), 611000L, emit)
+      backend2.tick(616000L, emit)
+      if set_read_calls.load() != sr_before_batch + 1 {
+        return Err("E3: MarkAllRead after 5s window MUST invoke remote batchModify once")
+      }
+      // RenameAccount updates ONLY local_label and leaves display_name untouched for outgoing From:/RSVP!
+      backend2.handle_command(.RenameAccount(acc.id, "工作"), 616500L, emit)
+      match backend2.store.get_account(acc.id) {
+        Ok(Some(a)) if a.local_label == "工作" && a.display_name == "Lin Chen" => ()
+        _ => return Err("E3: RenameAccount must persist local_label without mutating display_name")
       }
 
       // ---- F. Transient HTTP 500 send retries and succeeds; permanent HTTP 400 emits SendFailed ----
@@ -1724,6 +1766,610 @@ test "P1-3 + P1-4 + polish: attachment save dedup/sanitize, multi-account notifi
   e2e_cleanup(root_dir)
   match test_err {
     Some(e) => panic("final polish e2e test failed: " + e)
+    None => ()
+  }
+}
+
+test "R4 e2e: IMAP two-pass tick (defer during read undo, undo read before move, single STORE->MOVE, tagged NO blocks MOVE) and archived SelectThread toast" (w : World) {
+  let root_dir = e2e_temp_dir("offlook_r4_imap")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  let imap_ln = tcp_listen(w, "127.0.0.1", 0)
+  let imap_port = tcp_local_port(w, imap_ln)
+  assert(imap_ln >= 0 && imap_port > 0, "imap listen failed")
+  let stop_imap = AtomicInt::new(0)
+  let store_calls = AtomicInt::new(0)
+  let move_calls = AtomicInt::new(0)
+  let store_fail_no = AtomicInt::new(0)
+
+  let msg1_raw = "From: Sender One <s1@example.net>\r\n" +
+  "To: lin@example.net\r\n" +
+  "Subject: IMAP R4 One\r\n" +
+  "Message-ID: <imap-r4-1@example.net>\r\n" +
+  "\r\n" +
+  "Body one.\r\n"
+  let msg2_raw = "From: Sender Two <s2@example.net>\r\n" +
+  "To: lin@example.net\r\n" +
+  "Subject: IMAP R4 Two\r\n" +
+  "Message-ID: <imap-r4-2@example.net>\r\n" +
+  "\r\n" +
+  "Body two.\r\n"
+  let msg3_raw = "From: Sender Three <s3@example.net>\r\n" +
+  "To: lin@example.net\r\n" +
+  "Subject: IMAP R4 Three\r\n" +
+  "Message-ID: <imap-r4-3@example.net>\r\n" +
+  "\r\n" +
+  "Body three.\r\n"
+
+  let mut test_err : Option[String] = None
+  scope(w, fn(sc) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_imap.load() == 0 {
+        let fd = tcp_accept(w, imap_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_imap.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let reader = StubLineBuf::{ fd, buf: "" }
+        e2e_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Offlook Stub IMAP\r\n")
+        while true {
+          let line = match reader.read_line(w) {
+            Some(l) => l
+            None => break
+          }
+          let sp = line.index_of(" ")
+          if sp < 0 {
+            continue
+          }
+          let tag = line.slice(0, sp)
+          let rest = line.slice(sp + 1, line.length())
+          let up = strs::to_ascii_upper(rest)
+          if up.starts_with("LOGIN ") {
+            e2e_write_all(w, fd, tag + " OK LOGIN completed\r\n")
+          } else if up == "CAPABILITY" {
+            e2e_write_all(w, fd, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n" + tag + " OK CAPABILITY\r\n")
+          } else if up.starts_with("SELECT ") {
+            e2e_write_all(w, fd, "* OK [UIDVALIDITY 888] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n")
+          } else if up.starts_with("UID SEARCH ") {
+            if up.contains("UID 4:") {
+              e2e_write_all(w, fd, "* SEARCH\r\n" + tag + " OK SEARCH completed\r\n")
+            } else {
+              e2e_write_all(w, fd, "* SEARCH 1 2 3\r\n" + tag + " OK SEARCH completed\r\n")
+            }
+          } else if up.starts_with("UID FETCH ") {
+            if rest.contains(" 1 ") {
+              e2e_write_all(w, fd, "* 1 FETCH (UID 1 FLAGS () BODY[] {" + msg1_raw.to_bytes().length().to_string() + "}\r\n" + msg1_raw + ")\r\n" + tag + " OK FETCH\r\n")
+            } else if rest.contains(" 2 ") {
+              e2e_write_all(w, fd, "* 2 FETCH (UID 2 FLAGS () BODY[] {" + msg2_raw.to_bytes().length().to_string() + "}\r\n" + msg2_raw + ")\r\n" + tag + " OK FETCH\r\n")
+            } else if rest.contains(" 3 ") {
+              e2e_write_all(w, fd, "* 3 FETCH (UID 3 FLAGS () BODY[] {" + msg3_raw.to_bytes().length().to_string() + "}\r\n" + msg3_raw + ")\r\n" + tag + " OK FETCH\r\n")
+            } else {
+              let all = "* 1 FETCH (UID 1 FLAGS () BODY[] {" + msg1_raw.to_bytes().length().to_string() + "}\r\n" + msg1_raw + ")\r\n" +
+              "* 2 FETCH (UID 2 FLAGS () BODY[] {" + msg2_raw.to_bytes().length().to_string() + "}\r\n" + msg2_raw + ")\r\n" +
+              "* 3 FETCH (UID 3 FLAGS () BODY[] {" + msg3_raw.to_bytes().length().to_string() + "}\r\n" + msg3_raw + ")\r\n" +
+              tag + " OK FETCH\r\n"
+              e2e_write_all(w, fd, all)
+            }
+          } else if up.starts_with("UID STORE ") {
+            let _ = store_calls.fetch_add(1)
+            if store_fail_no.load() != 0 {
+              e2e_write_all(w, fd, tag + " NO [CANNOT] STORE rejected\r\n")
+            } else {
+              e2e_write_all(w, fd, tag + " OK STORE completed\r\n")
+            }
+          } else if up.starts_with("UID MOVE ") {
+            let _ = move_calls.fetch_add(1)
+            e2e_write_all(w, fd, tag + " OK MOVE completed\r\n")
+          } else if up.starts_with("LOGOUT") {
+            e2e_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT\r\n")
+            break
+          } else {
+            e2e_write_all(w, fd, tag + " OK\r\n")
+          }
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+
+      let imap_addr = "127.0.0.1:" + imap_port.to_string()
+      let acc = backend.bind_imap_account(
+        "lin@example.net",
+        "secret-ok",
+        imap_addr,
+        imap_addr,
+        1000L,
+        emit,
+        tls_override=Some(mail_proto::TlsMode::Plain),
+      )?
+
+      let tid1 = match backend.store.get_message_thread_id(acc.id, "imap:888:1") {
+        Ok(Some(t)) => t
+        _ => return Err("missing tid1")
+      }
+      let tid2 = match backend.store.get_message_thread_id(acc.id, "imap:888:2") {
+        Ok(Some(t)) => t
+        _ => return Err("missing tid2")
+      }
+      let tid3 = match backend.store.get_message_thread_id(acc.id, "imap:888:3") {
+        Ok(Some(t)) => t
+        _ => return Err("missing tid3")
+      }
+
+      // Case A (P1-2): Archive uid1 at t=2000 (due 7000) -> MarkAllRead in Archive at t=5000 (due 10000)
+      // At t=7000, tick MUST defer MOVE to 10000 (0 STORE, 0 MOVE); undo read at 8000 -> at t=10000, 0 STORE + 1 MOVE!
+      backend.handle_command(.ArchiveThreads([tid1]), 2000L, emit)
+      let snap_arch = match backend.store.query_snapshot(Some(acc.id), .Archive, "", None, 5000L) {
+        Ok(s) => s
+        Err(e) => return Err(e.message())
+      }
+      backend.handle_command(.MarkAllRead(.Archive, Some(acc.id), "", snap_arch.snapshot_watermark_ms), 5000L, emit)
+      let uid_read_a = match backend.store.latest_undo_meta(5000L) {
+        Ok(Some((u, _))) => u
+        _ => return Err("expected undo id for archive MarkAllRead")
+      }
+      backend.tick(7000L, emit)
+      if store_calls.load() != 0 || move_calls.load() != 0 {
+        return Err("expected 0 STORE and 0 MOVE at t=7000 while read undo window is open, got store=" +
+        store_calls.load().to_string() + " move=" + move_calls.load().to_string())
+      }
+      backend.handle_command(.TriggerUndo(Some(uid_read_a)), 8000L, emit)
+      backend.tick(10000L, emit)
+      if store_calls.load() != 0 || move_calls.load() != 1 {
+        return Err("expected 0 STORE and 1 MOVE after undoing read before move, got store=" +
+        store_calls.load().to_string() + " move=" + move_calls.load().to_string())
+      }
+
+      // Case B (P2-2): uid1 is now archived with no pending move and still unread -> SelectThread emits local-only toast ONCE!
+      events.clear()
+      backend.handle_command(.SelectThread(tid1), 10500L, emit)
+      let mut toast_count = 0
+      for ev in events {
+        match ev {
+          .Toast(msg) if msg.contains("IMAP 非收件箱") => toast_count = toast_count + 1
+          _ => ()
+        }
+      }
+      if toast_count != 1 {
+        return Err("expected 1 non-inbox IMAP toast on first SelectThread, got " + toast_count.to_string())
+      }
+      // Second SelectThread on already-read archived thread MUST NOT emit toast again
+      events.clear()
+      backend.handle_command(.SelectThread(tid1), 10600L, emit)
+      for ev in events {
+        match ev {
+          .Toast(msg) if msg.contains("IMAP 非收件箱") => return Err("unexpected duplicate toast on already-read archived thread")
+          _ => ()
+        }
+      }
+
+      // Case C (P2-1): Archive uid2 at t=12000 (due 17000) + MarkAllRead at t=15000 (due 20000), first tick at t=21000 -> EXACTLY 1 STORE + 1 MOVE!
+      backend.handle_command(.ArchiveThreads([tid2]), 12000L, emit)
+      let snap_arch2 = match backend.store.query_snapshot(Some(acc.id), .Archive, "", None, 15000L) {
+        Ok(s) => s
+        Err(e) => return Err(e.message())
+      }
+      backend.handle_command(.MarkAllRead(.Archive, Some(acc.id), "", snap_arch2.snapshot_watermark_ms), 15000L, emit)
+      backend.tick(21000L, emit)
+      if store_calls.load() != 1 || move_calls.load() != 2 {
+        return Err("expected exactly 1 STORE + 1 MOVE when both due at t=21000, got store=" +
+        store_calls.load().to_string() + " move=" + move_calls.load().to_string())
+      }
+
+      // Case D (P1-3): IMAP UID STORE returns tagged NO -> MUST emit ErrorRaised and MUST NOT issue UID MOVE!
+      store_fail_no.store(1)
+      events.clear()
+      backend.handle_command(.ArchiveThreads([tid3]), 22000L, emit)
+      let snap_arch3 = match backend.store.query_snapshot(Some(acc.id), .Archive, "", None, 25000L) {
+        Ok(s) => s
+        Err(e) => return Err(e.message())
+      }
+      backend.handle_command(.MarkAllRead(.Archive, Some(acc.id), "", snap_arch3.snapshot_watermark_ms), 25000L, emit)
+      backend.tick(31000L, emit)
+      if move_calls.load() != 2 {
+        return Err("expected UID MOVE to be aborted on tagged NO from UID STORE, got move=" + move_calls.load().to_string())
+      }
+      let mut saw_error = false
+      for ev in events {
+        match ev {
+          .ErrorRaised(_) => saw_error = true
+          _ => ()
+        }
+      }
+      if !saw_error {
+        return Err("expected ErrorRaised when IMAP UID STORE returns tagged NO")
+      }
+
+      backend.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, imap_port, stop_imap)
+  })
+  let _ = tcp_close(w, imap_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("R4 IMAP e2e test failed: " + e)
+    None => ()
+  }
+}
+
+test "R5 e2e: IMAP terminal read failure persists rollback and splits sibling moves across 3s+7s, restart+7s, and direct 7s" (w : World) {
+  let run_timing = fn(mode : Int) -> Result[Unit, String] {
+    let root_dir = e2e_temp_dir("offlook_r5_imap_" + mode.to_string())
+    let data_dir = root_dir + "/data"
+    let kr_dir = root_dir + "/keyring"
+    let _ = fs_ops::mkdir_p(data_dir, mode=448)
+    let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+    let imap_ln = tcp_listen(w, "127.0.0.1", 0)
+    let imap_port = tcp_local_port(w, imap_ln)
+    assert(imap_ln >= 0 && imap_port > 0, "imap listen failed")
+    let stop_imap = AtomicInt::new(0)
+    let move_uid1 = AtomicInt::new(0)
+    let move_uid2 = AtomicInt::new(0)
+    let reject_store_uid1 = AtomicInt::new(1)
+
+    let msg1_raw = "From: S1 <s1@example.net>\r\nTo: lin@example.net\r\nSubject: R5 One\r\nMessage-ID: <r5-1@example.net>\r\n\r\nOne.\r\n"
+    let msg2_raw = "From: S2 <s2@example.net>\r\nTo: lin@example.net\r\nSubject: R5 Two\r\nMessage-ID: <r5-2@example.net>\r\n\r\nTwo.\r\n"
+
+    let mut case_err : Option[String] = None
+    scope(w, fn(sc) -> Unit {
+      spawn(sc, fn() -> Unit {
+        while stop_imap.load() == 0 {
+          let fd = tcp_accept(w, imap_ln)
+          if fd < 0 {
+            break
+          }
+          if stop_imap.load() != 0 {
+            let _ = tcp_close(w, fd)
+            break
+          }
+          let reader = StubLineBuf::{ fd, buf: "" }
+          e2e_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Offlook Stub IMAP\r\n")
+          while true {
+            let line = match reader.read_line(w) {
+              Some(l) => l
+              None => break
+            }
+            let sp = line.index_of(" ")
+            if sp < 0 {
+              continue
+            }
+            let tag = line.slice(0, sp)
+            let rest = line.slice(sp + 1, line.length())
+            let up = strs::to_ascii_upper(rest)
+            if up.starts_with("LOGIN ") {
+              e2e_write_all(w, fd, tag + " OK LOGIN\r\n")
+            } else if up == "CAPABILITY" {
+              e2e_write_all(w, fd, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n" + tag + " OK CAPABILITY\r\n")
+            } else if up.starts_with("SELECT ") {
+              e2e_write_all(w, fd, "* OK [UIDVALIDITY 900] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT\r\n")
+            } else if up.starts_with("UID SEARCH ") {
+              if up.contains("UID 3:") {
+                e2e_write_all(w, fd, "* SEARCH\r\n" + tag + " OK SEARCH\r\n")
+              } else {
+                e2e_write_all(w, fd, "* SEARCH 1 2\r\n" + tag + " OK SEARCH\r\n")
+              }
+            } else if up.starts_with("UID FETCH ") {
+              let all = "* 1 FETCH (UID 1 FLAGS () BODY[] {" + msg1_raw.to_bytes().length().to_string() + "}\r\n" + msg1_raw + ")\r\n" +
+              "* 2 FETCH (UID 2 FLAGS () BODY[] {" + msg2_raw.to_bytes().length().to_string() + "}\r\n" + msg2_raw + ")\r\n" +
+              tag + " OK FETCH\r\n"
+              e2e_write_all(w, fd, all)
+            } else if up.starts_with("UID STORE ") {
+              if reject_store_uid1.load() != 0 && rest.contains(" 1 ") {
+                e2e_write_all(w, fd, tag + " NO [CANNOT] STORE rejected for uid 1\r\n")
+              } else {
+                e2e_write_all(w, fd, tag + " OK STORE\r\n")
+              }
+            } else if up.starts_with("UID MOVE ") {
+              if rest.contains(" 1 ") {
+                let _ = move_uid1.fetch_add(1)
+              } else if rest.contains(" 2 ") {
+                let _ = move_uid2.fetch_add(1)
+              }
+              e2e_write_all(w, fd, tag + " OK MOVE\r\n")
+            } else if up.starts_with("LOGOUT") {
+              e2e_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT\r\n")
+              break
+            } else {
+              e2e_write_all(w, fd, tag + " OK\r\n")
+            }
+          }
+          let _ = tcp_close(w, fd)
+        }
+      })
+
+      let exec = fn() -> Result[Unit, String] {
+        let open_be = fn() -> Result[AppBackend, String] {
+          let creds = mail_proto::CredentialStore::Keyring(
+            mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+          )
+          let notifier = NoticeSink::new()
+          let tls = mail_proto::TlsOptions::for_loopback_test()
+          AppBackend::open(data_dir, creds, notifier, tls)
+        }
+        let mut backend = open_be()?
+        let events : Array[mail_core::AppEvent] = []
+        let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+        let imap_addr = "127.0.0.1:" + imap_port.to_string()
+        let acc = backend.bind_imap_account(
+          "lin@example.net",
+          "secret-ok",
+          imap_addr,
+          imap_addr,
+          1000L,
+          emit,
+          tls_override=Some(mail_proto::TlsMode::Plain),
+        )?
+        let tid1 = match backend.store.get_message_thread_id(acc.id, "imap:900:1") {
+          Ok(Some(t)) => t
+          _ => return Err("missing tid1")
+        }
+        let tid2 = match backend.store.get_message_thread_id(acc.id, "imap:900:2") {
+          Ok(Some(t)) => t
+          _ => return Err("missing tid2")
+        }
+
+        // t=2000: batch archive [tid1, tid2] (due 7000); t=2500: single mark_read [tid1] (due 2500)
+        backend.handle_command(.ArchiveThreads([tid1, tid2]), 2000L, emit)
+        backend.handle_command(.SetRead([tid1], true), 2500L, emit)
+
+        events.clear()
+        if mode == 0 {
+          // Timing 0: tick at 3000, then tick at 7000
+          backend.tick(3000L, emit)
+          backend.tick(7000L, emit)
+        } else if mode == 1 {
+          // Timing 1: tick at 3000 -> restart AppBackend -> tick at 7000
+          backend.tick(3000L, emit)
+          backend.close()
+          backend = open_be()?
+          backend.tick(7000L, emit)
+        } else {
+          // Timing 2: direct tick at 7000
+          backend.tick(7000L, emit)
+        }
+
+        if move_uid1.load() != 0 {
+          return Err("mode=" + mode.to_string() + ": uid1 MUST NOT be moved after STORE NO, got " + move_uid1.load().to_string())
+        }
+        if move_uid2.load() != 1 {
+          return Err("mode=" + mode.to_string() + ": sibling uid2 MUST still be moved once, got " + move_uid2.load().to_string())
+        }
+        match backend.store.get_message("imap:900:1", account_id=Some(acc.id)) {
+          Ok(Some(m1)) => {
+            if m1.folder != .Inbox || !m1.unread {
+              return Err("mode=" + mode.to_string() + ": uid1 must roll back to Inbox + unread=true")
+            }
+          }
+          _ => return Err("missing uid1 after rollback")
+        }
+        match backend.store.get_message("imap:900:2", account_id=Some(acc.id)) {
+          Ok(Some(m2)) => {
+            if m2.folder != .Archive {
+              return Err("mode=" + mode.to_string() + ": sibling uid2 must remain in Archive")
+            }
+          }
+          _ => return Err("missing uid2")
+        }
+        let mut saw_snap = false
+        for ev in events {
+          match ev {
+            .SnapshotUpdated(_) => saw_snap = true
+            _ => ()
+          }
+        }
+        if !saw_snap {
+          return Err("mode=" + mode.to_string() + ": expected SnapshotUpdated after rollback")
+        }
+
+        // Verify uid1 is NOT permanently blacklisted: archiving uid1 again succeeds!
+        reject_store_uid1.store(0)
+        backend.handle_command(.ArchiveThreads([tid1]), 9000L, emit)
+        backend.tick(15000L, emit)
+        if move_uid1.load() != 1 {
+          return Err("mode=" + mode.to_string() + ": uid1 re-archive must succeed, got move=" + move_uid1.load().to_string())
+        }
+
+        backend.close()
+        Ok(())
+      }
+
+      match exec() {
+        Ok(_) => ()
+        Err(e) => case_err = Some(e)
+      }
+      e2e_stop_listener(w, imap_port, stop_imap)
+    })
+    let _ = tcp_close(w, imap_ln)
+    e2e_cleanup(root_dir)
+    match case_err {
+      Some(e) => Err(e)
+      None => Ok(())
+    }
+  }
+
+  for mode in 0..<3 {
+    match run_timing(mode) {
+      Ok(_) => ()
+      Err(e) => panic("R5 IMAP e2e failed: " + e)
+    }
+  }
+}
+
+test "R6 e2e: IMAP unsent read-toggle cancellation (0 STORE) and consecutive Archive->Trash rollback restores earliest Inbox folder" (w : World) {
+  let root_dir = e2e_temp_dir("offlook_r6_imap")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  let imap_ln = tcp_listen(w, "127.0.0.1", 0)
+  let imap_port = tcp_local_port(w, imap_ln)
+  assert(imap_ln >= 0 && imap_port > 0, "imap listen failed")
+  let stop_imap = AtomicInt::new(0)
+  let store_calls = AtomicInt::new(0)
+  let move_calls = AtomicInt::new(0)
+
+  let msg1_raw = "From: S1 <s1@example.net>\r\nTo: lin@example.net\r\nSubject: R6 One\r\nMessage-ID: <r6-1@example.net>\r\n\r\nOne.\r\n"
+  let msg2_raw = "From: S2 <s2@example.net>\r\nTo: lin@example.net\r\nSubject: R6 Two\r\nMessage-ID: <r6-2@example.net>\r\n\r\nTwo.\r\n"
+
+  let mut test_err : Option[String] = None
+  scope(w, fn(sc) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_imap.load() == 0 {
+        let fd = tcp_accept(w, imap_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_imap.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let reader = StubLineBuf::{ fd, buf: "" }
+        e2e_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Offlook Stub IMAP\r\n")
+        while true {
+          let line = match reader.read_line(w) {
+            Some(l) => l
+            None => break
+          }
+          let sp = line.index_of(" ")
+          if sp < 0 {
+            continue
+          }
+          let tag = line.slice(0, sp)
+          let rest = line.slice(sp + 1, line.length())
+          let up = strs::to_ascii_upper(rest)
+          if up.starts_with("LOGIN ") {
+            e2e_write_all(w, fd, tag + " OK LOGIN\r\n")
+          } else if up == "CAPABILITY" {
+            e2e_write_all(w, fd, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n" + tag + " OK CAPABILITY\r\n")
+          } else if up.starts_with("SELECT ") {
+            e2e_write_all(w, fd, "* OK [UIDVALIDITY 920] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT\r\n")
+          } else if up.starts_with("UID SEARCH ") {
+            if up.contains("UID 3:") {
+              e2e_write_all(w, fd, "* SEARCH\r\n" + tag + " OK SEARCH\r\n")
+            } else {
+              e2e_write_all(w, fd, "* SEARCH 1 2\r\n" + tag + " OK SEARCH\r\n")
+            }
+          } else if up.starts_with("UID FETCH ") {
+            let all = "* 1 FETCH (UID 1 FLAGS () BODY[] {" + msg1_raw.to_bytes().length().to_string() + "}\r\n" + msg1_raw + ")\r\n" +
+            "* 2 FETCH (UID 2 FLAGS () BODY[] {" + msg2_raw.to_bytes().length().to_string() + "}\r\n" + msg2_raw + ")\r\n" +
+            tag + " OK FETCH\r\n"
+            e2e_write_all(w, fd, all)
+          } else if up.starts_with("UID STORE ") {
+            let _ = store_calls.fetch_add(1)
+            e2e_write_all(w, fd, tag + " NO [CANNOT] STORE rejected\r\n")
+          } else if up.starts_with("UID MOVE ") {
+            let _ = move_calls.fetch_add(1)
+            e2e_write_all(w, fd, tag + " OK MOVE\r\n")
+          } else if up.starts_with("LOGOUT") {
+            e2e_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT\r\n")
+            break
+          } else {
+            e2e_write_all(w, fd, tag + " OK\r\n")
+          }
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+      let imap_addr = "127.0.0.1:" + imap_port.to_string()
+      let acc = backend.bind_imap_account(
+        "lin@example.net",
+        "secret-ok",
+        imap_addr,
+        imap_addr,
+        1000L,
+        emit,
+        tls_override=Some(mail_proto::TlsMode::Plain),
+      )?
+      let tid1 = match backend.store.get_message_thread_id(acc.id, "imap:920:1") {
+        Ok(Some(t)) => t
+        _ => return Err("missing tid1")
+      }
+      let tid2 = match backend.store.get_message_thread_id(acc.id, "imap:920:2") {
+        Ok(Some(t)) => t
+        _ => return Err("missing tid2")
+      }
+
+      // P1-1: Unread uid1 -> 2.5s mark_read -> 2.6s mark_unread -> 3s tick -> 0 UID STORE, local unread=true!
+      backend.handle_command(.SetRead([tid1], true), 2500L, emit)
+      backend.handle_command(.SetRead([tid1], false), 2600L, emit)
+      backend.tick(3000L, emit)
+      if store_calls.load() != 0 {
+        return Err("expected 0 UID STORE after cancelling unsent read toggle, got " + store_calls.load().to_string())
+      }
+      match backend.store.get_message("imap:920:1", account_id=Some(acc.id)) {
+        Ok(Some(m)) => if !m.unread { return Err("expected uid1 to remain unread") }
+        _ => return Err("missing uid1")
+      }
+
+      // P1-2: uid2 Inbox->Archive (2s) -> Archive->Trash (2.3s) -> mark_read (2.5s) -> STORE NO (3s) -> tick (9s)
+      // MUST issue 0 UID MOVE, restore uid2 all the way back to Inbox (NOT Archive!), unread=true, and clear both move undos!
+      backend.handle_command(.ArchiveThreads([tid2]), 2000L, emit)
+      backend.handle_command(.TrashThreads([tid2]), 2300L, emit)
+      backend.handle_command(.SetRead([tid2], true), 2500L, emit)
+      backend.tick(3000L, emit)
+      backend.tick(9000L, emit)
+      if move_calls.load() != 0 {
+        return Err("expected 0 UID MOVE after chained Archive->Trash + STORE NO, got " + move_calls.load().to_string())
+      }
+      match backend.store.get_message("imap:920:2", account_id=Some(acc.id)) {
+        Ok(Some(m)) =>
+        if m.folder != .Inbox || !m.unread {
+          return Err("expected uid2 rolled back to earliest Inbox + unread=true, got unread=" + m.unread.to_string())
+        }
+        _ => return Err("missing uid2")
+      }
+      match backend.store.latest_undo_meta(3000L) {
+        Ok(None) => ()
+        _ => return Err("expected both cancelled move undo entries to be cleaned up")
+      }
+
+      backend.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, imap_port, stop_imap)
+  })
+  let _ = tcp_close(w, imap_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("R6 IMAP e2e failed: " + e)
     None => ()
   }
 }

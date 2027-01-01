@@ -14,6 +14,7 @@ fn sample_account(
   mail_core::Account::{
     id,
     display_name: name,
+    local_label: "",
     email,
     provider,
     cursor,
@@ -1446,4 +1447,530 @@ test "retry persists the exact draft bytes passed to the signer" {
   assert(retried.length() == 1 && retried[0].draft == draft)
   let _ = store.close()
   cleanup_temp_dir(dir)
+}
+
+fn is_msg_unread(store : MailStore, aid : String, mid : String) -> Bool {
+  match store.get_message(mid, account_id=Some(aid)) {
+    Ok(Some(m)) => m.unread
+    _ => panic("missing message " + mid)
+  }
+}
+
+test "mark_all_read_in_scope enforces updated_at watermark, is:read guard, cross-account undo, pruning, mutex boundary, and local_label isolation" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let a1 = sample_account("acc-1", "Lin Chen", "lin@example.com", .Gmail, None)
+  let a2 = sample_account("acc-2", "Lin Chen", "lin.chen@example.org", .Outlook, None)
+  assert(store.upsert_account(a1, now_ms=100L) == Ok(()))
+  assert(store.upsert_account(a2, now_ms=100L) == Ok(()))
+
+  // m1: unread, updated=1200 (<= watermark 1500)
+  // m2: already read, updated=1200 (must NOT be flipped back to unread on undo!)
+  // m3: unread, acc-2, updated=1200
+  // m4: unread, FUTURE sender clock sent_at_ms=999999L, but updated=1200 <= watermark 1500 -> MUST be marked read!
+  // m5: unread, old sent_at_ms=900L, but synced later at updated=1800 > watermark 1500 -> must NOT be marked read!
+  let m1 = sample_msg("m1", "acc-1", .Inbox, "<m1@example.com>", None, [], "周航", "z@example.com", "lin@example.com", "周报确认", "请查看本周进展", 1000L, true, [], None)
+  let m2 = sample_msg("m2", "acc-1", .Inbox, "<m2@example.com>", None, [], "周航", "z@example.com", "lin@example.com", "周报归档", "已读旧消息", 1100L, false, [], None)
+  let m3 = sample_msg("m3", "acc-2", .Inbox, "<m3@example.org>", None, [], "Maya", "maya@example.org", "lin.chen@example.org", "Design sync", "Other account unread", 1200L, true, [], None)
+  let m4 = sample_msg("m4", "acc-1", .Inbox, "<m4@example.com>", None, [], "Kenji", "k@example.com", "lin@example.com", "发件人时钟偏快", "未来sent但已同步", 999999L, true, [], None)
+  let m5 = sample_msg("m5", "acc-1", .Inbox, "<m5@example.com>", None, [], "Kenji", "k@example.com", "lin@example.com", "延迟同步邮件", "sent早但updated晚于水位线", 900L, true, [], None)
+  assert(store.upsert_messages([m1, m2, m3, m4], now_ms=1200L) == Ok(4))
+  assert(store.upsert_messages([m5], now_ms=1800L) == Ok(1))
+
+  // P1-5: explicit `is:read` search must NOT mark unread messages
+  let (uid_read, ch_read) = match store.mark_all_read_in_scope(.Inbox, None, "is:read", 1500L, now_ms=1500L, undo_ttl_ms=5000L) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(uid_read == 0L && ch_read.is_empty())
+
+  // P1-4 + P1-3: scoped mark_all_read on acc-1 with watermark=1500L marks m1 + m4 (future sent_at_ms!), leaves m5 untouched
+  let (uid, changed) = match
+  store.mark_all_read_in_scope(
+    .Inbox,
+    Some("acc-1"),
+    "",
+    1500L,
+    now_ms=1500L,
+    undo_ttl_ms=5000L,
+    enqueue_remote_after_ms=Some(6500L),
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(uid > 0L)
+  assert(changed.length() == 2)
+  assert(!is_msg_unread(store, "acc-1", "m1"))
+  assert(!is_msg_unread(store, "acc-1", "m2"))
+  assert(is_msg_unread(store, "acc-2", "m3"))
+  assert(!is_msg_unread(store, "acc-1", "m4"))
+  assert(is_msg_unread(store, "acc-1", "m5"))
+
+  // P1-2: subsequent single-thread mark_unread on m1 prunes m1 from the T+5s pending batch!
+  let tid_m1 = match store.get_message_thread_id("acc-1", "m1") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid for m1")
+  }
+  let _ = match store.set_read([tid_m1], false, now_ms=2000L, record_undo=false, enqueue_remote_after_ms=Some(2000L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  let due_at_6500 = match store.list_due_pending_actions(6500L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  let mut saw_pruned_batch = false
+  for pa in due_at_6500 {
+    if pa.undo_id == uid {
+      assert(!pa.remote_ids.contains("m1"))
+      assert(pa.remote_ids.contains("m4"))
+      saw_pruned_batch = true
+    }
+  }
+  assert(saw_pruned_batch)
+
+  // P1-3: exact +5000ms boundary (6500L) is strictly mutually exclusive: undo expired (`false`) while remote is due!
+  assert(store.undo_by_id(uid, 6500L) == Ok(false))
+  // Before +5000ms (6499L) undo succeeds and atomically deletes linked pending_actions in the same tx!
+  assert(store.undo_by_id(uid, 6499L) == Ok(true))
+  assert(is_msg_unread(store, "acc-1", "m1"))
+  assert(is_msg_unread(store, "acc-1", "m4"))
+  assert(!is_msg_unread(store, "acc-1", "m2"))
+  let due_after_undo = match store.list_due_pending_actions(6500L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  for pa in due_after_undo {
+    assert(pa.undo_id != uid)
+  }
+
+  // P1-5: cross-account search `account:acc-2` while active_account_id is Some("acc-1") surfaces undo in acc-1 snapshot!
+  let (uid_cross, ch_cross) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-1"), "account:acc-2", 2000L, now_ms=2000L, undo_ttl_ms=5000L) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(uid_cross > 0L && ch_cross.length() == 1)
+  let snap_a1 = match store.query_snapshot(Some("acc-1"), .Inbox, "account:acc-2", None, 2100L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  assert(snap_a1.pending_undo_id == Some(uid_cross))
+
+  // P1-1: rename_account updates ONLY local_label, never display_name, and survives re-auth (upsert_account + set_account_config)!
+  assert(store.rename_account("acc-1", "工作", now_ms=2100L) == Ok(()))
+  assert(store.set_account_config("acc-1", "{\"imap_host\":\"imap.example.com\"}", now_ms=2150L) == Ok(()))
+  assert(store.upsert_account(a1, now_ms=2200L) == Ok(()))
+  match store.get_account("acc-1") {
+    Ok(Some(a)) => {
+      assert(a.local_label == "工作")
+      assert(a.display_name == "Lin Chen")
+    }
+    _ => panic("missing acc-1")
+  }
+  assert(store.rename_account("acc-1", "", now_ms=2250L) == Ok(()))
+  match store.get_account("acc-1") {
+    Ok(Some(a)) => assert(a.local_label == "")
+    _ => panic("missing acc-1 after clear")
+  }
+  assert(store.rename_account("nonexistent", "X", now_ms=2100L) is Err(StoreError::NotFound(_)))
+  assert(store.schema_version() == Ok(3L))
+
+  let _ = store.close()
+}
+
+test "R3 regressions: same-ms monotonic watermark, bidirectional undo/single-toggle, sync intent preservation, and IMAP move-window read" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let a_g = sample_account("acc-g", "Lin", "lin@example.com", .Gmail, None)
+  let a_i = sample_account("acc-i", "Lin", "lin@example.net", .Imap, None)
+  assert(store.upsert_account(a_g, now_ms=100L) == Ok(()))
+  assert(store.upsert_account(a_i, now_ms=100L) == Ok(()))
+
+  // P1-1: Same-millisecond startup sync must NEVER be mis-marked by an older snapshot's watermark!
+  let g1 = sample_msg("g1", "acc-g", .Inbox, "<g1@example.com>", None, [], "A", "a@example.com", "lin@example.com", "One", "b1", 1000L, true, [], None)
+  let g2 = sample_msg("g2", "acc-g", .Inbox, "<g2@example.com>", None, [], "B", "b@example.com", "lin@example.com", "Two", "b2", 1000L, true, [], None)
+  let g_read = sample_msg("g3", "acc-g", .Inbox, "<g3@example.com>", None, [], "C", "c@example.com", "lin@example.com", "Three", "b3", 1000L, false, [], None)
+  assert(store.upsert_messages([g1, g2, g_read], now_ms=5000L) == Ok(3))
+  let snap0 = match store.query_snapshot(Some("acc-g"), .Inbox, "", None, 5000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  // Full sync at the EXACT SAME millisecond `now_ms = 5000L` re-upserts existing unread g1+g2 AND inserts live-new-1!
+  let g_new = sample_msg("live-new-1", "acc-g", .Inbox, "<new@example.com>", None, [], "D", "d@example.com", "lin@example.com", "Live New", "fresh", 5000L, true, [], None)
+  assert(store.upsert_messages([g1, g2, g_new], now_ms=5000L) == Ok(3))
+
+  // MarkAllRead using old snapshot's watermark marks g1+g2, NEVER live-new-1!
+  let (uid_b, ch_b) = match
+  store.mark_all_read_in_scope(
+    .Inbox,
+    Some("acc-g"),
+    "",
+    snap0.snapshot_watermark_ms,
+    now_ms=5000L,
+    undo_ttl_ms=5000L,
+    enqueue_remote_after_ms=Some(10000L),
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(uid_b > 0L && ch_b.length() == 2)
+  assert(!is_msg_unread(store, "acc-g", "g1"))
+  assert(!is_msg_unread(store, "acc-g", "g2"))
+  assert(is_msg_unread(store, "acc-g", "live-new-1"))
+
+  // P1-3: Background sync returning stale `g1.unread = true` during 5s window MUST NOT clobber local read state!
+  assert(store.upsert_messages([g1], now_ms=6000L) == Ok(1))
+  assert(!is_msg_unread(store, "acc-g", "g1"))
+
+  // P1-2 Dir A: batch B -> single unread(g1) -> single read(g1) -> undo batch B leaves g1 READ, restores g2 UNREAD!
+  let tid_g1 = match store.get_message_thread_id("acc-g", "g1") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_g1")
+  }
+  let _ = match store.set_read([tid_g1], false, now_ms=6100L, record_undo=false, enqueue_remote_after_ms=Some(6100L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.set_read([tid_g1], true, now_ms=6200L, record_undo=false, enqueue_remote_after_ms=Some(6200L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  assert(store.undo_by_id(uid_b, 6300L) == Ok(true))
+  assert(!is_msg_unread(store, "acc-g", "g1"))
+  assert(is_msg_unread(store, "acc-g", "g2"))
+
+  // P1-2 Dir B: g3 starts read -> single unread(g3, unsent) -> MarkAllRead prunes g3's mark_unread -> undo MarkAllRead re-enqueues mark_unread(g3)!
+  let tid_g3 = match store.get_message_thread_id("acc-g", "g3") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_g3")
+  }
+  let _ = match store.set_read([tid_g3], false, now_ms=7000L, record_undo=false, enqueue_remote_after_ms=Some(9000L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  let snap1 = match store.query_snapshot(Some("acc-g"), .Inbox, "", None, 7100L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let (uid_b2, _) = match
+  store.mark_all_read_in_scope(
+    .Inbox,
+    Some("acc-g"),
+    "",
+    snap1.snapshot_watermark_ms,
+    now_ms=7100L,
+    undo_ttl_ms=5000L,
+    enqueue_remote_after_ms=Some(12100L),
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(store.undo_by_id(uid_b2, 7200L) == Ok(true))
+  assert(is_msg_unread(store, "acc-g", "g3"))
+  let due_after_b2_undo = match store.list_due_pending_actions(7200L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  let mut saw_requeued_g3_unread = false
+  for pa in due_after_b2_undo {
+    if pa.account_id == "acc-g" && pa.action == "mark_unread" && pa.remote_ids.contains("g3") {
+      saw_requeued_g3_unread = true
+    }
+  }
+  assert(saw_requeued_g3_unread)
+
+  // P1-4: IMAP message archived during 5s undo window STILL enqueues mark_read; already-archived without pending move does not!
+  let im1 = sample_msg("imap:777:10", "acc-i", .Inbox, "<im1@example.net>", None, [], "X", "x@example.net", "lin@example.net", "IMAP 1", "body", 1000L, true, [], None)
+  let im2 = sample_msg("imap:777:11", "acc-i", .Archive, "<im2@example.net>", None, [], "Y", "y@example.net", "lin@example.net", "IMAP 2", "body", 1000L, true, [], None)
+  assert(store.upsert_messages([im1, im2], now_ms=8000L) == Ok(2))
+  let tid_im1 = match store.get_message_thread_id("acc-i", "imap:777:10") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_im1")
+  }
+  let tid_im2 = match store.get_message_thread_id("acc-i", "imap:777:11") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_im2")
+  }
+  let arch_uid = match store.archive_threads([tid_im1], now_ms=8100L, undo_ttl_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.enqueue_pending_action(arch_uid, "acc-i", "archive", ["imap:777:10"], 13100L, 8100L) {
+    Ok(id) => id
+    Err(e) => panic(e.message())
+  }
+  // Mark im1 read while archive move is still pending -> MUST enqueue mark_read!
+  let _ = match store.set_read([tid_im1], true, now_ms=8200L, record_undo=false, enqueue_remote_after_ms=Some(8200L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  assert(store.has_unsynced_non_inbox_imap([("acc-i", "imap:777:10")]) == Ok(false))
+  // Mark im2 read (already archived, no pending move) -> MUST NOT enqueue and MUST report unsynced!
+  let _ = match store.set_read([tid_im2], true, now_ms=8200L, record_undo=false, enqueue_remote_after_ms=Some(8200L)) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  assert(store.has_unsynced_non_inbox_imap([("acc-i", "imap:777:11")]) == Ok(true))
+  let due_imap = match store.list_due_pending_actions(8200L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  let mut saw_im1_read = false
+  let mut saw_im2_read = false
+  for pa in due_imap {
+    if pa.account_id == "acc-i" && pa.action == "mark_read" {
+      if pa.remote_ids.contains("imap:777:10") { saw_im1_read = true }
+      if pa.remote_ids.contains("imap:777:11") { saw_im2_read = true }
+    }
+  }
+  assert(saw_im1_read && !saw_im2_read)
+
+  let _ = store.close()
+}
+
+test "R4 regressions: SelectThread preserves same-direction pending mark_read and same-ms local unread/move/undo bump monotonic write_ver" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let acc = sample_account("acc-r4", "Lin", "lin@example.com", .Gmail, None)
+  assert(store.upsert_account(acc, now_ms=100L) == Ok(()))
+
+  let m1 = sample_msg("old-5", "acc-r4", .Inbox, "<old5@example.com>", None, [], "A", "a@example.com", "lin@example.com", "Old 5", "b1", 1000L, true, [], None)
+  let m2 = sample_msg("old-6", "acc-r4", .Inbox, "<old6@example.com>", None, [], "B", "b@example.com", "lin@example.com", "Old 6", "b2", 1000L, true, [], None)
+  let m_read = sample_msg("read-1", "acc-r4", .Inbox, "<r1@example.com>", None, [], "C", "c@example.com", "lin@example.com", "Read 1", "b3", 1000L, false, [], None)
+  assert(store.upsert_messages([m1, m2, m_read], now_ms=5000L) == Ok(3))
+
+  // P1-1a: MarkAllRead -> 100ms later SelectThread(old-5) MUST NOT drop old-5 from pending mark_read or undo_log!
+  let snap0 = match store.query_snapshot(Some("acc-r4"), .Inbox, "", None, 5000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let (uid_batch, _) = match
+  store.mark_all_read_in_scope(
+    .Inbox,
+    Some("acc-r4"),
+    "",
+    snap0.snapshot_watermark_ms,
+    now_ms=5000L,
+    undo_ttl_ms=5000L,
+    enqueue_remote_after_ms=Some(10000L),
+  ) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let tid_old5 = match store.get_message_thread_id("acc-r4", "old-5") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_old5")
+  }
+  let (_, ch_sel) = match
+  store.set_read_changed([tid_old5], true, now_ms=5100L, record_undo=false, enqueue_remote_after_ms=Some(5100L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(ch_sel.is_empty())
+  // At 10000L, old-5 MUST still be in the pending mark_read batch!
+  let due_10k = match store.list_due_pending_actions(10000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  let mut saw_old5 = false
+  for pa in due_10k {
+    if pa.action == "mark_read" && pa.remote_ids.contains("old-5") {
+      saw_old5 = true
+    }
+  }
+  assert(saw_old5)
+  // Undo batch at 9999L restores old-5 as well (SelectThread did not strip it from undo_log).
+  assert(store.undo_by_id(uid_batch, 9999L) == Ok(true))
+  assert(is_msg_unread(store, "acc-r4", "old-5"))
+
+  // P1-1b: Single mark_read -> 100ms later SelectThread MUST NOT drop pending mark_read!
+  let _ = match
+  store.set_read_changed([tid_old5], true, now_ms=11000L, record_undo=false, enqueue_remote_after_ms=Some(11000L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let _ = match
+  store.set_read_changed([tid_old5], true, now_ms=11100L, record_undo=false, enqueue_remote_after_ms=Some(11100L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let due_11k = match store.list_due_pending_actions(11100L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  let mut saw_single_old5 = false
+  for pa in due_11k {
+    if pa.action == "mark_read" && pa.remote_ids.contains("old-5") {
+      saw_single_old5 = true
+    }
+  }
+  assert(saw_single_old5)
+
+  // P2-3: Same-ms local flip to unread bumps monotonic updated_at_ms > old snapshot_watermark_ms!
+  let snap_before = match store.query_snapshot(Some("acc-r4"), .Inbox, "", None, 12000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let tid_r1 = match store.get_message_thread_id("acc-r4", "read-1") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid_r1")
+  }
+  let _ = match
+  store.set_read_changed([tid_r1], false, now_ms=12000L, record_undo=false, enqueue_remote_after_ms=Some(12000L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  // P2-1: set_starred at the same ms MUST NOT regress the bumped updated_at_ms back to 12000L!
+  let _ = match store.set_starred(tid_r1, true, now_ms=12000L) {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+  // Old snapshot MarkAllRead must NOT mark read-1 (flipped to unread after snap_before in same ms)!
+  let (_, ch_after) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-r4"), "", snap_before.snapshot_watermark_ms, now_ms=12000L) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  for pair in ch_after {
+    assert(pair.1 != "read-1")
+  }
+  assert(is_msg_unread(store, "acc-r4", "read-1"))
+
+  let _ = store.close()
+}
+
+test "R6 regressions: cancel unsent reverse read op (0 RPC) and atomic SQLite rollback on complete_pending_read_with_failures" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let acc = sample_account("acc-r6", "Lin", "lin@example.net", .Imap, None)
+  assert(store.upsert_account(acc, now_ms=100L) == Ok(()))
+
+  let m1 = sample_msg("imap:910:1", "acc-r6", .Inbox, "<r6-1@example.net>", None, [], "A", "a@example.net", "lin@example.net", "R6 One", "b1", 1000L, true, [], None)
+  let m2 = sample_msg("imap:910:2", "acc-r6", .Inbox, "<r6-2@example.net>", None, [], "B", "b@example.net", "lin@example.net", "R6 Two", "b2", 1000L, true, [], None)
+  assert(store.upsert_messages([m1, m2], now_ms=2000L) == Ok(2))
+  let tid1 = match store.get_message_thread_id("acc-r6", "imap:910:1") {
+    Ok(Some(t)) => t
+    _ => panic("missing tid1")
+  }
+
+  // P1-1a: Unread -> 2.5s mark_read (attempts=0) -> 2.6s mark_unread -> 0 pending read actions!
+  let _ = match store.set_read_changed([tid1], true, now_ms=2500L, record_undo=false, enqueue_remote_after_ms=Some(2500L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.set_read_changed([tid1], false, now_ms=2600L, record_undo=false, enqueue_remote_after_ms=Some(2600L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(is_msg_unread(store, "acc-r6", "imap:910:1"))
+  let due_cancel = match store.list_due_pending_actions(3000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  assert(due_cancel.is_empty())
+
+  // P1-1b: MarkAllRead -> single mark_unread(tid1) cancels tid1 from batch with 0 redundant mark_unread -> undo batch restores m2 too!
+  let snap0 = match store.query_snapshot(Some("acc-r6"), .Inbox, "", None, 4000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let (uid_all, _) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-r6"), "", snap0.snapshot_watermark_ms, now_ms=4000L, undo_ttl_ms=5000L, enqueue_remote_after_ms=Some(9000L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.set_read_changed([tid1], false, now_ms=4100L, record_undo=false, enqueue_remote_after_ms=Some(4100L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let due_after_toggle = match store.list_due_pending_actions(9000L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  // Only m2's mark_read remains; ZERO mark_unread for m1!
+  assert(due_after_toggle.length() == 1)
+  assert(due_after_toggle[0].action == "mark_read")
+  assert(due_after_toggle[0].remote_ids == ["imap:910:2"])
+  assert(store.undo_by_id(uid_all, 4500L) == Ok(true))
+  assert(is_msg_unread(store, "acc-r6", "imap:910:1"))
+  assert(is_msg_unread(store, "acc-r6", "imap:910:2"))
+
+  // P1-3: Inject SQLite trigger failure on UPDATE messages -> complete_pending_read_with_failures rolls back atomically,
+  // keeping mark_read pending so pending_read_block_until_ms still blocks the pending archive move!
+  let arch_uid = match store.archive_threads([tid1], now_ms=5000L, undo_ttl_ms=5000L) {
+    Ok(id) => id
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.enqueue_pending_action(arch_uid, "acc-r6", "archive", ["imap:910:1"], 10000L, 5000L) {
+    Ok(id) => id
+    Err(e) => panic(e.message())
+  }
+  let _ = match store.set_read_changed([tid1], true, now_ms=5500L, record_undo=false, enqueue_remote_after_ms=Some(5500L)) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  let due_read = match store.list_due_pending_actions(5500L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message())
+  }
+  assert(due_read.length() == 1 && due_read[0].action == "mark_read")
+  let pa_id = due_read[0].id
+
+  assert(
+    store.db.exec(
+      "CREATE TRIGGER fail_unread_update BEFORE UPDATE ON messages WHEN NEW.unread != OLD.unread BEGIN SELECT RAISE(ABORT, 'injected unread failure'); END;",
+    ).is_ok(),
+  )
+  let fail_res = store.complete_pending_read_with_failures(
+    pa_id,
+    [],
+    0L,
+    0,
+    "acc-r6",
+    ["imap:910:1"],
+    true,
+    true,
+    "NO STORE rejected",
+    6000L,
+  )
+  assert(fail_res.is_err())
+  // Rollback MUST keep `mark_read` pending and still blocking the archive move!
+  match store.pending_read_block_until_ms("acc-r6", ["imap:910:1"]) {
+    Ok(Some(_)) => ()
+    _ => panic("expected pending_read_block_until_ms to still block after rolled-back complete_pending_read_with_failures")
+  }
+
+  // Drop trigger -> retry succeeds atomically!
+  assert(store.db.exec("DROP TRIGGER fail_unread_update;").is_ok())
+  assert(
+    store.complete_pending_read_with_failures(
+      pa_id,
+      [],
+      0L,
+      0,
+      "acc-r6",
+      ["imap:910:1"],
+      true,
+      true,
+      "NO STORE rejected",
+      6000L,
+    ) == Ok(()),
+  )
+  assert(store.pending_read_block_until_ms("acc-r6", ["imap:910:1"]) == Ok(None))
+  assert(is_msg_unread(store, "acc-r6", "imap:910:1"))
+  match store.get_message("imap:910:1", account_id=Some("acc-r6")) {
+    Ok(Some(m)) => assert(m.folder == .Inbox)
+    _ => panic("missing imap:910:1 after atomic recovery")
+  }
+
+  let _ = store.close()
 }

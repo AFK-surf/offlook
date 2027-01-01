@@ -87,6 +87,16 @@ pub fn MailAppView(
     state.archive_selected()
     true
   })
+  let _ = root.on_action("mail.toggle_read", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.toggle_read_selected()
+    true
+  })
+  let _ = root.on_action("mail.mark_all_read", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.mark_all_read_in_view()
+    true
+  })
   let _ = root.on_action("mail.reply", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }
     state.open_reply()
@@ -124,7 +134,7 @@ pub fn MailAppView(
   })
   let _ = root.on_action("mail.undo", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }
-    state.trigger_undo(None)
+    state.trigger_undo(state.snapshot.untracked().pending_undo_id)
     true
   })
   let _ = root.on_action("mail.escape", fn(_a : view::ActionAt) -> Bool {
@@ -203,7 +213,6 @@ fn can_run_main_shortcut(state : MailUiState) -> Bool {
 fn offlook_keymap(root : view::View) -> view::Keymap {
   let cmd = platform_cmd_mod(root)
   let not_field = view::KeyWhen::Not(view::KeyWhen::In("Field"))
-  let undo_when = view::KeyWhen::Any([not_field, view::KeyWhen::In("FieldEmpty")])
   let nav_when = view::KeyWhen::Any([not_field, view::KeyWhen::In("MailSearch")])
   view::Keymap::new([
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('j'), mods: 0 }], action: "mail.next", when: not_field },
@@ -211,12 +220,14 @@ fn offlook_keymap(root : view::View) -> view::Keymap {
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_down, mods: 0 }], action: "mail.next", when: nav_when },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_up, mods: 0 }], action: "mail.prev", when: nav_when },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('e'), mods: 0 }], action: "mail.archive", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('u'), mods: 0 }], action: "mail.toggle_read", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('i'), mods: ui::mod_shift_key }], action: "mail.mark_all_read", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('r'), mods: 0 }], action: "mail.reply", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('c'), mods: 0 }], action: "mail.compose", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('/'), mods: 0 }], action: "mail.search", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('k'), mods: cmd }], action: "mail.search", when: view::KeyWhen::Always },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_enter, mods: cmd }], action: "mail.send", when: view::KeyWhen::Always },
-    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('z'), mods: cmd }], action: "mail.undo", when: undo_when },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('z'), mods: cmd }], action: "mail.undo", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_escape, mods: 0 }], action: "mail.escape", when: view::KeyWhen::Always },
   ])
 }

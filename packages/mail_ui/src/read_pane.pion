@@ -280,12 +280,12 @@ fn thread_content(
     lines=desktop_ui::Lines::Wrap,
   )
 
-  // Account provider tag + receiving email (separated by space, zero middle dot)
+  // Quiet source row: colored provider icon + short account name + full email address
   let _ = parent.box(fn(meta : view::View) -> Unit {
     let _ = meta
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(desktop_tokens::sp_8)
+    .gap(desktop_tokens::sp_6)
     .padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, desktop_tokens::sp_20)))
 
     let acct_of_thread = fn() -> Option[mail_core::Account] {
@@ -301,18 +301,30 @@ fn thread_content(
       }
     }
 
-    let _ = desktop_ui::Tag(
+    provider_color_icon_by(
+      meta,
+      fn() {
+        match acct_of_thread() {
+          Some(a) => a.provider
+          None => .Imap
+        }
+      },
+      size=12.0,
+    )
+
+    let _ = desktop_ui::Label(
       meta,
       text=fn() {
+        let s = state.snapshot.get()
         match acct_of_thread() {
-          Some(a) => provider_label(a.provider)
+          Some(a) => mail_core::account_short_name(s.accounts, a.id)
           None => "Mail"
         }
       },
-      size=desktop_tokens::TagSize::Regular20,
-      tone=fn() { desktop_ui::NoticeTone::Neutral },
-      fill=fn() { desktop_tokens::TagFill::Soft },
-      radius=desktop_tokens::TagRadius::Micro25,
+      style=desktop_tokens::TextStyle::Footnote,
+      weight=desktop_tokens::w_medium,
+      ink=desktop_ui::Ink::Secondary,
+      lines=desktop_ui::Lines::NoCut,
     )
 
     let _ = desktop_ui::Label(

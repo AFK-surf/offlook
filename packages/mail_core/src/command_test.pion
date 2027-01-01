@@ -10,8 +10,62 @@ test "MailboxSnapshot::empty initializes all standard folders" {
 test "AppCommand and AppEvent variants preserve values" {
   let cmd : AppCommand = .SelectFolder(.Sent)
   let mute_cmd : AppCommand = .SetAccountMuted("acc-1", true)
+  let mark_all_cmd : AppCommand = .MarkAllRead(.Inbox, Some("acc-1"), "is:unread", 1700000000000L)
+  let rename_cmd : AppCommand = .RenameAccount("acc-1", "工作")
   let ev : AppEvent = .SyncStatusChanged("acc-1", .Syncing)
   assert_eq(cmd, .SelectFolder(.Sent))
   assert_eq(mute_cmd, .SetAccountMuted("acc-1", true))
+  assert_eq(mark_all_cmd, .MarkAllRead(.Inbox, Some("acc-1"), "is:unread", 1700000000000L))
+  assert_eq(rename_cmd, .RenameAccount("acc-1", "工作"))
   assert_eq(ev, .SyncStatusChanged("acc-1", .Syncing))
+}
+
+test "account_short_name respects local_label and auto-derives ignoring display_name real name" {
+  let accounts : Array[Account] = [
+    Account::{
+      id: "g1",
+      display_name: "Lin Chen",
+      local_label: "工作",
+      email: "lin@example.com",
+      provider: .Gmail,
+      cursor: None,
+      status: .Idle,
+      muted: false,
+    },
+    Account::{
+      id: "g2",
+      display_name: "Lin Chen",
+      local_label: "",
+      email: "lin.chen@example.com",
+      provider: .Gmail,
+      cursor: None,
+      status: .Idle,
+      muted: false,
+    },
+    Account::{
+      id: "o1",
+      display_name: "Lin Chen",
+      local_label: "",
+      email: "lin.chen@example.org",
+      provider: .Outlook,
+      cursor: None,
+      status: .Idle,
+      muted: false,
+    },
+    Account::{
+      id: "i1",
+      display_name: "Lin Chen",
+      local_label: "",
+      email: "lin@example.net",
+      provider: .Imap,
+      cursor: None,
+      status: .Idle,
+      muted: false,
+    },
+  ]
+  assert_eq(account_short_name(accounts, "g1"), "工作")
+  assert_eq(account_short_name(accounts, "g2"), "lin.chen")
+  assert_eq(account_short_name(accounts, "o1"), "Outlook")
+  assert_eq(account_short_name(accounts, "i1"), "Example")
+  assert_eq(account_short_name(accounts, "missing"), "")
 }

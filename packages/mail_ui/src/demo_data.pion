@@ -47,7 +47,8 @@ pub fn demo_mailbox() -> DemoMailbox {
   let accounts : Array[mail_core::Account] = [
     mail_core::Account::{
       id: "acct-gmail",
-      display_name: "Gmail",
+      display_name: "Lin Chen",
+      local_label: "工作",
       email: "lin@example.com",
       provider: .Gmail,
       cursor: Some(.GmailHistory("10482")),
@@ -55,11 +56,32 @@ pub fn demo_mailbox() -> DemoMailbox {
       muted: false,
     },
     mail_core::Account::{
+      id: "acct-gmail-personal",
+      display_name: "Lin Chen",
+      local_label: "个人",
+      email: "lin.chen@example.com",
+      provider: .Gmail,
+      cursor: Some(.GmailHistory("20841")),
+      status: .Idle,
+      muted: false,
+    },
+    mail_core::Account::{
       id: "acct-outlook",
-      display_name: "Outlook",
+      display_name: "Lin Chen",
+      local_label: "",
       email: "lin.chen@example.org",
       provider: .Outlook,
       cursor: Some(.GraphDelta("delta-92")),
+      status: .Idle,
+      muted: false,
+    },
+    mail_core::Account::{
+      id: "acct-imap-studio",
+      display_name: "Lin Chen",
+      local_label: "Studio",
+      email: "lin@example.net",
+      provider: .Imap,
+      cursor: Some(.ImapUid(77700010L)),
       status: .Idle,
       muted: false,
     },
@@ -177,7 +199,7 @@ pub fn demo_mailbox() -> DemoMailbox {
     },
     mail_core::Message::{
       id: "news-1",
-      account_id: "acct-gmail",
+      account_id: "acct-gmail-personal",
       folder: .Inbox,
       message_id: "<news-1@example.net>",
       in_reply_to: None,
@@ -257,7 +279,7 @@ pub fn demo_mailbox() -> DemoMailbox {
     },
     mail_core::Message::{
       id: "hike-1",
-      account_id: "acct-gmail",
+      account_id: "acct-gmail-personal",
       folder: .Inbox,
       message_id: "<hike-1@example.net>",
       in_reply_to: None,
@@ -278,19 +300,19 @@ pub fn demo_mailbox() -> DemoMailbox {
     },
     mail_core::Message::{
       id: "inv12-1",
-      account_id: "acct-outlook",
+      account_id: "acct-imap-studio",
       folder: .Inbox,
       message_id: "<inv12-1@example.com>",
       in_reply_to: None,
       references: [],
       from: ledgerline,
-      to: [me_o],
+      to: [mail_core::Address::new("我", "lin@example.net")],
       cc: [],
       subject: "你的 12 月发票已出",
       body_text: "12 月账单金额 ¥1,280.00，已从尾号 4417 的卡扣款。\n\n发票 PDF 见附件，如需修改抬头，请在 7 天内回复本邮件。",
       body_html: None,
       sent_at_ms: day_time(-2L, 8L, 0L),
-      unread: false,
+      unread: true,
       starred: false,
       attachments: [
         mail_core::Attachment::{
@@ -308,19 +330,19 @@ pub fn demo_mailbox() -> DemoMailbox {
     },
     mail_core::Message::{
       id: "contract-1",
-      account_id: "acct-outlook",
+      account_id: "acct-gmail",
       folder: .Inbox,
       message_id: "<contract-1@example.net>",
       in_reply_to: None,
       references: [],
       from: zhouhang,
-      to: [me_o],
+      to: [me_g],
       cc: [],
       subject: "合同修订版 v3，请确认第 4 条",
       body_text: "Lin 你好，\n\n按上次电话里说的，第 4 条的交付节点从「签约后 30 天」改成了「首款到账后 30 天」，其余条款没动。修订版见附件，没问题的话我这边周五前走盖章。",
       body_html: None,
       sent_at_ms: day_time(-3L, 10L, 15L),
-      unread: false,
+      unread: true,
       starred: false,
       attachments: [
         mail_core::Attachment::{
@@ -359,7 +381,7 @@ pub fn demo_mailbox() -> DemoMailbox {
     },
     mail_core::Message::{
       id: "trip-1",
-      account_id: "acct-gmail",
+      account_id: "acct-gmail-personal",
       folder: .Inbox,
       message_id: "<trip-1@example.net>",
       in_reply_to: None,
@@ -371,7 +393,7 @@ pub fn demo_mailbox() -> DemoMailbox {
       body_text: "你的行程已确认。\n\n1 月 12 日 09:00 上海虹桥出发，13:28 到达北京南，二等座 07 车 12F。开车前 30 分钟可免费改签一次。",
       body_html: None,
       sent_at_ms: day_time(-5L, 14L, 3L),
-      unread: false,
+      unread: true,
       starred: false,
       attachments: [],
       invite: None,
@@ -487,6 +509,9 @@ pub fn build_snapshot(
   pending_undo_id : Option[Int64],
   pending_undo_label : Option[String],
 ) -> mail_core::MailboxSnapshot {
+  let q_trimmed = search_text.trim().to_string()
+  let searching = q_trimmed != ""
+  let query = mail_core::parse_query(q_trimmed)
   let acct_msgs : Array[mail_core::Message] = []
   for m in all_messages {
     let keep = match active_account_id {
@@ -497,13 +522,11 @@ pub fn build_snapshot(
       acct_msgs.push(m)
     }
   }
-  let q_trimmed = search_text.trim().to_string()
-  let searching = q_trimmed != ""
-  let query = mail_core::parse_query(q_trimmed)
+  let search_pool = if searching && !query.accounts.is_empty() { all_messages } else { acct_msgs }
   let matching_msgs : Array[mail_core::Message] = []
-  for m in acct_msgs {
+  for m in search_pool {
     if searching {
-      if mail_core::matches_message(query, m) {
+      if (active_folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m) {
         matching_msgs.push(m)
       }
     } else if m.folder == active_folder {
@@ -564,7 +587,22 @@ pub fn build_snapshot(
       }
     }
   }
-  mail_core::MailboxSnapshot::{pending_drafts:[],
+  let unread_acct_map : Map[String, Int] = Map::new()
+  for m in all_messages {
+    if m.unread && m.folder == active_folder {
+      let prev = unread_acct_map.get(m.account_id).unwrap_or(0)
+      unread_acct_map.set(m.account_id, prev + 1)
+    }
+  }
+  let unread_by_account : Array[(String, Int)] = []
+  for a in accounts {
+    let n = unread_acct_map.get(a.id).unwrap_or(0)
+    if n > 0 {
+      unread_by_account.push((a.id, n))
+    }
+  }
+  mail_core::MailboxSnapshot::{
+    pending_drafts: [],
     accounts,
     active_account_id,
     active_folder,
@@ -581,6 +619,8 @@ pub fn build_snapshot(
       (.Archive, unread_archive),
       (.Trash, unread_trash),
     ],
+    unread_by_account,
+    snapshot_watermark_ms: demo_anchor_ms,
   }
 }
 
@@ -1153,6 +1193,68 @@ pub fn build_demo_state(
         messages_ref.v = updated
         emit(.SnapshotUpdated(make_snap()))
       }
+      .MarkAllRead(folder, acct_opt, q_raw, _watermark_ms) => {
+        let q_trimmed = q_raw.trim().to_string()
+        let searching = q_trimmed != ""
+        let query = mail_core::parse_query(q_trimmed)
+        if query.is_unread == Some(false) {
+          emit(.SnapshotUpdated(make_snap()))
+          return
+        }
+        let changed_keys : Array[String] = []
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          let acct_ok = if !query.accounts.is_empty() {
+            true
+          } else {
+            match acct_opt {
+              Some(aid) => m.account_id == aid
+              None => true
+            }
+          }
+          let scope_ok = if searching {
+            (folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m)
+          } else {
+            m.folder == folder
+          }
+          if m.unread && acct_ok && scope_ok {
+            changed_keys.push("\{m.account_id}\n\{m.id}")
+            updated.push(mail_core::Message::{ ..m, unread: false })
+          } else {
+            updated.push(m)
+          }
+        }
+        if !changed_keys.is_empty() {
+          messages_ref.v = updated
+          let (st2, uid) = undo_stack.v.push(.MarkRead(changed_keys, true), logical_now_ms.v)
+          undo_stack.v = st2
+          undo_labels.set(uid, "已将 \{changed_keys.length()} 封标为已读")
+          match schedule_ref.v {
+            Some(sched) =>
+            sched(mail_core::undo_send_window_ms.to_double(), fn() {
+              let kept : Array[mail_core::UndoEntry] = []
+              let mut removed = false
+              for entry in undo_stack.v.entries {
+                if entry.id == uid {
+                  undo_labels.remove(uid)
+                  removed = true
+                } else {
+                  kept.push(entry)
+                }
+              }
+              if removed {
+                undo_stack.v = mail_core::UndoStack::{ ..undo_stack.v, entries: kept }
+                match emit_ref.v {
+                  Some(em) => em(.SnapshotUpdated(make_snap()))
+                  None => ()
+                }
+              }
+            })
+            None => ()
+          }
+        }
+        emit(.SnapshotUpdated(make_snap()))
+      }
       .SetStarred(tid, starred) => {
         let target_ids = find_thread_msg_ids(tid)
         let updated : Array[mail_core::Message] = []
@@ -1280,10 +1382,11 @@ pub fn build_demo_state(
             }
             emit(.SnapshotUpdated(make_snap()))
           }
-          Some(.RestoreUnread(msg_ids, prev_unread)) => {
+          Some(.RestoreUnread(msg_keys, prev_unread)) => {
             let updated : Array[mail_core::Message] = []
             for m in messages_ref.v {
-              if msg_ids.contains(m.id) {
+              let ckey = "\{m.account_id}\n\{m.id}"
+              if msg_keys.contains(ckey) || msg_keys.contains(m.id) {
                 updated.push(mail_core::Message::{ ..m, unread: prev_unread })
               } else {
                 updated.push(m)
@@ -1350,6 +1453,18 @@ pub fn build_demo_state(
         for a in accounts_ref.v {
           if a.id == aid {
             updated.push(mail_core::Account::{ ..a, muted })
+          } else {
+            updated.push(a)
+          }
+        }
+        accounts_ref.v = updated
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .RenameAccount(aid, name) => {
+        let updated : Array[mail_core::Account] = []
+        for a in accounts_ref.v {
+          if a.id == aid {
+            updated.push(mail_core::Account::{ ..a, local_label: name })
           } else {
             updated.push(a)
           }

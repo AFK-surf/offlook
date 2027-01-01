@@ -1,6 +1,7 @@
 ///| Persistent SQLite WAL + CJK BM25 FTS + undo/outbox MailStore.
 
 import "fts"
+import "json"
 import "mail_core"
 import "sqlite"
 
@@ -60,6 +61,7 @@ pub struct MailStore {
   priv msg_key_to_doc : Map[String, Int64]
   priv doc_to_msg_key : Map[Int64, String]
   priv mut next_doc_id : Int64
+  priv mut last_msg_write_ms : Int64
   priv mut closed : Bool
 }
 
@@ -399,6 +401,7 @@ fn init_store(db : sqlite::Db, external~ : Bool = false, hydrate~ : Bool = true)
     msg_key_to_doc: Map::new(),
     doc_to_msg_key: Map::new(),
     next_doc_id: 1L,
+    last_msg_write_ms: 0L,
     closed: false,
   }
   if !hydrate {return Ok(store)}
@@ -464,6 +467,98 @@ pub fn MailStore::fts_doc_count(self : MailStore) -> Int {
 // Accounts CRUD
 // ---------------------------------------------------------------------------------------------
 
+fn extract_local_label(config_json : Option[String]) -> String {
+  match config_json {
+    Some(raw) if raw.trim() != "" =>
+    match json::parse(raw) {
+      Ok(doc) =>
+      match json::obj_get(doc, "local_label") {
+        Some(v) => json::as_str(v).unwrap_or("").trim().to_string()
+        None => ""
+      }
+      Err(_) => ""
+    }
+    _ => ""
+  }
+}
+
+fn merge_local_label_into_config(existing_json : Option[String], local_label : String) -> String {
+  let clean = local_label.trim().to_string()
+  let fields : Array[json::JsonField] = []
+  match existing_json {
+    Some(raw) if raw.trim() != "" =>
+    match json::parse(raw) {
+      Ok(json::JsonValue::JObj(existing_fields)) => {
+        for f in existing_fields {
+          if f.key != "local_label" {
+            fields.push(f)
+          }
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  fields.push(json::field("local_label", json::JsonValue::JStr(clean)))
+  json::stringify(json::JsonValue::JObj(fields))
+}
+
+fn read_account_config_tx(tx : sqlite::Db, account_id : String) -> Result[Option[String], StoreError] {
+  let stmt = match tx.prepare("SELECT config_json FROM account_configs WHERE account_id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, account_id) {
+    Ok(_) =>
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match stmt.column_text(0) {
+        Ok(s) => Ok(Some(s))
+        Err(e) => Err(map_sql_err(e))
+      }
+      Ok(sqlite::StepResult::Done) => Ok(None)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+fn write_account_config_tx(
+  tx : sqlite::Db,
+  account_id : String,
+  config_json : String,
+  now_ms : Int64,
+) -> Result[Unit, StoreError] {
+  let stmt = match
+  tx.prepare(
+    "INSERT INTO account_configs(account_id, config_json, updated_at_ms) VALUES (?, ?, ?) " +
+    "ON CONFLICT(account_id) DO UPDATE SET config_json=excluded.config_json, updated_at_ms=excluded.updated_at_ms;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, account_id) {
+    Ok(_) =>
+    match stmt.bind_text(2, config_json) {
+      Ok(_) =>
+      match stmt.bind_int64(3, now_ms) {
+        Ok(_) =>
+        match stmt.step() {
+          Ok(_) => Ok(())
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
 pub fn MailStore::upsert_account(
   self : MailStore,
   account : mail_core::Account,
@@ -474,29 +569,44 @@ pub fn MailStore::upsert_account(
   }
   let (cursor_kind, cursor_value) = cursor_to_pair(account.cursor)
   let (status_kind, status_error) = status_to_pair(account.status)
-  let stmt = match
-  self.db.prepare(
-    "INSERT INTO accounts(id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error, muted, updated_at_ms) " +
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-    "ON CONFLICT(id) DO UPDATE SET " +
-    "display_name=excluded.display_name, email=excluded.email, provider=excluded.provider, " +
-    "cursor_kind=excluded.cursor_kind, cursor_value=excluded.cursor_value, " +
-    "status_kind=excluded.status_kind, status_error=excluded.status_error, muted=excluded.muted, updated_at_ms=excluded.updated_at_ms;",
-  ) {
-    Ok(s) => s
-    Err(e) => return Err(map_sql_err(e))
-  }
-  let res = run_upsert_account_stmt(
-    stmt,
-    account,
-    cursor_kind,
-    cursor_value,
-    status_kind,
-    status_error,
-    now_ms,
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Unit, StoreError] {
+      let stmt = match
+      tx.prepare(
+        "INSERT INTO accounts(id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error, muted, updated_at_ms) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "display_name=excluded.display_name, email=excluded.email, provider=excluded.provider, " +
+        "cursor_kind=excluded.cursor_kind, cursor_value=excluded.cursor_value, " +
+        "status_kind=excluded.status_kind, status_error=excluded.status_error, muted=excluded.muted, updated_at_ms=excluded.updated_at_ms;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let res = run_upsert_account_stmt(
+        stmt,
+        account,
+        cursor_kind,
+        cursor_value,
+        status_kind,
+        status_error,
+        now_ms,
+      )
+      let _ = stmt.finalize()
+      match res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let lbl = account.local_label.trim().to_string()
+      if lbl != "" {
+        let prev_cfg = read_account_config_tx(tx, account.id)?
+        let merged = merge_local_label_into_config(prev_cfg, lbl)
+        write_account_config_tx(tx, account.id, merged, now_ms)?
+      }
+      Ok(())
+    },
+    map_sql_err,
   )
-  let _ = stmt.finalize()
-  res
 }
 
 fn run_upsert_account_stmt(
@@ -603,7 +713,23 @@ fn decode_account_row(stmt : sqlite::Stmt) -> Result[mail_core::Account, StoreEr
     Ok(n) => n
     Err(e) => return Err(map_sql_err(e))
   }
-  Ok(mail_core::Account::{ id, display_name, email, provider, cursor, status, muted: muted_i != 0L })
+  let cfg_opt = match col_opt_text(stmt, 9) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let local_label = extract_local_label(cfg_opt)
+  Ok(
+    mail_core::Account::{
+      id,
+      display_name,
+      local_label,
+      email,
+      provider,
+      cursor,
+      status,
+      muted: muted_i != 0L,
+    },
+  )
 }
 
 pub fn MailStore::get_account(
@@ -612,8 +738,8 @@ pub fn MailStore::get_account(
 ) -> Result[Option[mail_core::Account], StoreError] {
   let stmt = match
   self.db.prepare(
-    "SELECT id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error, muted " +
-    "FROM accounts WHERE id = ?;",
+    "SELECT a.id, a.display_name, a.email, a.provider, a.cursor_kind, a.cursor_value, a.status_kind, a.status_error, a.muted, c.config_json " +
+    "FROM accounts a LEFT JOIN account_configs c ON c.account_id = a.id WHERE a.id = ?;",
   ) {
     Ok(s) => s
     Err(e) => return Err(map_sql_err(e))
@@ -638,8 +764,8 @@ pub fn MailStore::get_account(
 pub fn MailStore::list_accounts(self : MailStore) -> Result[Array[mail_core::Account], StoreError] {
   let stmt = match
   self.db.prepare(
-    "SELECT id, display_name, email, provider, cursor_kind, cursor_value, status_kind, status_error, muted " +
-    "FROM accounts ORDER BY id ASC;",
+    "SELECT a.id, a.display_name, a.email, a.provider, a.cursor_kind, a.cursor_value, a.status_kind, a.status_error, a.muted, c.config_json " +
+    "FROM accounts a LEFT JOIN account_configs c ON c.account_id = a.id ORDER BY a.id ASC;",
   ) {
     Ok(s) => s
     Err(e) => return Err(map_sql_err(e))
@@ -1159,9 +1285,89 @@ fn reconcile_account_threads(tx : sqlite::Db, account_id : String) -> Result[Uni
   }
 }
 
-///| Atomically upserts a batch of messages (keyed by `(account_id, id)`), reconciles
-///| RFC 5322 `thread_id` per affected account via `mail_core::build_threads`, and updates
-///| the in-memory BM25 FTS index.
+fn query_max_msg_updated_ms(db : sqlite::Db) -> Result[Int64, StoreError] {
+  let stmt = match db.prepare("SELECT COALESCE(MAX(updated_at_ms), 0) FROM messages;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0L)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+fn MailStore::next_msg_write_version_tx(
+  self : MailStore,
+  tx : sqlite::Db,
+  now_ms : Int64,
+) -> Result[Int64, StoreError] {
+  let db_max = query_max_msg_updated_ms(tx)?
+  let base = if self.last_msg_write_ms > db_max { self.last_msg_write_ms } else { db_max }
+  let ver = if now_ms > base { now_ms } else { base + 1L }
+  self.last_msg_write_ms = ver
+  Ok(ver)
+}
+
+fn load_pending_read_intents_tx(tx : sqlite::Db) -> Result[Map[String, Bool], StoreError] {
+  let intents : Map[String, Bool] = Map::new()
+  let q = match
+  tx.prepare(
+    "SELECT account_id, action, remote_ids_json FROM pending_actions " +
+    "WHERE state IN ('pending', 'sending') AND action IN ('mark_read', 'mark_unread', 'read', 'unread') ORDER BY id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let mut err : Option[StoreError] = None
+  while true {
+    match q.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (q.column_text(0), q.column_text(1), q.column_text(2)) {
+        (Ok(aid), Ok(act), Ok(raw)) => {
+          let target_unread = act == "mark_unread" || act == "unread"
+          let ids = decode_string_array(raw).unwrap_or([])
+          for mid in ids {
+            intents.set(msg_composite_key(aid, mid), target_unread)
+          }
+        }
+        (Err(e), _, _) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+        (_, Err(e), _) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+        (_, _, Err(e)) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = q.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(intents)
+  }
+}
+
+///| Atomically upserts a batch of messages (keyed by `(account_id, id)`), assigns a strictly
+///| monotonic local write version to `updated_at_ms`, preserves any in-flight pending read/unread
+///| intent so background sync never clobbers pending local mutations, reconciles RFC 5322
+///| `thread_id` per affected account, and updates the in-memory BM25 FTS index.
 pub fn MailStore::upsert_messages(
   self : MailStore,
   messages : Array[mail_core::Message],
@@ -1184,6 +1390,8 @@ pub fn MailStore::upsert_messages(
   let count = match
   self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[Int, StoreError] {
+      let write_ver = self.next_msg_write_version_tx(tx, now_ms)?
+      let pending_intents = load_pending_read_intents_tx(tx)?
       let stmt = match
       tx.prepare(
         "INSERT INTO messages(" +
@@ -1198,7 +1406,8 @@ pub fn MailStore::upsert_messages(
         "cc_json=excluded.cc_json, subject=excluded.subject, body_text=excluded.body_text, " +
         "body_html=excluded.body_html, sent_at_ms=excluded.sent_at_ms, unread=excluded.unread, " +
         "starred=excluded.starred, attachments_json=excluded.attachments_json, " +
-        "invite_json=excluded.invite_json, ical_raw=excluded.ical_raw, is_bulk=excluded.is_bulk, updated_at_ms=excluded.updated_at_ms;",
+        "invite_json=excluded.invite_json, ical_raw=excluded.ical_raw, is_bulk=excluded.is_bulk, " +
+        "updated_at_ms=CASE WHEN messages.folder = excluded.folder AND messages.unread = 1 AND excluded.unread = 1 THEN messages.updated_at_ms ELSE excluded.updated_at_ms END;",
       ) {
         Ok(s) => s
         Err(e) => return Err(map_sql_err(e))
@@ -1223,14 +1432,18 @@ pub fn MailStore::upsert_messages(
         }
       }
       let mut err : Option[StoreError] = None
-      for m in messages {
+      for raw_m in messages {
+        let m = match pending_intents.get(msg_composite_key(raw_m.account_id, raw_m.id)) {
+          Some(intent_unread) => mail_core::Message::{ ..raw_m, unread: intent_unread }
+          None => raw_m
+        }
         let norm = mail_core::normalize_message_id(m.message_id)
         let init_tid = if norm != "" {
           m.account_id + ":" + norm
         } else {
           m.account_id + ":" + m.id
         }
-        match bind_and_step_upsert_message(stmt, m, init_tid, now_ms) {
+        match bind_and_step_upsert_message(stmt, m, init_tid, write_ver) {
           Ok(_) => ()
           Err(e) => {
             err = Some(e)
@@ -1552,8 +1765,8 @@ fn single_account_or_empty(accounts : Array[String]) -> String {
   first
 }
 
-fn move_threads_to_folder(
-  db : sqlite::Db,
+fn MailStore::move_threads_to_folder(
+  self : MailStore,
   thread_ids : Array[String],
   target_folder : mail_core::FolderKind,
   action_kind : String,
@@ -1565,7 +1778,7 @@ fn move_threads_to_folder(
     return Ok(0L)
   }
   let target_str = folder_to_str(target_folder)
-  db.transaction_err(
+  self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
       let prev_items : Array[UndoFolderItem] = []
       let item_accounts : Array[String] = []
@@ -1630,6 +1843,7 @@ fn move_threads_to_folder(
       if prev_items.is_empty() {
         return Ok(0L)
       }
+      let write_ver = self.next_msg_write_version_tx(tx, now_ms)?
       let upd = match
       tx.prepare(
         "UPDATE messages SET folder = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
@@ -1648,7 +1862,7 @@ fn move_threads_to_folder(
             break
           }
         }
-        match upd.bind_int64(2, now_ms) {
+        match upd.bind_int64(2, write_ver) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
@@ -1702,7 +1916,7 @@ pub fn MailStore::archive_threads(
   } else {
     "已归档 " + thread_ids.length().to_string() + " 封会话"
   }
-  move_threads_to_folder(self.db, thread_ids, .Archive, "archive", label, now_ms, undo_ttl_ms)
+  self.move_threads_to_folder(thread_ids, .Archive, "archive", label, now_ms, undo_ttl_ms)
 }
 
 ///| Moves all messages in `thread_ids` to Trash and records a reversible undo entry.
@@ -1717,26 +1931,1145 @@ pub fn MailStore::trash_threads(
   } else {
     "已移至废纸篓（" + thread_ids.length().to_string() + " 封会话）"
   }
-  move_threads_to_folder(self.db, thread_ids, .Trash, "trash", label, now_ms, undo_ttl_ms)
+  self.move_threads_to_folder(thread_ids, .Trash, "trash", label, now_ms, undo_ttl_ms)
 }
 
-///| Marks all messages in `thread_ids` as read (`read = true`) or unread (`read = false`).
-///| Pass `record_undo=false` for automatic read-on-open (`SelectThread`) so it never pushes an undo toast.
-pub fn MailStore::set_read(
+fn prune_pending_read_actions_tx(
+  tx : sqlite::Db,
+  account_id : String,
+  msg_ids : Array[String],
+  only_action~ : Option[String] = None,
+) -> Result[Array[(String, String, Int)], StoreError] {
+  let pruned : Array[(String, String, Int)] = []
+  if msg_ids.is_empty() {
+    return Ok(pruned)
+  }
+  let q = match
+  tx.prepare(
+    "SELECT id, action, remote_ids_json, attempts FROM pending_actions " +
+    "WHERE account_id = ? AND state = 'pending' AND action IN ('mark_read', 'mark_unread', 'read', 'unread') ORDER BY id ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match q.bind_text(1, account_id) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = q.finalize()
+      return Err(map_sql_err(e))
+    }
+  }
+  let rows : Array[(Int64, String, String, Int)] = []
+  let mut q_err : Option[StoreError] = None
+  while true {
+    match q.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (q.column_int64(0), q.column_text(1), q.column_text(2), q.column_int64(3)) {
+        (Ok(pid), Ok(act), Ok(raw), Ok(att)) => {
+          let norm_act = if act == "read" {
+            "mark_read"
+          } else if act == "unread" {
+            "mark_unread"
+          } else {
+            act
+          }
+          match only_action {
+            Some(want) if norm_act != want => ()
+            _ => rows.push((pid, norm_act, raw, att.to_int()))
+          }
+        }
+        (Err(e), _, _, _) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+        (_, Err(e), _, _) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+        (_, _, Err(e), _) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+        (_, _, _, Err(e)) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        q_err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = q.finalize()
+  match q_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  for row in rows {
+    let (pid, act, raw, att) = row
+    let existing = decode_string_array(raw).unwrap_or([])
+    let kept : Array[String] = []
+    let mut removed_any = false
+    for mid in existing {
+      if msg_ids.contains(mid) {
+        removed_any = true
+        pruned.push((act, mid, att))
+      } else {
+        kept.push(mid)
+      }
+    }
+    if !removed_any {
+      continue
+    }
+    if kept.is_empty() {
+      let del = match tx.prepare("DELETE FROM pending_actions WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let d_res = match del.bind_int64(1, pid) {
+        Ok(_) =>
+        match del.step() {
+          Ok(_) => Ok(())
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = del.finalize()
+      match d_res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    } else {
+      let upd = match tx.prepare("UPDATE pending_actions SET remote_ids_json = ? WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let u_res = match upd.bind_text(1, encode_string_array(kept)) {
+        Ok(_) =>
+        match upd.bind_int64(2, pid) {
+          Ok(_) =>
+          match upd.step() {
+            Ok(_) => Ok(())
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = upd.finalize()
+      match u_res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  Ok(pruned)
+}
+
+fn prune_read_undo_entries_tx(
+  tx : sqlite::Db,
+  changed_pairs : Array[(String, String)],
+) -> Result[Unit, StoreError] {
+  if changed_pairs.is_empty() {
+    return Ok(())
+  }
+  let changed_keys : Map[String, Bool] = Map::new()
+  for p in changed_pairs {
+    changed_keys.set(msg_composite_key(p.0, p.1), true)
+  }
+  let q = match tx.prepare("SELECT id, payload_json FROM undo_log WHERE action_kind = 'read';") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let rows : Array[(Int64, String)] = []
+  let mut q_err : Option[StoreError] = None
+  while true {
+    match q.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (q.column_int64(0), q.column_text(1)) {
+        (Ok(uid), Ok(raw)) => rows.push((uid, raw))
+        (Err(e), _) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+        (_, Err(e)) => {
+          q_err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        q_err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = q.finalize()
+  match q_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  for row in rows {
+    let (uid, raw) = row
+    let (label, items, rq) = match decode_undo_read_payload(raw) {
+      Ok(p) => p
+      Err(_) => continue
+    }
+    let kept_items : Array[UndoBoolItem] = []
+    let mut removed_any = false
+    for it in items {
+      if changed_keys.contains(msg_composite_key(it.account_id, it.id)) {
+        removed_any = true
+      } else {
+        kept_items.push(it)
+      }
+    }
+    let kept_rq : Array[(String, String)] = []
+    for pair in rq {
+      if changed_keys.contains(msg_composite_key(pair.0, pair.1)) {
+        removed_any = true
+      } else {
+        kept_rq.push(pair)
+      }
+    }
+    if !removed_any {
+      continue
+    }
+    if kept_items.is_empty() {
+      let del = match tx.prepare("DELETE FROM undo_log WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let d_res = match del.bind_int64(1, uid) {
+        Ok(_) =>
+        match del.step() {
+          Ok(_) => Ok(())
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = del.finalize()
+      match d_res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    } else {
+      let next_payload = encode_undo_read_payload(label, kept_items, kept_rq)
+      let upd = match tx.prepare("UPDATE undo_log SET payload_json = ? WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let u_res = match upd.bind_text(1, next_payload) {
+        Ok(_) =>
+        match upd.bind_int64(2, uid) {
+          Ok(_) =>
+          match upd.step() {
+            Ok(_) => Ok(())
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = upd.finalize()
+      match u_res {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn enqueue_pending_action_tx(
+  tx : sqlite::Db,
+  undo_id : Int64,
+  account_id : String,
+  action : String,
+  remote_ids : Array[String],
+  execute_after_ms : Int64,
+  now_ms : Int64,
+) -> Result[Int64, StoreError] {
+  if remote_ids.is_empty() {
+    return Ok(0L)
+  }
+  let stmt = match
+  tx.prepare(
+    "INSERT INTO pending_actions(undo_id, account_id, action, remote_ids_json, execute_after_ms, state, attempts, created_at_ms) " +
+    "VALUES (?, ?, ?, ?, ?, 'pending', 0, ?);",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_int64(1, undo_id) {
+    Ok(_) =>
+    match stmt.bind_text(2, account_id) {
+      Ok(_) =>
+      match stmt.bind_text(3, action) {
+        Ok(_) =>
+        match stmt.bind_text(4, encode_string_array(remote_ids)) {
+          Ok(_) =>
+          match stmt.bind_int64(5, execute_after_ms) {
+            Ok(_) =>
+            match stmt.bind_int64(6, now_ms) {
+              Ok(_) =>
+              match stmt.step() {
+                Ok(_) => Ok(())
+                Err(e) => Err(map_sql_err(e))
+              }
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  match res {
+    Ok(_) =>
+    match tx.last_insert_rowid() {
+      Ok(id) => Ok(id)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn load_pending_move_ids_tx(tx : sqlite::Db, account_id : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let q = match
+  tx.prepare(
+    "SELECT remote_ids_json FROM pending_actions " +
+    "WHERE account_id = ? AND state = 'pending' AND action IN ('archive', 'trash');",
+  ) {
+    Ok(s) => s
+    Err(_) => return out
+  }
+  match q.bind_text(1, account_id) {
+    Ok(_) => {
+      while true {
+        match q.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match q.column_text(0) {
+            Ok(raw) => {
+              for mid in decode_string_array(raw).unwrap_or([]) {
+                out.set(mid, true)
+              }
+            }
+            Err(_) => break
+          }
+          _ => break
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  let _ = q.finalize()
+  out
+}
+
+fn filter_remote_read_ids_tx(
+  tx : sqlite::Db,
+  account_id : String,
+  msg_ids : Array[String],
+) -> Result[Array[String], StoreError] {
+  if msg_ids.is_empty() {
+    return Ok([])
+  }
+  let pq = match tx.prepare("SELECT provider FROM accounts WHERE id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let prov_str = match pq.bind_text(1, account_id) {
+    Ok(_) =>
+    match pq.step() {
+      Ok(sqlite::StepResult::Row) => pq.column_text(0).unwrap_or("")
+      _ => ""
+    }
+    Err(_) => ""
+  }
+  let _ = pq.finalize()
+  if prov_str != "imap" {
+    return Ok(msg_ids)
+  }
+  // For IMAP accounts, enqueue remote `imap:<uv>:<uid>` messages still in `inbox` OR
+  // having an unsent pending `archive`/`trash` move (so they are still in remote INBOX!).
+  let pending_moves = load_pending_move_ids_tx(tx, account_id)
+  let out : Array[String] = []
+  let fq = match tx.prepare("SELECT folder FROM messages WHERE account_id = ? AND id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  for mid in msg_ids {
+    if !mid.starts_with("imap:") {
+      continue
+    }
+    if pending_moves.contains(mid) {
+      out.push(mid)
+      continue
+    }
+    let _ = fq.reset()
+    let _ = fq.clear_bindings()
+    let ok = match fq.bind_text(1, account_id) {
+      Ok(_) =>
+      match fq.bind_text(2, mid) {
+        Ok(_) =>
+        match fq.step() {
+          Ok(sqlite::StepResult::Row) => fq.column_text(0).unwrap_or("") == "inbox"
+          _ => false
+        }
+        Err(_) => false
+      }
+      Err(_) => false
+    }
+    if ok {
+      out.push(mid)
+    }
+  }
+  let _ = fq.finalize()
+  Ok(out)
+}
+
+///| Returns true if any `(account_id, message_id)` belongs to an IMAP account whose message is
+///| already outside `inbox` with no pending move (so remote INBOX UID STORE cannot be issued).
+pub fn MailStore::has_unsynced_non_inbox_imap(
+  self : MailStore,
+  pairs : Array[(String, String)],
+) -> Result[Bool, StoreError] {
+  if pairs.is_empty() {
+    return Ok(false)
+  }
+  let grouped : Map[String, Array[String]] = Map::new()
+  for p in pairs {
+    match grouped.get(p.0) {
+      Some(xs) =>
+      if !xs.contains(p.1) {
+        xs.push(p.1)
+      }
+      None => grouped.set(p.0, [p.1])
+    }
+  }
+  for aid in grouped.keys() {
+    let mids = match grouped.get(aid) {
+      Some(xs) => xs
+      None => continue
+    }
+    let pq = match self.db.prepare("SELECT provider FROM accounts WHERE id = ?;") {
+      Ok(s) => s
+      Err(e) => return Err(map_sql_err(e))
+    }
+    let prov_str = match pq.bind_text(1, aid) {
+      Ok(_) =>
+      match pq.step() {
+        Ok(sqlite::StepResult::Row) => pq.column_text(0).unwrap_or("")
+        _ => ""
+      }
+      Err(_) => ""
+    }
+    let _ = pq.finalize()
+    if prov_str != "imap" {
+      continue
+    }
+    let remote_ok = filter_remote_read_ids_tx(self.db, aid, mids)?
+    for mid in mids {
+      if mid.starts_with("imap:") && !remote_ok.contains(mid) {
+        return Ok(true)
+      }
+    }
+  }
+  Ok(false)
+}
+
+///| Returns the maximum `execute_after_ms` among active (`pending`/`sending`) `mark_read`/`mark_unread`
+///| actions targeting any of `(account_id, msg_ids)`, or `None` if no read action blocks them.
+pub fn MailStore::pending_read_block_until_ms(
+  self : MailStore,
+  account_id : String,
+  msg_ids : Array[String],
+) -> Result[Option[Int64], StoreError] {
+  if msg_ids.is_empty() {
+    return Ok(None)
+  }
+  let q = match
+  self.db.prepare(
+    "SELECT remote_ids_json, execute_after_ms FROM pending_actions " +
+    "WHERE account_id = ? AND state IN ('pending', 'sending') AND action IN ('mark_read', 'mark_unread', 'read', 'unread');",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match q.bind_text(1, account_id) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = q.finalize()
+      return Err(map_sql_err(e))
+    }
+  }
+  let mut block_until : Option[Int64] = None
+  let mut err : Option[StoreError] = None
+  while true {
+    match q.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (q.column_text(0), q.column_int64(1)) {
+        (Ok(raw), Ok(exec_at)) => {
+          let mut hits = false
+          for mid in decode_string_array(raw).unwrap_or([]) {
+            if msg_ids.contains(mid) {
+              hits = true
+              break
+            }
+          }
+          if hits {
+            block_until = match block_until {
+              Some(cur) if cur >= exec_at => Some(cur)
+              _ => Some(exec_at)
+            }
+          }
+        }
+        (Err(e), _) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+        (_, Err(e)) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = q.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(block_until)
+  }
+}
+
+///| Defers a pending action's `execute_after_ms` without incrementing `attempts` or recording an error.
+pub fn MailStore::defer_pending_action(
+  self : MailStore,
+  id : Int64,
+  next_execute_after_ms : Int64,
+) -> Result[Unit, StoreError] {
+  let stmt = match
+  self.db.prepare("UPDATE pending_actions SET execute_after_ms = ? WHERE id = ?;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_int64(1, next_execute_after_ms) {
+    Ok(_) =>
+    match stmt.bind_int64(2, id) {
+      Ok(_) =>
+      match stmt.step() {
+        Ok(_) => Ok(())
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+///| Atomically finalizes/shrinks a failing pending read action AND reconciles all terminal
+///| failures in ONE SQLite transaction (so a rollback leaves `pa_id` `pending` to keep blocking
+///| dependent IMAP moves):
+///| 1. Updates `pa_id`: shrinks to `remaining_transient_ids` with backoff if non-empty, else marks
+///|    `state = 'failed'`.
+///| 2. Restores local `messages.unread` to `!failed_read_flag` for each `mid` in `failed_ids` that
+///|    has no other active pending/sending read action (bumping monotonic `updated_at_ms` when
+///|    flipping to unread), and prunes those pairs from active `read` undo entries.
+///| 3. When `is_imap == true`, splits/cancels any pending `archive`/`trash` actions (regardless of
+///|    `execute_after_ms`) referencing `failed_ids`, recovers each aborted message's earliest prior
+///|    folder strictly from the cancelled `undo_id`s in `id ASC` order, and prunes only those
+///|    cancelled undo entries.
+pub fn MailStore::complete_pending_read_with_failures(
+  self : MailStore,
+  pa_id : Int64,
+  remaining_transient_ids : Array[String],
+  next_exec_ms : Int64,
+  next_attempts : Int,
+  account_id : String,
+  failed_ids : Array[String],
+  failed_read_flag : Bool,
+  is_imap : Bool,
+  reason : String,
+  now_ms : Int64,
+) -> Result[Unit, StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Unit, StoreError] {
+      // Step 1: update or fail `pa_id` inside the exact same transaction.
+      if !remaining_transient_ids.is_empty() {
+        let upd = match
+        tx.prepare(
+          "UPDATE pending_actions SET remote_ids_json = ?, execute_after_ms = ?, attempts = ?, last_error = ? WHERE id = ?;",
+        ) {
+          Ok(s) => s
+          Err(e) => return Err(map_sql_err(e))
+        }
+        let res = match upd.bind_text(1, encode_string_array(remaining_transient_ids)) {
+          Ok(_) =>
+          match upd.bind_int64(2, next_exec_ms) {
+            Ok(_) =>
+            match upd.bind_int64(3, next_attempts.to_int64()) {
+              Ok(_) =>
+              match upd.bind_text(4, reason) {
+                Ok(_) =>
+                match upd.bind_int64(5, pa_id) {
+                  Ok(_) =>
+                  match upd.step() {
+                    Ok(_) => Ok(())
+                    Err(e) => Err(map_sql_err(e))
+                  }
+                  Err(e) => Err(map_sql_err(e))
+                }
+                Err(e) => Err(map_sql_err(e))
+              }
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        let _ = upd.finalize()
+        match res {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      } else {
+        let upd = match
+        tx.prepare("UPDATE pending_actions SET state = 'failed', last_error = ? WHERE id = ?;") {
+          Ok(s) => s
+          Err(e) => return Err(map_sql_err(e))
+        }
+        let res = match upd.bind_text(1, reason) {
+          Ok(_) =>
+          match upd.bind_int64(2, pa_id) {
+            Ok(_) =>
+            match upd.step() {
+              Ok(_) => Ok(())
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        let _ = upd.finalize()
+        match res {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+
+      if failed_ids.is_empty() {
+        return Ok(())
+      }
+
+      let active_intents = load_pending_read_intents_tx(tx)?
+      let restore_unread = if failed_read_flag { 1L } else { 0L }
+      let restored_pairs : Array[(String, String)] = []
+      for mid in failed_ids {
+        if !active_intents.contains(msg_composite_key(account_id, mid)) {
+          restored_pairs.push((account_id, mid))
+        }
+      }
+      if !restored_pairs.is_empty() {
+        if failed_read_flag {
+          let write_ver = self.next_msg_write_version_tx(tx, now_ms)?
+          let upd = match
+          tx.prepare(
+            "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+          ) {
+            Ok(s) => s
+            Err(e) => return Err(map_sql_err(e))
+          }
+          let mut u_err : Option[StoreError] = None
+          for p in restored_pairs {
+            let _ = upd.reset()
+            let _ = upd.clear_bindings()
+            match upd.bind_int64(1, restore_unread) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_int64(2, write_ver) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_text(3, p.0) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_text(4, p.1) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.step() {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+          }
+          let _ = upd.finalize()
+          match u_err {
+            Some(e) => return Err(e)
+            None => ()
+          }
+        } else {
+          let upd = match
+          tx.prepare(
+            "UPDATE messages SET unread = ?, updated_at_ms = CASE WHEN updated_at_ms > ? THEN updated_at_ms ELSE ? END " +
+            "WHERE account_id = ? AND id = ?;",
+          ) {
+            Ok(s) => s
+            Err(e) => return Err(map_sql_err(e))
+          }
+          let mut u_err : Option[StoreError] = None
+          for p in restored_pairs {
+            let _ = upd.reset()
+            let _ = upd.clear_bindings()
+            match upd.bind_int64(1, restore_unread) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_int64(2, now_ms) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_int64(3, now_ms) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_text(4, p.0) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.bind_text(5, p.1) {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+            match upd.step() {
+              Ok(_) => ()
+              Err(e) => { u_err = Some(map_sql_err(e)); break }
+            }
+          }
+          let _ = upd.finalize()
+          match u_err {
+            Some(e) => return Err(e)
+            None => ()
+          }
+        }
+        prune_read_undo_entries_tx(tx, restored_pairs)?
+      }
+
+      if !is_imap {
+        return Ok(())
+      }
+
+      // Split/cancel pending IMAP archive/trash moves referencing any failed_id (including not-yet-due).
+      let mq = match
+      tx.prepare(
+        "SELECT id, undo_id, remote_ids_json FROM pending_actions " +
+        "WHERE account_id = ? AND state = 'pending' AND action IN ('archive', 'trash') ORDER BY id ASC;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      match mq.bind_text(1, account_id) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = mq.finalize()
+          return Err(map_sql_err(e))
+        }
+      }
+      let move_rows : Array[(Int64, Int64, String)] = []
+      let mut m_err : Option[StoreError] = None
+      while true {
+        match mq.step() {
+          Ok(sqlite::StepResult::Row) =>
+          match (mq.column_int64(0), mq.column_int64(1), mq.column_text(2)) {
+            (Ok(pid), Ok(uid), Ok(raw)) => move_rows.push((pid, uid, raw))
+            (Err(e), _, _) => { m_err = Some(map_sql_err(e)); break }
+            (_, Err(e), _) => { m_err = Some(map_sql_err(e)); break }
+            (_, _, Err(e)) => { m_err = Some(map_sql_err(e)); break }
+          }
+          Ok(sqlite::StepResult::Done) => break
+          Err(e) => { m_err = Some(map_sql_err(e)); break }
+        }
+      }
+      let _ = mq.finalize()
+      match m_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+
+      let aborted_ids : Array[String] = []
+      let aborted_undo_ids : Array[Int64] = []
+      for row in move_rows {
+        let (pid, m_uid, raw) = row
+        let existing = decode_string_array(raw).unwrap_or([])
+        let surviving : Array[String] = []
+        let mut hit = false
+        for mid in existing {
+          if failed_ids.contains(mid) {
+            hit = true
+            if !aborted_ids.contains(mid) {
+              aborted_ids.push(mid)
+            }
+          } else {
+            surviving.push(mid)
+          }
+        }
+        if !hit {
+          continue
+        }
+        if m_uid > 0L && !aborted_undo_ids.contains(m_uid) {
+          aborted_undo_ids.push(m_uid)
+        }
+        if !surviving.is_empty() {
+          let upd = match tx.prepare("UPDATE pending_actions SET remote_ids_json = ? WHERE id = ?;") {
+            Ok(s) => s
+            Err(e) => return Err(map_sql_err(e))
+          }
+          let res = match upd.bind_text(1, encode_string_array(surviving)) {
+            Ok(_) =>
+            match upd.bind_int64(2, pid) {
+              Ok(_) =>
+              match upd.step() {
+                Ok(_) => Ok(())
+                Err(e) => Err(map_sql_err(e))
+              }
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          let _ = upd.finalize()
+          match res {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        } else {
+          let upd = match
+          tx.prepare("UPDATE pending_actions SET state = 'failed', last_error = ? WHERE id = ?;") {
+            Ok(s) => s
+            Err(e) => return Err(map_sql_err(e))
+          }
+          let res = match upd.bind_text(1, reason) {
+            Ok(_) =>
+            match upd.bind_int64(2, pid) {
+              Ok(_) =>
+              match upd.step() {
+                Ok(_) => Ok(())
+                Err(e) => Err(map_sql_err(e))
+              }
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          let _ = upd.finalize()
+          match res {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+
+      if aborted_ids.is_empty() {
+        return Ok(())
+      }
+
+      // Recover each aborted message's EARLIEST prior folder strictly from the cancelled
+      // `aborted_undo_ids` in `id ASC` order, pruning only those cancelled undo entries.
+      let prev_folders : Map[String, String] = Map::new()
+      if !aborted_undo_ids.is_empty() {
+        let uq = match
+        tx.prepare(
+          "SELECT id, payload_json FROM undo_log WHERE action_kind IN ('archive', 'trash') ORDER BY id ASC;",
+        ) {
+          Ok(s) => s
+          Err(e) => return Err(map_sql_err(e))
+        }
+        let undo_rows : Array[(Int64, String)] = []
+        let mut uq_err : Option[StoreError] = None
+        while true {
+          match uq.step() {
+            Ok(sqlite::StepResult::Row) =>
+            match (uq.column_int64(0), uq.column_text(1)) {
+              (Ok(uid), Ok(raw)) =>
+              if aborted_undo_ids.contains(uid) {
+                undo_rows.push((uid, raw))
+              }
+              (Err(e), _) => { uq_err = Some(map_sql_err(e)); break }
+              (_, Err(e)) => { uq_err = Some(map_sql_err(e)); break }
+            }
+            Ok(sqlite::StepResult::Done) => break
+            Err(e) => { uq_err = Some(map_sql_err(e)); break }
+          }
+        }
+        let _ = uq.finalize()
+        match uq_err {
+          Some(e) => return Err(e)
+          None => ()
+        }
+
+        for urow in undo_rows {
+          let (uid, raw) = urow
+          match decode_undo_folder_payload(raw) {
+            Ok((label, items)) => {
+              let kept : Array[UndoFolderItem] = []
+              let mut changed = false
+              for it in items {
+                if it.account_id == account_id && aborted_ids.contains(it.id) {
+                  changed = true
+                  if !prev_folders.contains(it.id) {
+                    prev_folders.set(it.id, it.folder)
+                  }
+                } else {
+                  kept.push(it)
+                }
+              }
+              if !changed {
+                continue
+              }
+              if kept.is_empty() {
+                let del = match tx.prepare("DELETE FROM undo_log WHERE id = ?;") {
+                  Ok(s) => s
+                  Err(e) => return Err(map_sql_err(e))
+                }
+                let res = match del.bind_int64(1, uid) {
+                  Ok(_) =>
+                  match del.step() {
+                    Ok(_) => Ok(())
+                    Err(e) => Err(map_sql_err(e))
+                  }
+                  Err(e) => Err(map_sql_err(e))
+                }
+                let _ = del.finalize()
+                match res {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              } else {
+                let upd = match tx.prepare("UPDATE undo_log SET payload_json = ? WHERE id = ?;") {
+                  Ok(s) => s
+                  Err(e) => return Err(map_sql_err(e))
+                }
+                let res = match upd.bind_text(1, encode_undo_folder_payload(label, kept)) {
+                  Ok(_) =>
+                  match upd.bind_int64(2, uid) {
+                    Ok(_) =>
+                    match upd.step() {
+                      Ok(_) => Ok(())
+                      Err(e) => Err(map_sql_err(e))
+                    }
+                    Err(e) => Err(map_sql_err(e))
+                  }
+                  Err(e) => Err(map_sql_err(e))
+                }
+                let _ = upd.finalize()
+                match res {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              }
+            }
+            Err(_) => ()
+          }
+        }
+      }
+
+      let folder_ver = self.next_msg_write_version_tx(tx, now_ms)?
+      let fupd = match
+      tx.prepare(
+        "UPDATE messages SET folder = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let mut f_err : Option[StoreError] = None
+      for mid in aborted_ids {
+        let restore_folder = prev_folders.get(mid).unwrap_or("inbox")
+        let _ = fupd.reset()
+        let _ = fupd.clear_bindings()
+        match fupd.bind_text(1, restore_folder) {
+          Ok(_) => ()
+          Err(e) => { f_err = Some(map_sql_err(e)); break }
+        }
+        match fupd.bind_int64(2, folder_ver) {
+          Ok(_) => ()
+          Err(e) => { f_err = Some(map_sql_err(e)); break }
+        }
+        match fupd.bind_text(3, account_id) {
+          Ok(_) => ()
+          Err(e) => { f_err = Some(map_sql_err(e)); break }
+        }
+        match fupd.bind_text(4, mid) {
+          Ok(_) => ()
+          Err(e) => { f_err = Some(map_sql_err(e)); break }
+        }
+        match fupd.step() {
+          Ok(_) => ()
+          Err(e) => { f_err = Some(map_sql_err(e)); break }
+        }
+      }
+      let _ = fupd.finalize()
+      match f_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+      Ok(())
+    },
+    map_sql_err,
+  )
+}
+
+///| Prunes superseded pending read actions and enqueues `action` for `changed_pairs`.
+///| For `unchanged_pairs` (local read state already matched target), ONLY prunes conflicting
+///| `reverse_action` rows; if none exist, leaves existing same-direction pending actions intact.
+///| Returns `(account_id, mid)` pairs whose reverse unsent `"mark_unread"` was pruned.
+fn enqueue_read_actions_tx(
+  tx : sqlite::Db,
+  undo_id : Int64,
+  changed_pairs : Array[(String, String)],
+  action : String,
+  execute_after_ms : Int64,
+  now_ms : Int64,
+  unchanged_pairs~ : Array[(String, String)] = [],
+) -> Result[Array[(String, String)], StoreError] {
+  let pruned_unread : Array[(String, String)] = []
+  let changed_grouped : Map[String, Array[String]] = Map::new()
+  let enqueue_grouped : Map[String, Array[String]] = Map::new()
+  for pair in changed_pairs {
+    let (aid, mid) = pair
+    match changed_grouped.get(aid) {
+      Some(xs) =>
+      if !xs.contains(mid) {
+        xs.push(mid)
+      }
+      None => changed_grouped.set(aid, [mid])
+    }
+    match enqueue_grouped.get(aid) {
+      Some(xs) =>
+      if !xs.contains(mid) {
+        xs.push(mid)
+      }
+      None => enqueue_grouped.set(aid, [mid])
+    }
+  }
+  let reverse_action = if action == "mark_read" { "mark_unread" } else { "mark_read" }
+  for aid in changed_grouped.keys() {
+    match changed_grouped.get(aid) {
+      Some(mids) if !mids.is_empty() => {
+        let pruned = prune_pending_read_actions_tx(tx, aid, mids)?
+        let cancelled_unsent : Map[String, Bool] = Map::new()
+        for p in pruned {
+          let (pact, pmid, pattempts) = p
+          if pact == "mark_unread" {
+            pruned_unread.push((aid, pmid))
+          }
+          if pact == reverse_action && pattempts == 0 {
+            if !cancelled_unsent.contains(pmid) {
+              cancelled_unsent.set(pmid, true)
+            }
+          } else if pattempts > 0 {
+            cancelled_unsent.set(pmid, false)
+          }
+        }
+        if !cancelled_unsent.is_empty() {
+          match enqueue_grouped.get(aid) {
+            Some(existing) => {
+              let kept : Array[String] = []
+              for mid in existing {
+                if cancelled_unsent.get(mid) != Some(true) {
+                  kept.push(mid)
+                }
+              }
+              enqueue_grouped.set(aid, kept)
+            }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  // For unchanged pairs, only prune conflicting reverse-direction pending actions.
+  let unchanged_grouped : Map[String, Array[String]] = Map::new()
+  for pair in unchanged_pairs {
+    let (aid, mid) = pair
+    match unchanged_grouped.get(aid) {
+      Some(xs) =>
+      if !xs.contains(mid) {
+        xs.push(mid)
+      }
+      None => unchanged_grouped.set(aid, [mid])
+    }
+  }
+  for aid in unchanged_grouped.keys() {
+    match unchanged_grouped.get(aid) {
+      Some(mids) if !mids.is_empty() => {
+        let pruned = prune_pending_read_actions_tx(tx, aid, mids, only_action=Some(reverse_action))?
+        for p in pruned {
+          if p.0 == "mark_unread" {
+            pruned_unread.push((aid, p.1))
+          }
+          match enqueue_grouped.get(aid) {
+            Some(xs) =>
+            if !xs.contains(p.1) {
+              xs.push(p.1)
+            }
+            None => enqueue_grouped.set(aid, [p.1])
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  for aid in enqueue_grouped.keys() {
+    match enqueue_grouped.get(aid) {
+      Some(mids) if !mids.is_empty() => {
+        let remote_mids = filter_remote_read_ids_tx(tx, aid, mids)?
+        if !remote_mids.is_empty() {
+          let _ = enqueue_pending_action_tx(tx, undo_id, aid, action, remote_mids, execute_after_ms, now_ms)?
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(pruned_unread)
+}
+
+///| Marks all messages in `thread_ids` as read (`read = true`) or unread (`read = false`),
+///| returning `(undo_id, changed_pairs)` where `changed_pairs` contains ONLY messages whose
+///| local read state actually flipped.
+pub fn MailStore::set_read_changed(
   self : MailStore,
   thread_ids : Array[String],
   read : Bool,
   now_ms~ : Int64 = 0L,
   record_undo~ : Bool = true,
-) -> Result[Int64, StoreError] {
+  enqueue_remote_after_ms~ : Option[Int64] = None,
+) -> Result[(Int64, Array[(String, String)]), StoreError] {
   if thread_ids.is_empty() {
-    return Ok(0L)
+    return Ok((0L, []))
   }
   let target_unread = if read { 0L } else { 1L }
   let label = if read { "已标为已读" } else { "已标为未读" }
   self.db.transaction_err(
-    fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
+    fn(tx : sqlite::Db) -> Result[(Int64, Array[(String, String)]), StoreError] {
       let prev_items : Array[UndoBoolItem] = []
+      let changed_pairs : Array[(String, String)] = []
+      let unchanged_pairs : Array[(String, String)] = []
       let item_accounts : Array[String] = []
       let q = match tx.prepare("SELECT account_id, id, unread FROM messages WHERE thread_id = ?;") {
         Ok(s) => s
@@ -1779,6 +3112,11 @@ pub fn MailStore::set_read(
               }
               item_accounts.push(aid)
               prev_items.push(UndoBoolItem::{ account_id: aid, id: mid, value: prev_unread })
+              if prev_unread != !read {
+                changed_pairs.push((aid, mid))
+              } else {
+                unchanged_pairs.push((aid, mid))
+              }
             }
             Ok(sqlite::StepResult::Done) => break
             Err(e) => {
@@ -1797,48 +3135,271 @@ pub fn MailStore::set_read(
         None => ()
       }
       if prev_items.is_empty() {
-        return Ok(0L)
+        return Ok((0L, []))
       }
-      let upd = match
-      tx.prepare(
-        "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
-      ) {
+      if !changed_pairs.is_empty() {
+        let write_ver = if !read {
+          self.next_msg_write_version_tx(tx, now_ms)?
+        } else {
+          now_ms
+        }
+        let upd = match
+        tx.prepare(
+          "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+        ) {
+          Ok(s) => s
+          Err(e) => return Err(map_sql_err(e))
+        }
+        let mut u_err : Option[StoreError] = None
+        for pair in changed_pairs {
+          let _ = upd.reset()
+          let _ = upd.clear_bindings()
+          match upd.bind_int64(1, target_unread) {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
+          }
+          match upd.bind_int64(2, write_ver) {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
+          }
+          match upd.bind_text(3, pair.0) {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
+          }
+          match upd.bind_text(4, pair.1) {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
+          }
+          match upd.step() {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
+          }
+        }
+        let _ = upd.finalize()
+        match u_err {
+          Some(e) => return Err(e)
+          None => ()
+        }
+        // Only prune older unconsumed read undo entries for messages whose read state actually changed.
+        prune_read_undo_entries_tx(tx, changed_pairs)?
+      }
+      let uid = if record_undo && !changed_pairs.is_empty() {
+        let undo_acc = single_account_or_empty(item_accounts)
+        let payload = encode_undo_bool_payload(label, prev_items)
+        insert_undo_row(tx, undo_acc, "read", payload, now_ms, now_ms + default_undo_ttl_ms)?
+      } else {
+        0L
+      }
+      match enqueue_remote_after_ms {
+        Some(exec_at) => {
+          let act = if read { "mark_read" } else { "mark_unread" }
+          let _ = enqueue_read_actions_tx(
+            tx,
+            uid,
+            changed_pairs,
+            act,
+            exec_at,
+            now_ms,
+            unchanged_pairs=unchanged_pairs,
+          )?
+        }
+        None => ()
+      }
+      Ok((uid, changed_pairs))
+    },
+    map_sql_err,
+  )
+}
+
+///| Marks all messages in `thread_ids` as read (`read = true`) or unread (`read = false`).
+///| Pass `record_undo=false` for automatic read-on-open (`SelectThread`) or single-row toggles.
+///| When `enqueue_remote_after_ms` is `Some(exec_at)`, prunes superseded pending read actions
+///| and enqueues per-account remote batch actions inside the exact same SQLite transaction.
+pub fn MailStore::set_read(
+  self : MailStore,
+  thread_ids : Array[String],
+  read : Bool,
+  now_ms~ : Int64 = 0L,
+  record_undo~ : Bool = true,
+  enqueue_remote_after_ms~ : Option[Int64] = None,
+) -> Result[Int64, StoreError] {
+  match
+  self.set_read_changed(
+    thread_ids,
+    read,
+    now_ms=now_ms,
+    record_undo=record_undo,
+    enqueue_remote_after_ms=enqueue_remote_after_ms,
+  ) {
+    Ok((uid, _)) => Ok(uid)
+    Err(e) => Err(e)
+  }
+}
+
+///| Atomically marks all unread messages currently visible in `(folder, account_id, search_text)`
+///| with `updated_at_ms <= watermark_ms` (never filtering on sender's `sent_at_ms`!) as read in
+///| a single transaction, recording one precise `undo_log` entry containing ONLY the exact message
+///| IDs flipped from unread to read. When `enqueue_remote_after_ms` is `Some(exec_at)`, prunes
+///| superseded pending read actions and enqueues per-account remote batch actions in the same tx.
+pub fn MailStore::mark_all_read_in_scope(
+  self : MailStore,
+  folder : mail_core::FolderKind,
+  account_id : Option[String],
+  search_text : String,
+  watermark_ms : Int64,
+  now_ms~ : Int64 = 0L,
+  undo_ttl_ms~ : Int64 = default_undo_ttl_ms,
+  enqueue_remote_after_ms~ : Option[Int64] = None,
+) -> Result[(Int64, Array[(String, String)]), StoreError] {
+  let query = mail_core::parse_query(search_text)
+  // Explicit `is:read` search must never be overridden to unread.
+  if query.is_unread == Some(false) {
+    return Ok((0L, []))
+  }
+  let has_terms = !query.terms.is_empty()
+  let scoped_account : Option[String] = if query.accounts.is_empty() {
+    account_id
+  } else {
+    None
+  }
+  let score_by_msg_key : Map[String, Double] = Map::new()
+  if has_terms {
+    let fts_limit = if self.fts_index.len() > 0 { self.fts_index.len() } else { 1 }
+    let fts_filters : Array[(String, String)] = match scoped_account {
+      Some(aid) => [("account", aid)]
+      None => []
+    }
+    let hits = self.fts_index.search(
+      format_fts_query(query.terms),
+      limit=fts_limit,
+      filters=fts_filters,
+    )
+    for h in hits {
+      match self.doc_to_msg_key.get(h.doc_id) {
+        Some(mkey) => score_by_msg_key.set(mkey, h.score)
+        None => ()
+      }
+    }
+  }
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[(Int64, Array[(String, String)]), StoreError] {
+      let candidates : Array[(String, String)] = []
+      if query.is_empty() {
+        let rows = match load_folder_list_rows(tx, account_id, folder) {
+          Ok(xs) => xs
+          Err(e) => return Err(e)
+        }
+        for pair in rows {
+          let m = pair.0
+          if m.unread {
+            candidates.push((m.account_id, m.id))
+          }
+        }
+      } else {
+        let rows = match load_search_candidate_rows(tx, scoped_account, folder, Some(true), "") {
+          Ok(xs) => xs
+          Err(e) => return Err(e)
+        }
+        let filter_query = mail_core::SearchQuery::{
+          from: query.from,
+          to: query.to,
+          accounts: query.accounts,
+          has_attachment: query.has_attachment,
+          is_unread: Some(true),
+          terms: [],
+        }
+        for pair in rows {
+          let m = pair.0
+          if !m.unread {
+            continue
+          }
+          if has_terms && !score_by_msg_key.contains(msg_composite_key(m.account_id, m.id)) {
+            continue
+          }
+          if !mail_core::matches_message(filter_query, m) {
+            continue
+          }
+          candidates.push((m.account_id, m.id))
+        }
+      }
+      if candidates.is_empty() {
+        return Ok((0L, []))
+      }
+      let upd_sql = if watermark_ms > 0L {
+        "UPDATE messages SET unread = 0, updated_at_ms = ? WHERE account_id = ? AND id = ? AND unread = 1 AND updated_at_ms <= ?;"
+      } else {
+        "UPDATE messages SET unread = 0, updated_at_ms = ? WHERE account_id = ? AND id = ? AND unread = 1;"
+      }
+      let upd = match tx.prepare(upd_sql) {
         Ok(s) => s
         Err(e) => return Err(map_sql_err(e))
       }
+      let prev_items : Array[UndoBoolItem] = []
+      let changed_pairs : Array[(String, String)] = []
+      let item_accounts : Array[String] = []
       let mut u_err : Option[StoreError] = None
-      for it in prev_items {
+      for pair in candidates {
+        let (aid, mid) = pair
         let _ = upd.reset()
         let _ = upd.clear_bindings()
-        match upd.bind_int64(1, target_unread) {
+        match upd.bind_int64(1, now_ms) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
             break
           }
         }
-        match upd.bind_int64(2, now_ms) {
+        match upd.bind_text(2, aid) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
             break
           }
         }
-        match upd.bind_text(3, it.account_id) {
+        match upd.bind_text(3, mid) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
             break
           }
         }
-        match upd.bind_text(4, it.id) {
-          Ok(_) => ()
-          Err(e) => {
-            u_err = Some(map_sql_err(e))
-            break
+        if watermark_ms > 0L {
+          match upd.bind_int64(4, watermark_ms) {
+            Ok(_) => ()
+            Err(e) => {
+              u_err = Some(map_sql_err(e))
+              break
+            }
           }
         }
         match upd.step() {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match tx.changes() {
+          Ok(n) if n > 0L => {
+            item_accounts.push(aid)
+            changed_pairs.push((aid, mid))
+            prev_items.push(UndoBoolItem::{ account_id: aid, id: mid, value: true })
+          }
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
@@ -1851,12 +3412,57 @@ pub fn MailStore::set_read(
         Some(e) => return Err(e)
         None => ()
       }
-      if !record_undo {
-        return Ok(0L)
+      if prev_items.is_empty() {
+        return Ok((0L, []))
       }
-      let undo_acc = single_account_or_empty(item_accounts)
-      let payload = encode_undo_bool_payload(label, prev_items)
-      insert_undo_row(tx, undo_acc, "read", payload, now_ms, now_ms + default_undo_ttl_ms)
+      // Remove touched messages from older read undo entries before creating this batch's entry.
+      prune_read_undo_entries_tx(tx, changed_pairs)?
+      let label = "已将 " + prev_items.length().to_string() + " 封标为已读"
+      // When an explicit cross-account `account:` filter is active or changed items belong to an
+      // account different from the active view's `account_id`, record undo globally (`""`) so the
+      // active snapshot displays the undo toast and Cmd+Z undoes this batch cleanly.
+      let raw_undo_acc = single_account_or_empty(item_accounts)
+      let undo_acc = if !query.accounts.is_empty() {
+        ""
+      } else {
+        match account_id {
+          Some(active_aid) if raw_undo_acc != "" && raw_undo_acc != active_aid => ""
+          _ => raw_undo_acc
+        }
+      }
+      let temp_payload = encode_undo_bool_payload(label, prev_items)
+      let uid = insert_undo_row(tx, undo_acc, "read", temp_payload, now_ms, now_ms + undo_ttl_ms)?
+      match enqueue_remote_after_ms {
+        Some(exec_at) => {
+          let requeue_unread = enqueue_read_actions_tx(tx, uid, changed_pairs, "mark_read", exec_at, now_ms)?
+          if !requeue_unread.is_empty() {
+            let final_payload = encode_undo_read_payload(label, prev_items, requeue_unread)
+            let up_u = match tx.prepare("UPDATE undo_log SET payload_json = ? WHERE id = ?;") {
+              Ok(s) => s
+              Err(e) => return Err(map_sql_err(e))
+            }
+            let up_res = match up_u.bind_text(1, final_payload) {
+              Ok(_) =>
+              match up_u.bind_int64(2, uid) {
+                Ok(_) =>
+                match up_u.step() {
+                  Ok(_) => Ok(())
+                  Err(e) => Err(map_sql_err(e))
+                }
+                Err(e) => Err(map_sql_err(e))
+              }
+              Err(e) => Err(map_sql_err(e))
+            }
+            let _ = up_u.finalize()
+            match up_res {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+        }
+        None => ()
+      }
+      Ok((uid, changed_pairs))
     },
     map_sql_err,
   )
@@ -1931,7 +3537,8 @@ pub fn MailStore::set_starred(
       }
       let upd = match
       tx.prepare(
-        "UPDATE messages SET starred = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+        "UPDATE messages SET starred = ?, updated_at_ms = CASE WHEN updated_at_ms > ? THEN updated_at_ms ELSE ? END " +
+        "WHERE account_id = ? AND id = ?;",
       ) {
         Ok(s) => s
         Err(e) => return Err(map_sql_err(e))
@@ -1954,14 +3561,21 @@ pub fn MailStore::set_starred(
             break
           }
         }
-        match upd.bind_text(3, it.account_id) {
+        match upd.bind_int64(3, now_ms) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
             break
           }
         }
-        match upd.bind_text(4, it.id) {
+        match upd.bind_text(4, it.account_id) {
+          Ok(_) => ()
+          Err(e) => {
+            u_err = Some(map_sql_err(e))
+            break
+          }
+        }
+        match upd.bind_text(5, it.id) {
           Ok(_) => ()
           Err(e) => {
             u_err = Some(map_sql_err(e))
@@ -2056,7 +3670,8 @@ pub fn MailStore::respond_invite(
       let next_raw = encode_invite(next_inv)
       let upd = match
       tx.prepare(
-        "UPDATE messages SET invite_json = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+        "UPDATE messages SET invite_json = ?, updated_at_ms = CASE WHEN updated_at_ms > ? THEN updated_at_ms ELSE ? END " +
+        "WHERE account_id = ? AND id = ?;",
       ) {
         Ok(s) => s
         Err(e) => return Err(map_sql_err(e))
@@ -2065,12 +3680,16 @@ pub fn MailStore::respond_invite(
         Ok(_) =>
         match upd.bind_int64(2, now_ms) {
           Ok(_) =>
-          match upd.bind_text(3, msg_acc) {
+          match upd.bind_int64(3, now_ms) {
             Ok(_) =>
-            match upd.bind_text(4, message_id) {
+            match upd.bind_text(4, msg_acc) {
               Ok(_) =>
-              match upd.step() {
-                Ok(_) => Ok(())
+              match upd.bind_text(5, message_id) {
+                Ok(_) =>
+                match upd.step() {
+                  Ok(_) => Ok(())
+                  Err(e) => Err(map_sql_err(e))
+                }
                 Err(e) => Err(map_sql_err(e))
               }
               Err(e) => Err(map_sql_err(e))
@@ -2093,7 +3712,8 @@ pub fn MailStore::respond_invite(
   )
 }
 
-fn apply_undo_entry(
+fn MailStore::apply_undo_entry(
+  self : MailStore,
   tx : sqlite::Db,
   undo_id : Int64,
   action_kind : String,
@@ -2105,6 +3725,7 @@ fn apply_undo_entry(
       Ok(p) => p
       Err(e) => return Err(e)
     }
+    let write_ver = self.next_msg_write_version_tx(tx, now_ms)?
     // Restore only `folder`, preserving any independent `unread` changes made afterwards.
     let upd = match
     tx.prepare(
@@ -2124,7 +3745,7 @@ fn apply_undo_entry(
           break
         }
       }
-      match upd.bind_int64(2, now_ms) {
+      match upd.bind_int64(2, write_ver) {
         Ok(_) => ()
         Err(e) => {
           err = Some(map_sql_err(e))
@@ -2159,10 +3780,11 @@ fn apply_undo_entry(
       None => ()
     }
   } else if action_kind == "read" {
-    let (_, items) = match decode_undo_bool_payload(payload_json) {
+    let (_, items, requeue_unread) = match decode_undo_read_payload(payload_json) {
       Ok(p) => p
       Err(e) => return Err(e)
     }
+    let write_ver = self.next_msg_write_version_tx(tx, now_ms)?
     let upd = match
     tx.prepare(
       "UPDATE messages SET unread = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
@@ -2171,6 +3793,7 @@ fn apply_undo_entry(
       Err(e) => return Err(map_sql_err(e))
     }
     let mut err : Option[StoreError] = None
+    let restored_keys : Map[String, Bool] = Map::new()
     for it in items {
       let _ = upd.reset()
       let _ = upd.clear_bindings()
@@ -2181,7 +3804,7 @@ fn apply_undo_entry(
           break
         }
       }
-      match upd.bind_int64(2, now_ms) {
+      match upd.bind_int64(2, write_ver) {
         Ok(_) => ()
         Err(e) => {
           err = Some(map_sql_err(e))
@@ -2203,7 +3826,7 @@ fn apply_undo_entry(
         }
       }
       match upd.step() {
-        Ok(_) => ()
+        Ok(_) => restored_keys.set(msg_composite_key(it.account_id, it.id), true)
         Err(e) => {
           err = Some(map_sql_err(e))
           break
@@ -2215,6 +3838,16 @@ fn apply_undo_entry(
       Some(e) => return Err(e)
       None => ()
     }
+    // Re-enqueue any unsent `mark_unread` ops that this batch had pruned when it ran.
+    let to_requeue : Array[(String, String)] = []
+    for pair in requeue_unread {
+      if restored_keys.contains(msg_composite_key(pair.0, pair.1)) {
+        to_requeue.push(pair)
+      }
+    }
+    if !to_requeue.is_empty() {
+      let _ = enqueue_read_actions_tx(tx, 0L, to_requeue, "mark_unread", now_ms, now_ms)?
+    }
   } else if action_kind == "star" {
     let (_, items) = match decode_undo_bool_payload(payload_json) {
       Ok(p) => p
@@ -2222,7 +3855,8 @@ fn apply_undo_entry(
     }
     let upd = match
     tx.prepare(
-      "UPDATE messages SET starred = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+      "UPDATE messages SET starred = ?, updated_at_ms = CASE WHEN updated_at_ms > ? THEN updated_at_ms ELSE ? END " +
+      "WHERE account_id = ? AND id = ?;",
     ) {
       Ok(s) => s
       Err(e) => return Err(map_sql_err(e))
@@ -2245,14 +3879,21 @@ fn apply_undo_entry(
           break
         }
       }
-      match upd.bind_text(3, it.account_id) {
+      match upd.bind_int64(3, now_ms) {
         Ok(_) => ()
         Err(e) => {
           err = Some(map_sql_err(e))
           break
         }
       }
-      match upd.bind_text(4, it.id) {
+      match upd.bind_text(4, it.account_id) {
+        Ok(_) => ()
+        Err(e) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      match upd.bind_text(5, it.id) {
         Ok(_) => ()
         Err(e) => {
           err = Some(map_sql_err(e))
@@ -2279,7 +3920,8 @@ fn apply_undo_entry(
     }
     let upd = match
     tx.prepare(
-      "UPDATE messages SET invite_json = ?, updated_at_ms = ? WHERE account_id = ? AND id = ?;",
+      "UPDATE messages SET invite_json = ?, updated_at_ms = CASE WHEN updated_at_ms > ? THEN updated_at_ms ELSE ? END " +
+      "WHERE account_id = ? AND id = ?;",
     ) {
       Ok(s) => s
       Err(e) => return Err(map_sql_err(e))
@@ -2288,12 +3930,16 @@ fn apply_undo_entry(
       Ok(_) =>
       match upd.bind_int64(2, now_ms) {
         Ok(_) =>
-        match upd.bind_text(3, acc_id) {
+        match upd.bind_int64(3, now_ms) {
           Ok(_) =>
-          match upd.bind_text(4, message_id) {
+          match upd.bind_text(4, acc_id) {
             Ok(_) =>
-            match upd.step() {
-              Ok(_) => Ok(())
+            match upd.bind_text(5, message_id) {
+              Ok(_) =>
+              match upd.step() {
+                Ok(_) => Ok(())
+                Err(e) => Err(map_sql_err(e))
+              }
               Err(e) => Err(map_sql_err(e))
             }
             Err(e) => Err(map_sql_err(e))
@@ -2321,13 +3967,32 @@ fn apply_undo_entry(
   let d_res = match del.bind_int64(1, undo_id) {
     Ok(_) =>
     match del.step() {
-      Ok(_) => Ok(true)
+      Ok(_) => Ok(())
       Err(e) => Err(map_sql_err(e))
     }
     Err(e) => Err(map_sql_err(e))
   }
   let _ = del.finalize()
-  d_res
+  match d_res {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  // Atomically cancel any still-pending remote actions linked to this undo_id inside the same tx.
+  let del_pa = match
+  tx.prepare("DELETE FROM pending_actions WHERE undo_id = ? AND state = 'pending';") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let pa_res = match del_pa.bind_int64(1, undo_id) {
+    Ok(_) =>
+    match del_pa.step() {
+      Ok(_) => Ok(true)
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = del_pa.finalize()
+  pa_res
 }
 
 ///| Undoes the most recent unexpired action in `undo_log` (optionally scoped to `account_id`).
@@ -2341,11 +4006,11 @@ pub fn MailStore::undo_last(
       let sql = match account_id {
         Some(_) =>
         "SELECT id, action_kind, payload_json FROM undo_log " +
-        "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms >= ?) " +
+        "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms > ?) " +
         "ORDER BY id DESC LIMIT 1;"
         None =>
         "SELECT id, action_kind, payload_json FROM undo_log " +
-        "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;"
+        "WHERE expires_at_ms = 0 OR expires_at_ms > ? ORDER BY id DESC LIMIT 1;"
       }
       let q = match tx.prepare(sql) {
         Ok(s) => s
@@ -2376,7 +4041,7 @@ pub fn MailStore::undo_last(
       }
       let _ = q.finalize()
       match row_opt {
-        Ok(Some((id, kind, payload))) => apply_undo_entry(tx, id, kind, payload, now_ms)
+        Ok(Some((id, kind, payload))) => self.apply_undo_entry(tx, id, kind, payload, now_ms)
         Ok(None) => Ok(false)
         Err(e) => Err(e)
       }
@@ -2416,10 +4081,10 @@ pub fn MailStore::undo_by_id(
       let _ = q.finalize()
       match row_opt {
         Ok(Some((kind, payload, exp))) =>
-        if exp > 0L && now_ms > exp {
+        if exp > 0L && now_ms >= exp {
           Ok(false)
         } else {
-          apply_undo_entry(tx, id, kind, payload, now_ms)
+          self.apply_undo_entry(tx, id, kind, payload, now_ms)
         }
         Ok(None) => Ok(false)
         Err(e) => Err(e)
@@ -2829,11 +4494,11 @@ fn latest_pending_undo(
   let sql = match active_account_id {
     Some(_) =>
     "SELECT id, payload_json FROM undo_log " +
-    "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms >= ?) " +
+    "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms > ?) " +
     "ORDER BY id DESC LIMIT 1;"
     None =>
     "SELECT id, payload_json FROM undo_log " +
-    "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;"
+    "WHERE expires_at_ms = 0 OR expires_at_ms > ? ORDER BY id DESC LIMIT 1;"
   }
   let q = match db.prepare(sql) {
     Ok(s) => s
@@ -2925,6 +4590,52 @@ fn load_thread_messages(
   }
 }
 
+fn query_unread_by_account(
+  db : sqlite::Db,
+  folder : mail_core::FolderKind,
+) -> Result[Array[(String, Int)], StoreError] {
+  let stmt = match
+  db.prepare("SELECT account_id, COUNT(*) FROM messages WHERE folder = ? AND unread = 1 GROUP BY account_id;") {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_text(1, folder_to_str(folder)) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = stmt.finalize()
+      return Err(map_sql_err(e))
+    }
+  }
+  let out : Array[(String, Int)] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match (stmt.column_text(0), stmt.column_int64(1)) {
+        (Ok(aid), Ok(cnt)) => out.push((aid, cnt.to_int()))
+        (Err(e), _) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+        (_, Err(e)) => {
+          err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
 ///| Projects a complete `MailboxSnapshot` using persisted `messages.thread_id`,
 ///| SQL-aggregated `unread_by_folder`, CJK BM25 full-text search (with phrase
 ///| preservation and account tag filtering), `mail_core::parse_query` structured
@@ -2942,6 +4653,10 @@ pub fn MailStore::query_snapshot(
     Err(e) => return Err(e)
   }
   let unread_by_folder = match query_unread_by_folder(self.db, active_account_id) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let unread_by_account = match query_unread_by_account(self.db, active_folder) {
     Ok(xs) => xs
     Err(e) => return Err(e)
   }
@@ -2984,6 +4699,10 @@ pub fn MailStore::query_snapshot(
     Ok(p) => p
     Err(e) => return Err(e)
   }
+  let snapshot_watermark_ms = match query_max_msg_updated_ms(self.db) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
   Ok(
     mail_core::MailboxSnapshot::{
       accounts, pending_drafts:self.pending_drafts()?,
@@ -2996,6 +4715,8 @@ pub fn MailStore::query_snapshot(
       pending_undo_id,
       pending_undo_label,
       unread_by_folder,
+      unread_by_account,
+      snapshot_watermark_ms,
     },
   )
 }
@@ -3561,6 +5282,41 @@ fn sync_message_attachments(
   Ok(())
 }
 
+///| Updates an account's private local short alias (`local_label` in `account_configs` JSON)
+///| without ever modifying `accounts.display_name` (which is used for outgoing `From:` / RSVP).
+pub fn MailStore::rename_account(
+  self : MailStore,
+  account_id : String,
+  local_label : String,
+  now_ms~ : Int64 = 0L,
+) -> Result[Unit, StoreError] {
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Unit, StoreError] {
+      let check = match tx.prepare("SELECT 1 FROM accounts WHERE id = ?;") {
+        Ok(s) => s
+        Err(e) => return Err(map_sql_err(e))
+      }
+      let exists = match check.bind_text(1, account_id) {
+        Ok(_) =>
+        match check.step() {
+          Ok(sqlite::StepResult::Row) => Ok(true)
+          Ok(sqlite::StepResult::Done) => Ok(false)
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      let _ = check.finalize()
+      if !exists? {
+        return Err(StoreError::NotFound("account: " + account_id))
+      }
+      let prev_cfg = read_account_config_tx(tx, account_id)?
+      let merged = merge_local_label_into_config(prev_cfg, local_label)
+      write_account_config_tx(tx, account_id, merged, now_ms)
+    },
+    map_sql_err,
+  )
+}
+
 ///| Persists the per-account notification mute toggle (`accounts.muted`).
 pub fn MailStore::set_account_muted(
   self : MailStore,
@@ -3605,7 +5361,8 @@ pub fn MailStore::set_account_muted(
   }
 }
 
-///| Persists non-secret per-account connection metadata JSON (endpoints, OAuth client_id).
+///| Persists non-secret per-account connection metadata JSON (endpoints, OAuth client_id),
+///| preserving any previously saved private `local_label`.
 pub fn MailStore::set_account_config(
   self : MailStore,
   account_id : String,
@@ -3615,32 +5372,20 @@ pub fn MailStore::set_account_config(
   if account_id.trim() == "" {
     return Err(StoreError::InvalidInput("account_id must not be empty"))
   }
-  let stmt = match
-  self.db.prepare(
-    "INSERT INTO account_configs(account_id, config_json, updated_at_ms) VALUES (?, ?, ?) " +
-    "ON CONFLICT(account_id) DO UPDATE SET config_json=excluded.config_json, updated_at_ms=excluded.updated_at_ms;",
-  ) {
-    Ok(s) => s
-    Err(e) => return Err(map_sql_err(e))
-  }
-  let res = match stmt.bind_text(1, account_id) {
-    Ok(_) =>
-    match stmt.bind_text(2, config_json) {
-      Ok(_) =>
-      match stmt.bind_int64(3, now_ms) {
-        Ok(_) =>
-        match stmt.step() {
-          Ok(_) => Ok(())
-          Err(e) => Err(map_sql_err(e))
-        }
-        Err(e) => Err(map_sql_err(e))
+  self.db.transaction_err(
+    fn(tx : sqlite::Db) -> Result[Unit, StoreError] {
+      let prev_cfg = read_account_config_tx(tx, account_id)?
+      let prev_label = extract_local_label(prev_cfg)
+      let incoming_label = extract_local_label(Some(config_json))
+      let final_json = if incoming_label == "" && prev_label != "" {
+        merge_local_label_into_config(Some(config_json), prev_label)
+      } else {
+        config_json
       }
-      Err(e) => Err(map_sql_err(e))
-    }
-    Err(e) => Err(map_sql_err(e))
-  }
-  let _ = stmt.finalize()
-  res
+      write_account_config_tx(tx, account_id, final_json, now_ms)
+    },
+    map_sql_err,
+  )
 }
 
 ///| Loads non-secret per-account connection metadata JSON, if present.
@@ -4215,6 +5960,54 @@ pub fn MailStore::reschedule_pending_action(
   res
 }
 
+///| Reschedules a partially/transiently failed `pending_actions` row with ONLY the remaining
+///| unconfirmed/retryable `remote_ids` and exponential backoff.
+pub fn MailStore::reschedule_pending_action_ids(
+  self : MailStore,
+  id : Int64,
+  remaining_ids : Array[String],
+  next_execute_after_ms : Int64,
+  attempts : Int,
+  last_error : String,
+) -> Result[Unit, StoreError] {
+  if remaining_ids.is_empty() {
+    return self.mark_pending_action_done(id)
+  }
+  let stmt = match
+  self.db.prepare(
+    "UPDATE pending_actions SET remote_ids_json = ?, execute_after_ms = ?, attempts = ?, last_error = ? WHERE id = ?;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let res = match stmt.bind_text(1, encode_string_array(remaining_ids)) {
+    Ok(_) =>
+    match stmt.bind_int64(2, next_execute_after_ms) {
+      Ok(_) =>
+      match stmt.bind_int64(3, attempts.to_int64()) {
+        Ok(_) =>
+        match stmt.bind_text(4, last_error) {
+          Ok(_) =>
+          match stmt.bind_int64(5, id) {
+            Ok(_) =>
+            match stmt.step() {
+              Ok(_) => Ok(())
+              Err(e) => Err(map_sql_err(e))
+            }
+            Err(e) => Err(map_sql_err(e))
+          }
+          Err(e) => Err(map_sql_err(e))
+        }
+        Err(e) => Err(map_sql_err(e))
+      }
+      Err(e) => Err(map_sql_err(e))
+    }
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
 ///| Marks a permanently failed `pending_actions` row as `failed`.
 pub fn MailStore::mark_pending_action_failed(
   self : MailStore,
@@ -4253,11 +6046,11 @@ pub fn MailStore::undo_last_id(
       let sql = match account_id {
         Some(_) =>
         "SELECT id, action_kind, payload_json FROM undo_log " +
-        "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms >= ?) " +
+        "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms > ?) " +
         "ORDER BY id DESC LIMIT 1;"
         None =>
         "SELECT id, action_kind, payload_json FROM undo_log " +
-        "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;"
+        "WHERE expires_at_ms = 0 OR expires_at_ms > ? ORDER BY id DESC LIMIT 1;"
       }
       let q = match tx.prepare(sql) {
         Ok(s) => s
@@ -4288,7 +6081,7 @@ pub fn MailStore::undo_last_id(
       let _ = q.finalize()
       match row_opt {
         Ok(Some((id, kind, payload))) =>
-        match apply_undo_entry(tx, id, kind, payload, now_ms) {
+        match self.apply_undo_entry(tx, id, kind, payload, now_ms) {
           Ok(_) => Ok(Some(id))
           Err(e) => Err(e)
         }
@@ -4309,11 +6102,11 @@ pub fn MailStore::latest_undo_meta(
   let sql = match account_id {
     Some(_) =>
     "SELECT id, created_at_ms FROM undo_log " +
-    "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms >= ?) " +
+    "WHERE (account_id = ? OR account_id = '' OR actor != '') AND (expires_at_ms = 0 OR expires_at_ms > ?) " +
     "ORDER BY id DESC LIMIT 1;"
     None =>
     "SELECT id, created_at_ms FROM undo_log " +
-    "WHERE expires_at_ms = 0 OR expires_at_ms >= ? ORDER BY id DESC LIMIT 1;"
+    "WHERE expires_at_ms = 0 OR expires_at_ms > ? ORDER BY id DESC LIMIT 1;"
   }
   let q = match self.db.prepare(sql) {
     Ok(s) => s

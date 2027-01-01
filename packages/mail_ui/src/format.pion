@@ -91,32 +91,37 @@ pub fn thread_who_label(t : mail_core::ThreadSummary) -> String {
   names.join("、")
 }
 
-///| Smart account disambiguation label for the unified inbox list row:
-///| - If only 1 account uses this provider, shows the provider name (`Gmail` / `Outlook` / `IMAP`).
-///| - If 2+ accounts share the same provider, shows the email local-part prefix (or display name if distinct).
+///| Single-source short account label (delegates to `mail_core::account_short_name`).
 pub fn account_badge_label(accounts : Array[mail_core::Account], account_id : String) -> String {
-  let mut target : Option[mail_core::Account] = None
-  for a in accounts {
-    if a.id == account_id {
-      target = Some(a)
-      break
+  mail_core::account_short_name(accounts, account_id)
+}
+
+///| Unread message count currently visible in `snap.threads`.
+pub fn unread_in_view(snap : mail_core::MailboxSnapshot) -> Int {
+  let mut total = 0
+  for t in snap.threads {
+    total = total + t.unread_count
+  }
+  total
+}
+
+///| Unread count for a given `account_id` in the active folder from `snap.unread_by_account`.
+pub fn account_unread_count(snap : mail_core::MailboxSnapshot, account_id : String) -> Int {
+  for pair in snap.unread_by_account {
+    if pair.0 == account_id {
+      return pair.1
     }
   }
-  let acct = match target {
-    Some(a) => a
-    None => return ""
+  0
+}
+
+///| Total unread count across all accounts in the active folder from `snap.unread_by_account`.
+pub fn total_accounts_unread(snap : mail_core::MailboxSnapshot) -> Int {
+  let mut total = 0
+  for pair in snap.unread_by_account {
+    total = total + pair.1
   }
-  let mut same_provider = 0
-  for a in accounts {
-    if a.provider == acct.provider {
-      same_provider = same_provider + 1
-    }
-  }
-  if same_provider <= 1 {
-    return provider_label(acct.provider)
-  }
-  let local = email_local_part(acct.email)
-  if local != "" { local } else { acct.display_name }
+  total
 }
 
 ///| Extracts the local part before `@` from an email address.

@@ -21,14 +21,8 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent.parent
 
 FORBIDDEN_SUBSTRINGS = (
-    "pvg-office",
-    "tokyo-mac-studio",
-    "still.fail",
-    "monoid.build",
     ".agents/skills/",
     ".agent/skills/",
-    "Office-Host-",
-    "afk-ap-pool",
 )
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

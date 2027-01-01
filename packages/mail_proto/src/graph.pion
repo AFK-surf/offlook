@@ -671,6 +671,213 @@ pub fn GraphProvider::set_read(
   Ok(())
 }
 
+fn is_graph_transient(e : ProtoError) -> Bool {
+  match e {
+    ProtoError::Transport(_) | ProtoError::Parse(_) => true
+    ProtoError::Http(code, _) => code == 429 || code >= 500
+    _ => false
+  }
+}
+
+///| Batch-updates `isRead` on Graph messages via `POST /$batch` in independent chunks of at most
+///| 20 requests, strictly validating that every issued sub-request ID (`1..N`) is present in
+///| `responses` with an integer 2xx `status`. Non-JSON/empty/missing-id responses mark those IDs
+///| as unconfirmed (transient), and failures in one chunk never abort subsequent chunks.
+pub fn GraphProvider::mark_read_batch_detailed(
+  self : GraphProvider,
+  ids : Array[String],
+  read : Bool,
+) -> BatchReadOutcome {
+  let transient_failed_ids : Array[String] = []
+  let permanent_failed : Array[(String, ProtoError)] = []
+  let mut first_transient_error : Option[ProtoError] = None
+  if ids.is_empty() {
+    return BatchReadOutcome::ok()
+  }
+  let valid_ids : Array[String] = []
+  for raw_id in ids {
+    let rid = raw_id.trim()
+    if rid == "" {
+      permanent_failed.push((raw_id, ProtoError::InvalidInput("empty graph message id in batch")))
+    } else {
+      valid_ids.push(rid)
+    }
+  }
+  let chunk_size = 20
+  let mut offset = 0
+  while offset < valid_ids.length() {
+    let end = if offset + chunk_size < valid_ids.length() {
+      offset + chunk_size
+    } else {
+      valid_ids.length()
+    }
+    let reqs : Array[json::JsonValue] = []
+    let seq_to_id : Array[(String, String)] = []
+    let mut i = offset
+    let mut seq = 1
+    while i < end {
+      let rid = valid_ids[i]
+      let seq_s = seq.to_string()
+      seq_to_id.push((seq_s, rid))
+      let item_url = "/me/messages/" + url::percent_encode(rid, url::EncodeSet::Component)
+      reqs.push(
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(seq_s)),
+          json::field("method", json::JsonValue::JStr("PATCH")),
+          json::field("url", json::JsonValue::JStr(item_url)),
+          json::field(
+            "headers",
+            json::JsonValue::JObj([
+              json::field("Content-Type", json::JsonValue::JStr("application/json")),
+            ]),
+          ),
+          json::field(
+            "body",
+            json::JsonValue::JObj([json::field("isRead", json::JsonValue::JBool(read))]),
+          ),
+        ]),
+      )
+      i = i + 1
+      seq = seq + 1
+    }
+    let payload = json::stringify(
+      json::JsonValue::JObj([json::field("requests", json::JsonValue::JArr(reqs))]),
+    )
+    match self.graph_request("POST", "/$batch", payload) {
+      Err(e) => {
+        for pair in seq_to_id {
+          if is_graph_transient(e) {
+            transient_failed_ids.push(pair.1)
+            if first_transient_error is None {
+              first_transient_error = Some(e)
+            }
+          } else {
+            permanent_failed.push((pair.1, e))
+          }
+        }
+      }
+      Ok(resp) =>
+      if resp.status < 200 || resp.status >= 300 {
+        let e = ProtoError::Http(resp.status, resp.body.to_string())
+        for pair in seq_to_id {
+          if is_graph_transient(e) {
+            transient_failed_ids.push(pair.1)
+            if first_transient_error is None {
+              first_transient_error = Some(e)
+            }
+          } else {
+            permanent_failed.push((pair.1, e))
+          }
+        }
+      } else {
+        let resp_str = resp.body.to_string().trim()
+        let items_opt : Option[Array[json::JsonValue]] = if resp_str == "" {
+          None
+        } else {
+          match json::parse(resp_str) {
+            Ok(doc) =>
+            match json::obj_get(doc, "responses") {
+              Some(rv) => json::as_arr(rv)
+              None => None
+            }
+            Err(_) => None
+          }
+        }
+        match items_opt {
+          None => {
+            let pe = ProtoError::Parse("graph $batch response missing valid JSON responses array")
+            if first_transient_error is None {
+              first_transient_error = Some(pe)
+            }
+            for pair in seq_to_id {
+              transient_failed_ids.push(pair.1)
+            }
+          }
+          Some(items) => {
+            let status_by_seq : Map[String, Int] = Map::new()
+            let dup_seqs : Map[String, Bool] = Map::new()
+            for item in items {
+              let id_opt = match json::obj_get(item, "id") {
+                Some(v) => json::as_str(v)
+                None => None
+              }
+              let st_opt = match json::obj_get(item, "status") {
+                Some(v) => json::as_int(v)
+                None => None
+              }
+              match id_opt {
+                Some(id_s) => {
+                  if status_by_seq.contains(id_s) || dup_seqs.contains(id_s) {
+                    dup_seqs.set(id_s, true)
+                    status_by_seq.remove(id_s)
+                  } else {
+                    match st_opt {
+                      Some(st_i64) => status_by_seq.set(id_s, st_i64.to_int())
+                      None => dup_seqs.set(id_s, true)
+                    }
+                  }
+                }
+                None => ()
+              }
+            }
+            for pair in seq_to_id {
+              let (seq_s, rid) = pair
+              if dup_seqs.contains(seq_s) {
+                let pe = ProtoError::Parse("graph $batch duplicate or invalid response for id " + seq_s)
+                if first_transient_error is None {
+                  first_transient_error = Some(pe)
+                }
+                transient_failed_ids.push(rid)
+                continue
+              }
+              match status_by_seq.get(seq_s) {
+                None => {
+                  let pe = ProtoError::Parse("graph $batch missing or non-integer status for id " + seq_s)
+                  if first_transient_error is None {
+                    first_transient_error = Some(pe)
+                  }
+                  transient_failed_ids.push(rid)
+                }
+                Some(st) if st >= 200 && st < 300 => ()
+                Some(st) if st == 429 || st >= 500 => {
+                  let he = ProtoError::Http(st, "graph $batch item transient status " + st.to_string())
+                  if first_transient_error is None {
+                    first_transient_error = Some(he)
+                  }
+                  transient_failed_ids.push(rid)
+                }
+                Some(st) => {
+                  let he = ProtoError::Http(st, "graph $batch item failed with status " + st.to_string())
+                  permanent_failed.push((rid, he))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    offset = end
+  }
+  BatchReadOutcome::{ transient_failed_ids, permanent_failed, first_transient_error }
+}
+
+///| Batch-updates `isRead` on Graph messages via `POST /$batch` in chunks of at most 20 requests
+///| (`read = true` sets `isRead: true`, `false` sets `isRead: false`).
+pub fn GraphProvider::mark_read_batch(
+  self : GraphProvider,
+  ids : Array[String],
+  read : Bool,
+) -> Result[Unit, ProtoError] {
+  let out = self.mark_read_batch_detailed(ids, read)
+  if !out.permanent_failed.is_empty() {
+    return Err(out.permanent_failed[0].1)
+  }
+  match out.first_transient_error {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
 ///| Updates `flag.flagStatus` (`flagged` / `notFlagged`) via `PATCH /me/messages/{id}`.
 pub fn GraphProvider::set_starred(
   self : GraphProvider,

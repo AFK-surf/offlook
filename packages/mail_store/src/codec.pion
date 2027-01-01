@@ -588,6 +588,14 @@ fn decode_undo_folder_payload(raw : String) -> Result[(String, Array[UndoFolderI
 }
 
 fn encode_undo_bool_payload(label : String, items : Array[UndoBoolItem]) -> String {
+  encode_undo_read_payload(label, items, [])
+}
+
+fn encode_undo_read_payload(
+  label : String,
+  items : Array[UndoBoolItem],
+  requeue_unread : Array[(String, String)],
+) -> String {
   let arr : Array[json::JsonValue] = []
   for it in items {
     arr.push(
@@ -598,15 +606,28 @@ fn encode_undo_bool_payload(label : String, items : Array[UndoBoolItem]) -> Stri
       ]),
     )
   }
-  json::stringify(
-    json::JsonValue::JObj([
-      json::field("label", json::JsonValue::JStr(label)),
-      json::field("items", json::JsonValue::JArr(arr)),
-    ]),
-  )
+  let fields : Array[json::JsonField] = [
+    json::field("label", json::JsonValue::JStr(label)),
+    json::field("items", json::JsonValue::JArr(arr)),
+  ]
+  if !requeue_unread.is_empty() {
+    let rq : Array[json::JsonValue] = []
+    for pair in requeue_unread {
+      rq.push(
+        json::JsonValue::JObj([
+          json::field("account_id", json::JsonValue::JStr(pair.0)),
+          json::field("id", json::JsonValue::JStr(pair.1)),
+        ]),
+      )
+    }
+    fields.push(json::field("requeue_unread", json::JsonValue::JArr(rq)))
+  }
+  json::stringify(json::JsonValue::JObj(fields))
 }
 
-fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]), StoreError] {
+fn decode_undo_read_payload(
+  raw : String,
+) -> Result[(String, Array[UndoBoolItem], Array[(String, String)]), StoreError] {
   let v = match json::parse(raw) {
     Ok(parsed) => parsed
     Err(e) => return Err(StoreError::Codec("undo bool json: " + e))
@@ -635,7 +656,26 @@ fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]
     }
     out.push(UndoBoolItem::{ account_id, id, value })
   }
-  Ok((label, out))
+  let rq_out : Array[(String, String)] = []
+  match json_get(v, "requeue_unread") {
+    Some(json::JsonValue::JArr(xs)) => {
+      for x in xs {
+        match (json_req_str(x, "account_id"), json_req_str(x, "id")) {
+          (Ok(aid), Ok(mid)) => rq_out.push((aid, mid))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok((label, out, rq_out))
+}
+
+fn decode_undo_bool_payload(raw : String) -> Result[(String, Array[UndoBoolItem]), StoreError] {
+  match decode_undo_read_payload(raw) {
+    Ok((label, items, _)) => Ok((label, items))
+    Err(e) => Err(e)
+  }
 }
 
 fn encode_undo_rsvp_payload(

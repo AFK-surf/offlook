@@ -45,25 +45,32 @@ fn scope_menu_entries(state : MailUiState) -> Array[desktop_ui::MenuEntry] {
     )
   }
   entries.push(desktop_ui::MenuEntry::rule())
+  let total_unread = total_accounts_unread(snap)
   entries.push(
     desktop_ui::MenuEntry::radio(
       "全部账号",
       chosen=fn() { state.snapshot.get().active_account_id is None },
       on_choose=fn() { state.emit(.SelectAccount(None)) },
+      note=if total_unread > 0 { "\{total_unread}" } else { "" },
     ),
   )
   for acct in snap.accounts {
     let aid = acct.id
+    let prov = acct.provider
+    let short_lbl = mail_core::account_short_name(snap.accounts, aid)
+    let acct_unread = account_unread_count(snap, aid)
     let note = match acct.status {
       .Error(_) => "需重新授权"
       .Syncing => "同步中"
-      .Idle => provider_label(acct.provider)
+      .Idle => if acct_unread > 0 { "\{acct_unread}" } else { "" }
     }
     entries.push(
       desktop_ui::MenuEntry::radio(
-        acct.email,
+        short_lbl,
         chosen=fn() { state.snapshot.get().active_account_id == Some(aid) },
         on_choose=fn() { state.emit(.SelectAccount(Some(aid))) },
+        lead=fn(at : view::View) -> Unit { provider_color_icon(at, prov, size=13.0) },
+        detail=acct.email,
         note~,
       ),
     )
@@ -179,22 +186,52 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
                 ink=desktop_ui::Ink::Tertiary,
               )
             })
-            let _ = desktop_ui::Label(
-              tr,
-              text=fn() {
-                let s = state.snapshot.get()
-                match s.active_account_id {
-                  Some(aid) =>
-                  match find_account(s, aid) {
-                    Some(a) => a.email
-                    None => "全部账号"
+            tr.pick(
+              fn() { state.snapshot.get().active_account_id },
+              fn(sub_slot : view::View, active_aid : Option[String]) -> Unit {
+                match active_aid {
+                  Some(aid) => {
+                    let _ = sub_slot.box(fn(sub_row : view::View) -> Unit {
+                      let _ = sub_row
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .gap(desktop_tokens::sp_4)
+                      provider_color_icon_by(
+                        sub_row,
+                        fn() {
+                          match find_account(state.snapshot.get(), aid) {
+                            Some(a) => a.provider
+                            None => .Imap
+                          }
+                        },
+                        size=12.0,
+                      )
+                      let _ = desktop_ui::Label(
+                        sub_row,
+                        text=fn() {
+                          let s = state.snapshot.get()
+                          let short = mail_core::account_short_name(s.accounts, aid)
+                          if short != "" { short } else { "全部账号" }
+                        },
+                        style=desktop_tokens::TextStyle::Footnote,
+                        ink=desktop_ui::Ink::Secondary,
+                        lines=desktop_ui::Lines::One,
+                      )
+                    })
                   }
-                  None => "全部账号"
+                  None => {
+                    let _ = desktop_ui::Label(
+                      sub_slot,
+                      text=fn() { "全部账号" },
+                      style=desktop_tokens::TextStyle::Footnote,
+                      ink=desktop_ui::Ink::Secondary,
+                      lines=desktop_ui::Lines::One,
+                    )
+                  }
                 }
               },
-              style=desktop_tokens::TextStyle::Footnote,
-              ink=desktop_ui::Ink::Secondary,
-              lines=desktop_ui::Lines::One,
+              at_once=true,
+              contents=true,
             )
           },
         )
@@ -263,7 +300,44 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
         at_start=false,
       )
 
-      agent_banner(panel,state)
+      agent_banner(panel, state)
+
+      // Quiet unread hint bar between search input and list (0 height when unread_in_view == 0)
+      panel.pick(
+        fn() { unread_in_view(state.snapshot.get()) > 0 },
+        fn(unread_slot : view::View, has_unread : Bool) -> Unit {
+          if has_unread {
+            let _ = unread_slot.box(fn(bar : view::View) -> Unit {
+              let _ = bar
+              .row(view::Live::Is(true))
+              .shrink(view::Live::Is(0.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((desktop_tokens::sp_16, 0.0, desktop_tokens::sp_10, desktop_tokens::sp_4)))
+              .gap(desktop_tokens::sp_8)
+
+              let _ = desktop_ui::Label(
+                bar,
+                text=fn() { "\{unread_in_view(state.snapshot.get())} 封未读" },
+                style=desktop_tokens::TextStyle::Footnote,
+                ink=desktop_ui::Ink::Secondary,
+                tabular=true,
+                lines=desktop_ui::Lines::One,
+              )
+              let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+              let _ = desktop_ui::Button(
+                bar,
+                label=fn() { "全部已读" },
+                kind=desktop_ui::ButtonKind::Ghost,
+                size=desktop_ui::ButtonSize::Xs,
+                disabled=fn() { state.search_field.text() != state.snapshot.get().search_text },
+                on_press=fn() { state.mark_all_read_in_view() },
+              )
+            })
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
       // Search count note when actively searching
       panel.pick(
         fn() {
@@ -438,64 +512,91 @@ fn thread_row(
   let is_selected = fn() -> Bool { is_row_selected(tid) }
   let is_unread = fn() -> Bool { item().unread_count > 0 }
 
-  let row = desktop_ui::Pressable(
-    parent,
-    label=fn() {
-      let t = item()
-      "\{thread_who_label(t)} \{t.subject}"
-    },
-    on_press=fn() { state.select_thread(tid) },
-    feel=desktop_ui::PressFeel::None,
-    selected=is_selected,
-    radius_by=fn() { desktop_tokens::theme(parent).corner(desktop_tokens::r_m) },
-    children=fn(body : view::View) -> Unit {
-      let _ = body
-      .fills_across(view::Live::Is(true))
-      .height(view::Live::Is(Some(thread_row_height)))
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Start)))
-      .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
-      .gap(desktop_tokens::sp_6)
-      .radius(view::Live::By(fn() { desktop_tokens::theme(body).corner(desktop_tokens::r_m) }))
-      .ground(view::Live::By(fn() {
-        let th = desktop_tokens::theme(body)
-        if is_selected() {
-          th.pill
-        } else if body.pointed_in() {
-          desktop_tokens::over(th.floating, th.hover)
-        } else {
-          0L
-        }
-      }))
+  let row_box = parent.box(fn(body : view::View) -> Unit {
+    let _ = body
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(thread_row_height)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .padding(view::Live::Is((desktop_tokens::sp_4, desktop_tokens::sp_6, desktop_tokens::sp_10, desktop_tokens::sp_6)))
+    .gap(desktop_tokens::sp_2)
+    .radius(view::Live::By(fn() { desktop_tokens::theme(body).corner(desktop_tokens::r_m) }))
+    .ground(view::Live::By(fn() {
+      let th = desktop_tokens::theme(body)
+      if is_selected() {
+        th.pill
+      } else if body.pointed_in() {
+        desktop_tokens::over(th.floating, th.hover)
+      } else {
+        0L
+      }
+    }))
 
-      // Unread dot gutter aligned to line 1 height (18pt)
-      let _ = body.box(fn(gutter : view::View) -> Unit {
-        let _ = gutter
-        .width(view::Live::Is(Some(desktop_tokens::sp_8)))
-        .height(view::Live::Is(Some(desktop_tokens::TextStyle::Body.line())))
+    // Interactive unread dot button (sibling of content Pressable so clicking never selects/opens the thread).
+    // - Unread: solid 6pt accent dot; click -> mark read immediately.
+    // - Read + row hovered: soft 6pt hollow circle; click -> mark unread immediately.
+    let _ = desktop_ui::Pressable(
+      body,
+      label=fn() { if is_unread() { "标为已读" } else { "标为未读" } },
+      on_press=fn() { state.toggle_read_thread(tid, is_unread()) },
+      feel=desktop_ui::PressFeel::None,
+      hit=24.0,
+      radius_by=fn() { desktop_tokens::theme(body).corner(desktop_tokens::r_s) },
+      children=fn(dot_btn : view::View) -> Unit {
+        let _ = dot_btn
+        .fixed(20.0, 22.0)
         .shrink(view::Live::Is(0.0))
         .center()
-        .points(view::Live::Is(false))
-        gutter.pick(
-          is_unread,
-          fn(at : view::View, unread : Bool) -> Unit {
-            if unread {
+
+        dot_btn.pick(
+          fn() {
+            if is_unread() {
+              2
+            } else if body.pointed_in() {
+              1
+            } else {
+              0
+            }
+          },
+          fn(at : view::View, mode : Int) -> Unit {
+            if mode == 2 {
               let _ = at.box(fn(dot : view::View) -> Unit {
                 let _ = dot
                 .fixed(6.0, 6.0)
                 .radius(view::Live::Is(3.0))
                 .ground(view::Live::By(fn() { desktop_tokens::theme(dot).accent }))
               })
+            } else if mode == 1 {
+              let _ = at.box(fn(ring : view::View) -> Unit {
+                let _ = ring
+                .fixed(6.0, 6.0)
+                .radius(view::Live::Is(3.0))
+                .edge(view::Live::By(fn() { (1.2, desktop_tokens::theme(ring).ink3) }))
+              })
             }
           },
           at_once=true,
           contents=true,
         )
-      })
+      },
+    )
 
-      // 3-tier content column
-      let _ = body.box(fn(col : view::View) -> Unit {
-        let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
+    // 3-tier content column (clickable to select & open thread)
+    let content_btn = desktop_ui::Pressable(
+      body,
+      label=fn() {
+        let t = item()
+        "\{thread_who_label(t)} \{t.subject}"
+      },
+      on_press=fn() { state.select_thread(tid) },
+      feel=desktop_ui::PressFeel::None,
+      selected=is_selected,
+      radius_by=fn() { desktop_tokens::theme(body).corner(desktop_tokens::r_m) },
+      children=fn(col : view::View) -> Unit {
+        let _ = col
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((0.0, desktop_tokens::sp_2, 0.0, 0.0)))
+        .gap(desktop_tokens::sp_2)
 
         // Line 1: Sender (+ count) + right-aligned timestamp
         let _ = col.box(fn(l1 : view::View) -> Unit {
@@ -548,20 +649,43 @@ fn thread_row(
           )
         })
 
-        // Line 2: Subject
-        let _ = desktop_ui::Label(
-          col,
-          text=fn() { item().subject },
-          style=desktop_tokens::TextStyle::Body,
-          weight_by=fn() { if is_unread() { desktop_tokens::w_medium } else { desktop_tokens::w_regular } },
-          ink_by=fn() {
-            let th = desktop_tokens::theme(col)
-            if is_unread() { th.ink } else { th.ink2 }
-          },
-          lines=desktop_ui::Lines::One,
-        )
+        // Line 2: Subject + right-aligned attachment/invite indicator (freed from Line 3)
+        let _ = col.box(fn(l2 : view::View) -> Unit {
+          let _ = l2.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_6)
 
-        // Line 3: Snippet (AA Ink::Secondary) + icons + smart account disambiguation label (hidden in single-account view)
+          let _ = l2.box(fn(subj_box : view::View) -> Unit {
+            let _ = subj_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = desktop_ui::Label(
+              subj_box,
+              text=fn() { item().subject },
+              style=desktop_tokens::TextStyle::Body,
+              weight_by=fn() { if is_unread() { desktop_tokens::w_medium } else { desktop_tokens::w_regular } },
+              ink_by=fn() {
+                let th = desktop_tokens::theme(subj_box)
+                if is_unread() { th.ink } else { th.ink2 }
+              },
+              lines=desktop_ui::Lines::One,
+            )
+          })
+
+          l2.pick(
+            fn() {
+              let t = item()
+              if t.has_invite { 2 } else if t.has_attachment { 1 } else { 0 }
+            },
+            fn(at : view::View, kind : Int) -> Unit {
+              if kind == 2 {
+                let _ = desktop_ui::Glyph(at, name=invar_icons::calendar(), size=12.0, ink=desktop_ui::Ink::Secondary)
+              } else if kind == 1 {
+                let _ = desktop_ui::Glyph(at, name=invar_icons::paperclip(), size=12.0, ink=desktop_ui::Ink::Secondary)
+              }
+            },
+            at_once=true,
+            contents=true,
+          )
+        })
+
+        // Line 3: Snippet + right-aligned colored provider icon & short account name (unified view only)
         let _ = col.box(fn(l3 : view::View) -> Unit {
           let _ = l3.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
 
@@ -580,42 +704,12 @@ fn thread_row(
             let _ = meta.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_4)
 
             meta.pick(
-              fn() { item().has_attachment && !item().has_invite },
-              fn(at : view::View, has : Bool) -> Unit {
-                if has {
-                  let _ = desktop_ui::Glyph(at, name=invar_icons::paperclip(), size=12.0, ink=desktop_ui::Ink::Secondary)
-                }
-              },
-              at_once=true,
-              contents=true,
-            )
-            meta.pick(
-              fn() { item().has_invite },
-              fn(at : view::View, has : Bool) -> Unit {
-                if has {
-                  let _ = desktop_ui::Glyph(at, name=invar_icons::calendar(), size=12.0, ink=desktop_ui::Ink::Secondary)
-                }
-              },
-              at_once=true,
-              contents=true,
-            )
-            meta.pick(
-              fn() {
-                let t = item()
-                (is_searching.get() && t.folder != .Inbox) || show_all_accounts.get()
-              },
-              fn(at : view::View, show_lbl : Bool) -> Unit {
-                if show_lbl {
+              fn() { is_searching.get() && item().folder != .Inbox },
+              fn(at : view::View, show_folder : Bool) -> Unit {
+                if show_folder {
                   let _ = desktop_ui::Label(
                     at,
-                    text=fn() {
-                      let t = item()
-                      if is_searching.get() && t.folder != .Inbox {
-                        folder_label_zh(t.folder)
-                      } else {
-                        account_badge_label(accounts_list.get(), t.account_id)
-                      }
-                    },
+                    text=fn() { folder_label_zh(item().folder) },
                     style=desktop_tokens::TextStyle::Caption,
                     ink=desktop_ui::Ink::Secondary,
                     role=desktop_tokens::TextRole::Meta,
@@ -626,17 +720,53 @@ fn thread_row(
               at_once=true,
               contents=true,
             )
+            meta.pick(
+              fn() { show_all_accounts.get() },
+              fn(at : view::View, show_src : Bool) -> Unit {
+                if show_src {
+                  let _ = at.box(fn(src : view::View) -> Unit {
+                    let _ = src.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_4)
+                    provider_color_icon_by(
+                      src,
+                      fn() {
+                        let aid = item().account_id
+                        for a in accounts_list.get() {
+                          if a.id == aid {
+                            return a.provider
+                          }
+                        }
+                        .Imap
+                      },
+                      size=12.0,
+                    )
+                    let _ = src.box(fn(lbl_box : view::View) -> Unit {
+                      let _ = lbl_box.max_width(view::Live::Is(Some(88.0))).min_width(view::Live::Is(Some(0.0)))
+                      let _ = desktop_ui::Label(
+                        lbl_box,
+                        text=fn() { mail_core::account_short_name(accounts_list.get(), item().account_id) },
+                        style=desktop_tokens::TextStyle::Caption,
+                        ink=desktop_ui::Ink::Secondary,
+                        role=desktop_tokens::TextRole::Meta,
+                        lines=desktop_ui::Lines::One,
+                      )
+                    })
+                  })
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
           })
         })
-      })
-    },
-  )
-  let _ = row.fills_across(view::Live::Is(true))
-  row.reacts(
+      },
+    )
+    let _ = content_btn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  })
+  row_box.reacts(
     is_selected,
     fn(on : Bool) -> Unit {
       if on {
-        row.tree.show_in_sight(row.id())
+        row_box.tree.show_in_sight(row_box.id())
       }
     },
     at_start=false,

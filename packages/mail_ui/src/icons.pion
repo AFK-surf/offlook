@@ -19,6 +19,70 @@ pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind 
   }
 }
 
+///| Crisp inline colored vector provider mark (`12pt` default) for list rows, account dropdown,
+///| scope trigger subtitle, and reading-pane source row.
+///| - Gmail: official 4-color Google "G"
+///| - Outlook: official 4-square Microsoft mark
+///| - IMAP: crisp envelope glyph
+#render_thread
+pub fn provider_color_icon(
+  parent : view::View,
+  provider : mail_core::ProviderKind,
+  size~ : Double = 12.0,
+) -> Unit {
+  match provider {
+    .Gmail => {
+      let _ = ui::Canvas(
+        parent,
+        width=view::Live::Is(view::Edge::Pt(size)),
+        height=view::Live::Is(view::Edge::Pt(size)),
+        shrink=0.0,
+        clip=false,
+        draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+          draw_google_g(pen, w, h)
+        },
+      )
+    }
+    .Outlook => {
+      let _ = ui::Canvas(
+        parent,
+        width=view::Live::Is(view::Edge::Pt(size)),
+        height=view::Live::Is(view::Edge::Pt(size)),
+        shrink=0.0,
+        clip=false,
+        draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+          draw_microsoft_squares(pen, w, h)
+        },
+      )
+    }
+    .Imap => {
+      let _ = desktop_ui::Glyph(
+        parent,
+        name=invar_icons::mail(),
+        size=size,
+        ink=desktop_ui::Ink::Secondary,
+      )
+    }
+  }
+}
+
+///| Reactive inline colored vector provider mark.
+#render_thread
+pub fn provider_color_icon_by(
+  parent : view::View,
+  provider_by : () -> mail_core::ProviderKind,
+  size~ : Double = 12.0,
+) -> Unit {
+  parent.pick(
+    provider_by,
+    fn(at : view::View, p : mail_core::ProviderKind) -> Unit {
+      provider_color_icon(at, p, size~)
+    },
+    at_once=true,
+    contents=true,
+  )
+}
+
 ///| Draws the Offlook F1 layered-stack app mark onto `pen` within `(w, h)`.
 ///| Shared geometry with `scripts/generate-app-icon.py` so the in-app mark and macOS/Windows
 ///| app bundle icons come from the exact same visual source:

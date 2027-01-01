@@ -920,3 +920,122 @@ test "imap4rev1 skips oversized literal via discard_exact without stalling curso
   let _ = tcp_close(w, listener)
   unwrap_test_result(test_res)
 }
+
+fn serve_imap_batch_stub(
+  w : World,
+  listener : Int,
+  stop : AtomicInt,
+  cmds_ch : Channel[String],
+) -> Unit {
+  while stop.load() == 0 {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 {
+      break
+    }
+    if stop.load() != 0 {
+      let _ = tcp_close(w, fd)
+      break
+    }
+    let reader = StubLineReader::new(fd)
+    let _ = stub_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1] Offlook Batch Test IMAP\r\n")
+    while true {
+      let line = match reader.read_line(w) {
+        Some(l) => l
+        None => break
+      }
+      let trimmed = line.trim()
+      if trimmed == "" {
+        continue
+      }
+      let (tag, rest) = match strs::split_once(trimmed, " ") {
+        Some((t, r)) => (t, r.trim())
+        None => break
+      }
+      let upper = strs::to_ascii_upper(rest)
+      let _ = cmds_ch.send(rest)
+      if upper.starts_with("LOGIN ") {
+        let _ = stub_write_all(w, fd, tag + " OK [CAPABILITY IMAP4rev1] LOGIN ok\r\n")
+      } else if upper.starts_with("SELECT ") {
+        let _ = stub_write_all(w, fd, "* 5 EXISTS\r\n* OK [UIDVALIDITY 777] ok\r\n" + tag + " OK SELECT ok\r\n")
+      } else if upper.starts_with("UID STORE ") {
+        let _ = stub_write_all(w, fd, tag + " OK UID STORE ok\r\n")
+      } else if upper == "LOGOUT" {
+        let _ = stub_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT ok\r\n")
+        break
+      } else {
+        let _ = stub_write_all(w, fd, tag + " BAD unknown\r\n")
+      }
+    }
+    let _ = tcp_close(w, fd)
+  }
+  cmds_ch.close()
+}
+
+test "imap mark_read_batch coalesces UID ranges and issues UID STORE" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect_test(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let cmds_ch : Channel[String] = Channel::new(32)
+  let mut test_res : Result[Unit, String] = Ok(())
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      serve_imap_batch_stub(w, listener, stop, cmds_ch)
+    })
+
+    let tls = TlsOptions::from_world(w)
+    let endpoints = ServerEndpoints::{
+      imap_host: "127.0.0.1",
+      imap_port: port,
+      imap_tls: TlsMode::Plain,
+      smtp_host: "127.0.0.1",
+      smtp_port: port,
+      smtp_tls: TlsMode::Plain,
+    }
+    let cfg = ImapSmtpConfig::new(
+      "acc-imap-batch",
+      "lin@example.net",
+      endpoints,
+      ImapSmtpAuth::Password("lin@example.net", "pw"),
+      tls,
+    )
+    let provider = MailProvider::ImapSmtp(ImapSmtpProvider::new(cfg))
+
+    test_res = (fn() -> Result[Unit, String] {
+      // Local non-IMAP IDs (e.g. sent-draft-1) are filtered out cleanly without failing the batch!
+      match provider.mark_read_batch(["sent-draft-1", "imap:777:12", "imap:777:10", "imap:777:15", "imap:777:11", "imap:777:11"], true) {
+        Ok(_) => ()
+        Err(e) => return Err("imap mark_read_batch(true) failed: " + e.to_string())
+      }
+      match provider.mark_read_batch(["imap:777:10", "imap:777:15"], false) {
+        Ok(_) => ()
+        Err(e) => return Err("imap mark_read_batch(false) failed: " + e.to_string())
+      }
+      // Mixed UIDVALIDITY: valid UV=777 executes while stale UV=888 is reported as permanent failure
+      let mixed_out = provider.mark_read_batch_detailed(["imap:777:10", "imap:888:11"], true)
+      check_eq_int(mixed_out.permanent_failed.length(), 1, "stale UV=888 reported as permanent failure")?
+      check_eq_str(mixed_out.permanent_failed[0].0, "imap:888:11", "stale UV id")?
+      check_eq_int(mixed_out.transient_failed_ids.length(), 0, "no transient failures")?
+      Ok(())
+    })()
+
+    stub_stop_listener(w, port, stop)
+  })
+  let _ = tcp_close(w, listener)
+  unwrap_test_result(test_res)
+
+  let cmds = drain_channel(cmds_ch)
+  let mut saw_add_seen = false
+  let mut saw_rem_seen = false
+  for c in cmds {
+    if c == "UID STORE 10:12,15 +FLAGS.SILENT (\\Seen)" {
+      saw_add_seen = true
+    }
+    if c == "UID STORE 10,15 -FLAGS.SILENT (\\Seen)" {
+      saw_rem_seen = true
+    }
+  }
+  expect_test(saw_add_seen, "expected coalesced UID STORE 10:12,15 +FLAGS.SILENT (\\Seen)")
+  expect_test(saw_rem_seen, "expected UID STORE 10,15 -FLAGS.SILENT (\\Seen)")
+}
