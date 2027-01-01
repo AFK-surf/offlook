@@ -531,9 +531,7 @@ pub fn main(world : World) -> Int {
 
     // 60-second background incremental sync timer (coalesced with manual sync).
     schedule_repeating(root, 60000.0, fn() -> Unit {
-      if tray_rt.has_initial_snapshot.v && !state.snapshot.untracked().accounts.is_empty() {
-        let _ = request_coalesced_sync(tray_rt, send_sync)
-      }
+      let _ = request_coalesced_sync(tray_rt, send_sync)
     })
 
     let body_slot = offlook_html_body_slot(

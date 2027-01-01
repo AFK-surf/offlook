@@ -182,16 +182,12 @@ fn close_transient_overlays(state : mail_ui::MailUiState) -> Unit {
   }
 }
 
-fn open_compose_or_add_account(state : mail_ui::MailUiState) -> Unit {
-  if state.has_modal_open() {
+fn open_compose_if_ready(state : mail_ui::MailUiState) -> Unit {
+  if state.has_modal_open() || state.snapshot.untracked().accounts.is_empty() {
     return
   }
   close_transient_overlays(state)
-  if state.snapshot.untracked().accounts.length() > 0 {
-    state.open_compose()
-  } else {
-    state.open_add_account()
-  }
+  state.open_compose()
 }
 
 ///| Coalesces manual and periodic sync requests so slow networks never pile up in the worker queue.
@@ -219,7 +215,7 @@ pub fn on_tray_snapshot_updated(state : mail_ui::MailUiState, rt : TrayMenuRunti
   }
   if rt.pending_compose.v {
     rt.pending_compose.v = false
-    open_compose_or_add_account(state)
+    open_compose_if_ready(state)
   }
 }
 
@@ -241,7 +237,7 @@ pub fn dispatch_tray_menu_action(
         rt.pending_compose.v = true
         return true
       }
-      open_compose_or_add_account(state)
+      open_compose_if_ready(state)
       true
     }
     "tray.sync" => {
@@ -250,10 +246,6 @@ pub fn dispatch_tray_menu_action(
       }
       if state.snapshot.untracked().accounts.is_empty() {
         (host.show_window)()
-        if !state.has_modal_open() {
-          close_transient_overlays(state)
-          state.open_add_account()
-        }
         return true
       }
       let _ = request_coalesced_sync(rt, host.send_sync)
@@ -272,14 +264,9 @@ pub fn dispatch_tray_menu_action(
 }
 
 ///| Matches macOS menu bar shortcuts (`⌘N` -> `tray.compose`, `⇧⌘R` -> `tray.sync`).
-///| Requires exact modifiers (no extra Ctrl/Alt/Shift), ignores auto-repeat, and is inactive off macOS.
-pub fn macos_menu_shortcut_action(
-  is_mac : Bool,
-  code : Int,
-  mods : Int,
-  is_repeat : Bool,
-) -> Option[String] {
-  if !is_mac || is_repeat {
+///| Requires exact modifiers (no extra Ctrl/Alt/Shift) and is inactive off macOS.
+pub fn macos_menu_shortcut_action(is_mac : Bool, code : Int, mods : Int) -> Option[String] {
+  if !is_mac {
     return None
   }
   if mods == ui::mod_cmd && code == ui::key_of_char('n') {
@@ -292,6 +279,7 @@ pub fn macos_menu_shortcut_action(
 }
 
 ///| Window-level macOS shortcut handler sharing `dispatch_tray_menu_action` and modal guards.
+///| Consumes matched shortcuts on auto-repeat (`true`) without re-dispatching so WebKit/`NSMenu` never duplicate them.
 pub fn handle_macos_window_key(
   is_mac : Bool,
   code : Int,
@@ -302,8 +290,13 @@ pub fn handle_macos_window_key(
   rt : TrayMenuRuntime,
   host : TrayMenuHost,
 ) -> Bool {
-  match macos_menu_shortcut_action(is_mac, code, mods, is_repeat) {
-    Some(action) => dispatch_tray_menu_action(action, has_updater, state, rt, host)
+  match macos_menu_shortcut_action(is_mac, code, mods) {
+    Some(action) =>
+    if is_repeat {
+      true
+    } else {
+      dispatch_tray_menu_action(action, has_updater, state, rt, host)
+    }
     None => false
   }
 }

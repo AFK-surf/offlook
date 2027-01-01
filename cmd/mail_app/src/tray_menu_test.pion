@@ -262,17 +262,39 @@ test "tray.compose preserves active Forward/Reply drafts, OAuth/IMAP add flow, a
   assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state, rt, host) == 1)
   assert(state.compose_body_field.text() == "Keep new mail text")
 
-  // 4. Zero-account state with in-flight OAuth/IMAP form: tray.compose must not wipe form or bump attempt seq.
+  // 4. Zero-account embedded onboarding (add_dialog == false): tray.compose & tray.sync only show_window
+  //    and never open add_dialog, wipe IMAP fields, or bump add_attempt_seq across ImapForm / OAuthWaiting / Connecting.
   let empty_state = make_test_state(mail_core::MailboxSnapshot::empty())
   let empty_rt = TrayMenuRuntime::new()
   empty_rt.has_initial_snapshot.v = true
-  empty_state.open_add_account()
-  empty_state.start_oauth(.Google)
-  let seq_before = empty_state.add_attempt_seq.v
+  empty_state.add_step.set(.ImapForm)
+  empty_state.imap_email_field.set("lin@example.com")
+  empty_state.imap_pass_field.set("app-secret")
+  let seq_imap = empty_state.add_attempt_seq.v
+  let shown_before_imap = shown.v
   assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
-  assert(empty_state.add_dialog.is_open())
-  assert(empty_state.add_attempt_seq.v == seq_before)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(shown.v == shown_before_imap + 2)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::ImapForm)
+  assert(empty_state.imap_email_field.text() == "lin@example.com")
+  assert(empty_state.imap_pass_field.text() == "app-secret")
+  assert(empty_state.add_attempt_seq.v == seq_imap)
+
+  empty_state.start_oauth(.Google)
+  let seq_oauth = empty_state.add_attempt_seq.v
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_attempt_seq.v == seq_oauth)
   assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::OAuthWaiting(.Google))
+
+  empty_state.set_add_account_step(.Connecting("lin@example.com"), attempt_seq=seq_oauth)
+  assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
+  assert(!empty_state.add_dialog.is_open())
+  assert(empty_state.add_attempt_seq.v == seq_oauth)
+  assert(empty_state.add_step.untracked() == mail_ui::AddAccountStep::Connecting("lin@example.com"))
 }
 
 test "tray.compose defers before initial snapshot and resolves once snapshot arrives for both 1+ and 0 accounts" {
@@ -296,15 +318,23 @@ test "tray.compose defers before initial snapshot and resolves once snapshot arr
   assert(rt_a.has_initial_snapshot.v && !rt_a.pending_compose.v)
   assert(state_a.compose_dialog.is_open() && !state_a.add_dialog.is_open())
 
-  // Case B: cold start with 0 accounts in DB (empty snapshot arrives after tray.compose).
+  // Case B: cold start with 0 accounts in DB (empty snapshot arrives after tray.compose):
+  // embedded onboarding is already visible in main window, so add_dialog stays false and state is untouched.
   let state_b = make_test_state(mail_core::MailboxSnapshot::empty())
   let rt_b = TrayMenuRuntime::new()
+  state_b.add_step.set(.ImapForm)
+  state_b.imap_email_field.set("lin@example.com")
+  let seq_b = state_b.add_attempt_seq.v
   assert(handle_system_message("{\"menu\":\"tray.compose\",\"wid\":0}", true, state_b, rt_b, host) == 1)
+  assert(shown.v == 2)
   assert(rt_b.pending_compose.v)
   state_b.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::empty()))
   on_tray_snapshot_updated(state_b, rt_b)
   assert(rt_b.has_initial_snapshot.v && !rt_b.pending_compose.v)
-  assert(state_b.add_dialog.is_open() && !state_b.compose_dialog.is_open())
+  assert(!state_b.add_dialog.is_open() && !state_b.compose_dialog.is_open())
+  assert(state_b.add_step.untracked() == mail_ui::AddAccountStep::ImapForm)
+  assert(state_b.imap_email_field.text() == "lin@example.com")
+  assert(state_b.add_attempt_seq.v == seq_b)
 }
 
 test "tray.sync guides zero-account users, coalesces in-flight syncs, and releases on finish or send failure" {
@@ -327,10 +357,10 @@ test "tray.sync guides zero-account users, coalesces in-flight syncs, and releas
   assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
   assert(sync_calls.v == 0 && !empty_state.add_dialog.is_open())
 
-  // After initial snapshot with 0 accounts: opens Add Account guidance.
+  // After initial snapshot with 0 accounts: shows main window (embedded onboarding) without opening add_dialog.
   on_tray_snapshot_updated(empty_state, empty_rt)
   assert(handle_system_message("{\"menu\":\"tray.sync\",\"wid\":0}", true, empty_state, empty_rt, host) == 1)
-  assert(shown.v == 1 && empty_state.add_dialog.is_open() && sync_calls.v == 0)
+  assert(shown.v == 1 && !empty_state.add_dialog.is_open() && sync_calls.v == 0)
 
   // With accounts: rapid clicks + periodic ticks coalesce until on_sync_finished releases.
   let state = make_test_state(sample_account_snapshot())
@@ -362,36 +392,33 @@ test "tray.sync guides zero-account users, coalesces in-flight syncs, and releas
   assert(handle_system_message("not-json", true, state, rt, host) == 0)
 }
 
-test "macOS window shortcut matcher enforces exact modifiers, ignores repeat/non-macOS, and shares modal guards" {
+test "macOS window shortcut matcher enforces exact modifiers, consumes repeat without dispatch, and shares modal guards" {
   let key_n = ui::key_of_char('n')
   let key_r = ui::key_of_char('r')
 
-  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd, false) == Some("tray.compose"))
-  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key, false) == Some("tray.sync"))
-
-  // Auto-repeat ignored.
-  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd, true) is None)
-  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key, true) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd) == Some("tray.compose"))
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key) == Some("tray.sync"))
 
   // Extra/wrong modifiers never match.
-  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_ctrl, false) is None)
-  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_alt, false) is None)
-  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_shift_key, false) is None)
-  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd, false) is None)
-  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_alt, false) is None)
-  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_ctrl, false) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_ctrl) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_alt) is None)
+  assert(macos_menu_shortcut_action(true, key_n, ui::mod_cmd | ui::mod_shift_key) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_alt) is None)
+  assert(macos_menu_shortcut_action(true, key_r, ui::mod_cmd | ui::mod_shift_key | ui::mod_ctrl) is None)
 
   // Non-macOS never matches or consumes.
-  assert(macos_menu_shortcut_action(false, key_n, ui::mod_cmd, false) is None)
-  assert(macos_menu_shortcut_action(false, key_r, ui::mod_cmd | ui::mod_shift_key, false) is None)
+  assert(macos_menu_shortcut_action(false, key_n, ui::mod_cmd) is None)
+  assert(macos_menu_shortcut_action(false, key_r, ui::mod_cmd | ui::mod_shift_key) is None)
 
-  // Integration with real MailUiState: ⌘N opens compose, then preserves draft when pressed again.
+  // Integration with real MailUiState: auto-repeat consumes (returns true) with 0 dispatches.
   let state = make_test_state(sample_account_snapshot())
   let rt = TrayMenuRuntime::new()
   rt.has_initial_snapshot.v = true
+  let shown = signals::ref_new(0)
   let sync_calls = signals::ref_new(0)
   let host = TrayMenuHost::{
-    show_window: fn() { () },
+    show_window: fn() { shown.v = shown.v + 1 },
     send_sync: fn() {
       sync_calls.v = sync_calls.v + 1
       true
@@ -402,8 +429,15 @@ test "macOS window shortcut matcher enforces exact modifiers, ignores repeat/non
   assert(!handle_macos_window_key(false, key_n, ui::mod_cmd, false, true, state, rt, host))
   assert(!state.compose_dialog.is_open())
 
+  // Matched auto-repeat consumes key (true) without opening compose or triggering sync.
+  assert(handle_macos_window_key(true, key_n, ui::mod_cmd, true, true, state, rt, host))
+  assert(!state.compose_dialog.is_open() && shown.v == 0)
+  assert(handle_macos_window_key(true, key_r, ui::mod_cmd | ui::mod_shift_key, true, true, state, rt, host))
+  assert(sync_calls.v == 0)
+
+  // Initial press dispatches and preserves active compose draft on repeat presses.
   assert(handle_macos_window_key(true, key_n, ui::mod_cmd, false, true, state, rt, host))
-  assert(state.compose_dialog.is_open())
+  assert(state.compose_dialog.is_open() && shown.v == 1)
   state.compose_body_field.set("Draft in progress")
   assert(handle_macos_window_key(true, key_n, ui::mod_cmd, false, true, state, rt, host))
   assert(state.compose_body_field.text() == "Draft in progress")
