@@ -20,7 +20,7 @@ The job creates a draft for the build commit and uploads the following assets in
 1. `Offlook-<version>-macos-arm64.zip`, `Offlook-<version>-windows-x64-build<NN>.zip` and `SHA256SUMS.txt`. The Windows host reads the trial build number from the ZIP name.
 2. `latest-macos-arm64.json` and `latest-windows-x64.json`. Each signed manifest names the ZIP beside it.
 
-One final edit publishes the draft as latest. If an upload fails, inspect and discard the incomplete draft before retrying. Never publish it manually or replace a published asset.
+One final edit publishes the draft as latest. On failure the job attempts to remove the unpublished draft and keeps the Git tag. A remaining same-tag draft blocks retries until reviewed and discarded. Never publish it manually or replace a published asset.
 
 ## Rehearsals
 

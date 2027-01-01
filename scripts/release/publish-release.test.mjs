@@ -66,7 +66,7 @@ test('production defaults to GitHub Releases and rejects rehearsal URLs',t=>{
 test('published versions, mismatched tags and non-increasing builds block the entire draft',async t=>{
   const {dir,env} = fixture(t)
   const current = 'releases/tags/v0.2.0'
-  const objects = {[current]:{id:1}}
+  const objects = {[current]:{id:1},'releases?per_page=100':[]}
   const client = {gh:assert.fail,get:path=>objects[path] ?? null}
   const attempt = () => publish(env,dir,false,client)
   await assert.rejects(attempt(),/already exists/)
@@ -85,24 +85,37 @@ test('published versions, mismatched tags and non-increasing builds block the en
   await assert.rejects(attempt(),/increase for latest-windows/)
 })
 
+test('a same-tag draft blocks creation even when the by-tag endpoint returns 404',async t=>{
+  const {dir,env} = fixture(t)
+  const draft = {tag_name:'v0.2.0',draft:true}
+  for (const first of [[draft],Array(100).fill({tag_name:'v0.1.0'})]) {
+    const pages = {'releases?per_page=100':first,'releases?per_page=100&page=2':[draft]}
+    const client = {get:path=>pages[path] ?? null,gh:assert.fail}
+    await assert.rejects(publish(env,dir,false,client),/Release or draft already exists: v0\.2\.0/)
+  }
+})
+
 test('only a complete draft becomes latest, including on the first release',async t=>{
   const {dir,env} = fixture(t)
-  const client = {get:()=>null}
+  const tag = 'v0.2.0'
+  const client = {}
   const run = () => publish(env,dir,false,client)
-  for (const stop of [1,2,3,0]) {
+  for (const stop of [1,2,3,4,0]) {
     const calls = []
+    client.get = path=>path==='releases?per_page=100' ? (calls.length ? [{tag_name:tag,draft:true}] : []) : null
     client.gh = (...args) => {
       calls.push(args)
       if (calls.length===stop) throw Error('interrupted')
     }
     if (stop) {
       await assert.rejects(run(),/interrupted/)
-      assert.ok(!calls.some(([cmd])=>cmd==='edit'))
+      assert.equal(calls.filter(([cmd])=>cmd==='edit').length,stop===4?1:0)
+      if (stop===1) assert.equal(calls.length,1)
+      else assert.deepEqual(calls.at(-1),['delete',tag,'--yes'])
       continue
     }
     const summary = await run()
     const files = names=>names.map(name=>join(dir,'release',name))
-    const tag = 'v0.2.0'
     assert.equal(calls.length,4)
     assert.equal(calls[0][0],'create')
     assert.ok(calls[0].includes('--draft') && calls[0].includes(env.GITHUB_SHA))
@@ -116,6 +129,20 @@ test('only a complete draft becomes latest, including on the first release',asyn
       assert.equal(readFileSync(join(dir,'release',feed.file)).length,feed.size)
     }
   }
+})
+
+test('a lost publish response never deletes a release that is already live',async t=>{
+  const {dir,env} = fixture(t)
+  let published = false
+  const client = {
+    get:path=>path==='releases?per_page=100' ? (published ? [{tag_name:'v0.2.0',draft:false}] : []) : null,
+    gh:cmd=>{
+      if (cmd==='delete') published = false
+      if (cmd==='edit') { published = true; throw Error('lost response') }
+    }
+  }
+  await assert.rejects(publish(env,dir,false,client),/lost response/)
+  assert.ok(published)
 })
 
 test('manual rehearsals work without production keys, publishing never falls back', async t => {

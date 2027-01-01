@@ -93,9 +93,20 @@ function github(env) {
   }
 }
 
+// The by-tag endpoint omits unpublished drafts. Older drafts may be past page one.
+async function listedRelease(client,tag) {
+  for (let page=1; ; page++) {
+    const releases = await client.get('releases?per_page=100'+(page===1?'':'&page='+page))
+    const match = releases.find(r=>r.tag_name===tag)
+    if (match || releases.length<100) return match
+  }
+}
+
 async function publishDraft(client,info,out,archives,feeds) {
   const tag = 'v'+info.version
-  if (await client.get('releases/tags/'+tag)) throw Error('Release already exists: '+tag)
+  if (await client.get('releases/tags/'+tag) || await listedRelease(client,tag)) {
+    throw Error('Release or draft already exists: '+tag)
+  }
   const ref = await client.get('git/ref/tags/'+tag)
   if (ref && (await client.get('commits/'+tag))?.sha !== info.buildSha) throw Error('Tag points to another commit')
   const latest = await client.get('releases/latest')
@@ -111,9 +122,19 @@ async function publishDraft(client,info,out,archives,feeds) {
   }
   const files = names => names.map(name=>join(out,name))
   client.gh('create',tag,'--draft','--target',info.buildSha,'--title','Offlook '+info.version,'--notes','Signed desktop builds for macOS arm64 and Windows x64.')
-  client.gh('upload',tag,...files([...archives,'SHA256SUMS.txt']))
-  client.gh('upload',tag,...files(feeds))
-  client.gh('edit',tag,'--draft=false','--latest')
+  try {
+    client.gh('upload',tag,...files([...archives,'SHA256SUMS.txt']))
+    client.gh('upload',tag,...files(feeds))
+    client.gh('edit',tag,'--draft=false','--latest')
+  } catch (err) {
+    // An edit can succeed on GitHub even when the response times out.
+    try {
+      if ((await listedRelease(client,tag))?.draft) client.gh('delete',tag,'--yes')
+    } catch {
+      console.warn('Could not clean up draft '+tag)
+    }
+    throw err
+  }
 }
 
 export async function publish(env, dir, dryRun, client) {
