@@ -1,0 +1,21 @@
+// Same native packages as Invar updater_cli. Expose just the commands the desktop hosts use.
+import "updater_cli"
+import "updater_sys"
+
+fn main(_world : World) -> Unit {
+  let args = updater_sys::argv()
+  let sub : Array[String] = []
+  for i in 2..<args.length() { sub.push(args[i]) }
+  let rc = if args.length() < 2 { 2 } else {
+    match args[1] {
+      "--version" => { updater_sys::write_stdout(updater_cli::version_line() + "\n"); 0 }
+      "apply-mac" => updater_cli::cmd_apply_mac(sub)
+      "apply-win" => updater_cli::cmd_apply_win(sub)
+      "recover" => updater_cli::cmd_recover(sub)
+      "commit-health" => updater_cli::cmd_commit_health(sub)
+      "verify-manifest" => updater_cli::cmd_verify_manifest(sub)
+      _ => 2
+    }
+  }
+  if rc != 0 { updater_sys::exit_process(rc) }
+}

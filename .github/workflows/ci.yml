@@ -40,6 +40,13 @@ jobs:
         timeout-minutes: 1
         run: python3 offlook/scripts/check-hygiene.py
 
+      - name: Check release scripts
+        timeout-minutes: 1
+        working-directory: offlook
+        run: |
+          node --test scripts/release/*.test.mjs
+          bash -n scripts/release/sign-mac.sh
+
       - name: Fetch prebuilt Pion toolchain
         id: pion
         timeout-minutes: 2

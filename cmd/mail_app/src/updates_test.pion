@@ -1,0 +1,125 @@
+import "hostapi"
+import "mail_core"
+import "mail_ui"
+import "signals"
+import "ui"
+import "view"
+import "json"
+import "proc"
+import "updater"
+
+test "Node desktop manifests verify with Invar and malformed or unpinned builds stay offline"(w:World) {
+  let out = match proc::output(w,["node","scripts/release/interop.mjs"],proc::spawn_options(),proc::output_options()) {
+    Ok(v) => v
+    Err(_) => panic("cannot start Node")
+  }
+  assert(out.status.success(),out.stderr.to_string())
+  let doc = match json::parse(out.stdout.to_string()) { Ok(v)=>v; Err(_)=>panic("bad fixture") }
+  let key = j_str(doc,"key")
+  let config = fn(base:String,active:String,next:String) {
+    "{\"build\":200,\"channel\":\"stable\",\"feedBase\":\"\{base}\",\"updateKeys\":{\"active\":\"\{active}\",\"next\":\"\{next}\"}}"
+  }
+  let base = "https://github.com/AFK-surf/offlook/releases/latest/download"
+  for platform in ["macos-arm64","windows-x64"] {
+    let meta = config(base+"/",key,"")
+    let cfg = match update_config(meta,platform,200) { Some(v)=>v; None=>panic("config") }
+    assert(cfg.feed_url == base+"/latest-"+platform+".json")
+    assert(update_config(meta,platform,0) is None)
+    assert(update_config(meta,platform,201) is None)
+    for raw in ["{}",config("",key,""),config(base,"",key),config(base,"invalid",key),config(base,key,"invalid")] {
+      assert(update_config(raw,platform,200) is None)
+    }
+    let feed = j_str(doc,platform)
+    let verified = match updater::verify_release_feed(feed,[key],expected_kind="desktop",expected_channel="stable") {
+      Ok(v)=>v
+      Err(e)=>panic(e)
+    }
+    assert(verified.feed.version_code == 300)
+    assert(verified.feed.file.starts_with("Offlook-0.3.0-"+platform))
+    if platform == "windows-x64" { assert(verified.feed.file.ends_with("-build300.zip")) }
+    assert(updater::verify_release_feed(feed,[]) is Err(_))
+    assert(updater::verify_release_feed(j_str(doc,platform+"-changed"),[key]) is Err(_))
+    match updater::answer_update_command(.Check(cfg),fn(_){ Ok(feed) }) {
+      .Checked(Ok(Some(offer))) => {
+        assert(offer.build == 300)
+        test_update_actions(cfg,offer)
+      }
+      _ => panic("not offered")
+    }
+  }
+}
+
+test "packaged names preserve the directory and match Windows case insensitively" {
+  for name in ["offlook.exe","Offlook.exe","OFFLOOK.EXE"] {
+    assert(update_metadata_path("C:\\App Dir\\"+name,"windows") == Some(("C:\\App Dir\\resources\\build.json","windows-x64")))
+  }
+  assert(update_metadata_path("C:\\otherOfflook.exe","windows") is None)
+  assert(update_metadata_path("Offlook.app/Contents/MacOS/OfflookDesktop","macos") == Some(("Offlook.app/Contents/Resources/build.json","macos-arm64")))
+}
+
+test "startup error and empty frame do not acknowledge a trial before the first local snapshot draws" {
+  let t = ui::Tester::tree(fn(root : view::View) { root.box(fn(_) { () }) |> ignore })
+  let ext = hostapi::host_ext()
+  let saved = ext.update_mark_ready
+  let count = signals::ref_new(0)
+  ext.update_mark_ready = fn() { count.v = count.v + 1 }
+  let marked = signals::ref_new(false)
+  mark_ready_after_snapshot(.ErrorRaised("open failed"),marked)
+  t.frame()
+  assert(count.v == 0)
+  let snap = mail_core::MailboxSnapshot::empty()
+  mark_ready_after_snapshot(.SnapshotUpdated(snap),marked)
+  assert(count.v == 0)
+  t.frame()
+  assert(count.v == 1)
+  mark_ready_after_snapshot(.SnapshotUpdated(snap),marked)
+  t.frame()
+  assert(count.v == 1)
+  ext.update_mark_ready = saved
+  t.dispose()
+}
+
+fn test_update_actions(cfg : updater::UpdateConfig, offer : updater::UpdateOffer) -> Unit {
+  let state = mail_ui::MailUiState::new(snapshot=signals::signal(mail_core::MailboxSnapshot::empty()),on_command=fn(_) { () })
+  let checks = signals::ref_new(0)
+  let worker : ui::Worker[updater::UpdateCommand,updater::UpdateEvent] = ui::Worker::inline(fn(_,emit) {
+    checks.v = checks.v + 1
+    if checks.v == 1 { emit(.Checked(Ok(Some(offer)))) }
+    else if checks.v == 2 { emit(.Checked(Ok(None))) }
+    else { emit(.Checked(Err("offline"))) }
+  })
+  let controller = updater::UpdateController::new(worker,cfg)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    bind_updates(root,state,controller)
+    root.box(fn(_) { () }) |> ignore
+  })
+  t.frame()
+  let act = match state.on_update.v { Some(f)=>f; None=>panic("missing update actions") }
+  assert(controller.check())
+  t.frame()
+  assert(state.update.untracked() is .Available(_))
+  t.tells_update("{\"phase\":\"downloading\"}")
+  act(.Download)
+  t.frame()
+  t.tells_update("{\"phase\":\"failed\",\"error\":\"offline\"}")
+  t.frame()
+  assert(state.notices.all().length() == 1)
+  state.notices.dismiss_all()
+  t.tells_update("{\"phase\":\"ready\"}")
+  t.frame()
+  act(.Restart)
+  t.tells_update("{\"phase\":\"failed\",\"error\":\"restart\"}")
+  t.frame()
+  assert(state.notices.all().length() == 1)
+  state.notices.dismiss_all()
+  act(.Check)
+  t.frame()
+  assert(state.notices.all().length() == 1)
+  state.notices.dismiss_all()
+  assert(controller.check())
+  t.frame()
+  assert(state.notices.all().is_empty())
+  t.frame(ms=8100.0)
+  assert(checks.v == 3)
+  t.dispose()
+}

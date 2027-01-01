@@ -79,7 +79,23 @@ pub struct PendingSendRecord {
 
 ///| Central reactive UI state for Offlook.
 ///| Speaks solely `mail_core::AppCommand` out and `mail_core::AppEvent` in (via `apply_event` or `ui::Worker`).
+#derive(Eq)
+pub enum UpdateBanner {
+  Hidden
+  Available(String)
+  Downloading(String)
+  Ready(String)
+}
+
+pub enum UpdateAction {
+  Check
+  Download
+  Restart
+}
+
 pub struct MailUiState {
+  pub update : signals::Signal[UpdateBanner]
+  pub on_update : signals::Ref[Option[(UpdateAction) -> Unit]]
   pub snapshot : signals::Signal[mail_core::MailboxSnapshot]
   pub theme_mode : signals::Signal[ThemeMode]
   pub worker : Option[ui::Worker[mail_core::AppCommand, mail_core::AppEvent]]
@@ -229,6 +245,8 @@ fn make_state_core(
   let default_acct = if snap0.accounts.length() > 0 { snap0.accounts[0].id } else { "" }
   MailUiState::{
     snapshot,
+    update: signals::signal(UpdateBanner::Hidden),
+    on_update: signals::ref_new(None),
     theme_mode,
     worker,
     on_command,

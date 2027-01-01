@@ -4,15 +4,15 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:base64-v0.1.3"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/base64"
 
 [[package]]
 name = "charset_sniff"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:charset_sniff-v0.1.2"
-rev = "0b87feadc004d098a56cd9682bb22ac28b1876e6"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/charset_sniff"
 
 [[package]]
@@ -32,7 +32,7 @@ subdir = "packages/color"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto-v0.8.15"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/crypto"
 
@@ -60,29 +60,29 @@ subdir = "packages/desktop_ui"
 [[package]]
 name = "dmath"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:dmath-v0.1.1"
-rev = "0b95a828c11f27b4aa6c4a826bf0c60f34662067"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/dmath"
 
 [[package]]
 name = "email"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:email-v0.1.9"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/email"
 
 [[package]]
 name = "encoding"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:encoding-v0.1.2"
-rev = "944191f30c2484dddc83ae485f1e29927b75690c"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/encoding"
 
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:flate-v0.1.18"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/flate"
 
 [[package]]
@@ -95,8 +95,8 @@ subdir = "packages/fs_ops"
 [[package]]
 name = "fts"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:fts-v0.2.1"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/fts"
 
 [[package]]
@@ -137,22 +137,22 @@ subdir = "packages/hostapi"
 [[package]]
 name = "html"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:html-v0.1.3"
-rev = "23dffbdb952c6be803c558fa4fd556b36f4680cf"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/html"
 
 [[package]]
 name = "http_client"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:http_client-v0.1.2"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/http_client"
 
 [[package]]
 name = "ical"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:ical-v0.1.2"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/ical"
 
 [[package]]
@@ -172,8 +172,8 @@ subdir = "packages/invar_icons"
 [[package]]
 name = "jpeg"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:jpeg-v0.1.2"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/jpeg"
 
 [[package]]
@@ -186,8 +186,8 @@ subdir = "packages/keyring"
 [[package]]
 name = "mime"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:mime-v0.3.3"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/mime"
 
 [[package]]
@@ -200,8 +200,8 @@ subdir = "packages/motion"
 [[package]]
 name = "ordered_collections"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:ordered_collections-v0.4.5"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/ordered_collections"
 
 [[package]]
@@ -221,8 +221,8 @@ subdir = "packages/player"
 [[package]]
 name = "png"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:png-v0.1.7"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/png"
 
 [[package]]
@@ -242,8 +242,8 @@ subdir = "packages/sqlite"
 [[package]]
 name = "strs"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:strs-v0.1.2"
-rev = "606ebf15e6a0d51823e2d4e1fc7d5d545583868e"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/strs"
 
 [[package]]
@@ -263,22 +263,22 @@ subdir = "packages/text"
 [[package]]
 name = "thumbhash"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:thumbhash-v0.1.1"
-rev = "944191f30c2484dddc83ae485f1e29927b75690c"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/thumbhash"
 
 [[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:time-v0.2.2"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/time"
 
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.16"
-rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/tls13"
 
 [[package]]
@@ -298,22 +298,36 @@ subdir = "packages/ui_context"
 [[package]]
 name = "unicode_props"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:unicode_props-v0.1.2"
-rev = "19cd11c5dd4a220ddf6c2c671f28d0cf1a01efa5"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/unicode_props"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:04d1d823c800a49b6dc95b742e73762a448621b4"
+rev = "04d1d823c800a49b6dc95b742e73762a448621b4"
+subdir = "packages/updater"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+subdir = "packages/updater"
 
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:url-v0.1.7"
-rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/url"
 
 [[package]]
 name = "utf16"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:utf16-v0.1.2"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/utf16"
 
 [[package]]
@@ -326,13 +340,13 @@ subdir = "packages/view"
 [[package]]
 name = "webp"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:webp-v0.2.6"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/webp"
 
 [[package]]
 name = "webpki_roots"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:webpki_roots-v0.1.0"
-rev = "2874ea885f598c96ae3162c4e026130906aa378b"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/webpki_roots"

@@ -10,11 +10,14 @@ PIONC="${PIONC:-pionc}"
 "$PIONC" build --release cmd/mail_app -o out/Release/Offlook
 echo "build-mac.sh: out/Release/Offlook"
 
-ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/cmd/mail_app/pion.toml" | head -n 1)
-ver="${ver:-0.1.0}"
 app="$root/out/build/Offlook.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+info="$app/Contents/Resources/build.json"
+node scripts/release/build-info.mjs "$info"
+ver=$(plutil -extract version raw "$info")
+build=$(plutil -extract build raw "$info")
+"$PIONC" build --release cmd/offlook_updater -o "$app/Contents/MacOS/offlook-updater"
 cp "$root/out/Release/Offlook" "$app/Contents/MacOS/OfflookDesktop"
 # The default macOS volume cannot distinguish Offlook from offlook.
 "$PIONC" build --release cmd/offlook_cli -o "$app/Contents/MacOS/offlook"
@@ -40,7 +43,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Offlook</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${ver}</string>
-  <key>CFBundleVersion</key><string>${ver}</string>
+  <key>CFBundleVersion</key><string>${build}</string>
+  <key>InvarUpdaterHelper</key><string>Contents/MacOS/offlook-updater</string>
   <key>LSMinimumSystemVersion</key><string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

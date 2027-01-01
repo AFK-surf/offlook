@@ -1,0 +1,303 @@
+name: Release Offlook
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Marketing version (X.Y.Z)
+        type: string
+        required: true
+      build_number:
+        description: Positive increasing build number
+        type: string
+        required: true
+      publish_release:
+        type: boolean
+        default: false
+      require_win_signing:
+        type: boolean
+        default: true
+      require_mac_signing:
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offlook-release
+  cancel-in-progress: false
+
+env:
+  PUBLISH: ${{ (inputs.publish_release || startsWith(github.ref, 'refs/tags/v')) && 'true' || 'false' }}
+  PION_SHA: 052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+  PION_TOOLCHAIN_SHA256: |
+    darwin-arm64 80b506848e255ee131fad8be7ceed3c39f9fd0089b9b0581883e34a5c25746d7
+    windows-x86_64 15007e654ea46331bd1eb0da465498ee9bda0978e5febea87db7e08b822568e6
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
+    environment: release
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      nonce: ${{ steps.plan.outputs.nonce }}
+    env:
+      OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
+      OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
+      OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require release tags to point into main history
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test scripts/release/*.test.mjs
+        timeout-minutes: 3
+      - id: plan
+        run: node scripts/release/prepare.mjs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+          OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          seconds=$(( $(date +%s) - JOB_START_EPOCH ))
+          if (( seconds > 60 )); then echo "::warning title=CI duration > 60s::Took ${seconds}s"; fi
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
+    environment: release
+    env:
+      OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
+      OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+      OFFLOOK_TEST_NONCE: ${{ needs.prepare.outputs.nonce }}
+      OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
+      OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
+      OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node scripts/release/configure-build.mjs
+      - uses: AFK-surf/pion/.github/actions/setup-pion@052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+        id: pion
+        timeout-minutes: 2
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_SHA }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+          self-test: version
+      - name: Require pinned compiler
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        shell: bash
+        run: exit 1
+      - name: Package and verify updater interoperability
+        timeout-minutes: 3
+        env:
+          PIONC: ${{ steps.pion.outputs.toolchain-dir }}/bin/pionc
+          PION_QBE: ${{ steps.pion.outputs.toolchain-dir }}/bin/qbe
+          PION_RT_LIB: ${{ steps.pion.outputs.toolchain-dir }}/lib/libpionrt.a
+        run: |
+          bash scripts/build-mac.sh
+          OFFLOOK_TEST_CLI="$PWD/out/build/Offlook.app/Contents/MacOS/offlook" "$PIONC" test cmd/mail_app
+      - name: Sign and notarize
+        env:
+          REQUIRED: ${{ inputs.require_mac_signing }}
+          MAC_DEVELOPER_P12_B64: ${{ secrets.MAC_DEVELOPER_P12_B64 }}
+          MAC_DEVELOPER_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_P12_PASSWORD }}
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
+          KEYCHAIN_PASSWORD_AFK: ${{ secrets.KEYCHAIN_PASSWORD_AFK }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+          MAC_SIGNING_SHA1: ${{ vars.MAC_SIGNING_SHA1 || secrets.MAC_SIGNING_SHA1 }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ "$PUBLISH" == true || "$REQUIRED" == true ]]; then
+            bash scripts/release/sign-mac.sh --require-signing --notarize
+          else
+            bash scripts/release/sign-mac.sh
+          fi
+          mv out/build/Offlook-mac.zip out/macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-macos-arm64
+          path: out/macos-arm64.zip
+          if-no-files-found: error
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          seconds=$(( $(date +%s) - JOB_START_EPOCH ))
+          if (( seconds > 60 )); then echo "::warning title=CI duration > 60s::Took ${seconds}s"; fi
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
+    environment: release
+    env:
+      OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
+      OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+      OFFLOOK_TEST_NONCE: ${{ needs.prepare.outputs.nonce }}
+      OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
+      OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
+      OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
+      SIGN_WIN: ${{ inputs.require_win_signing || inputs.publish_release || startsWith(github.ref, 'refs/tags/v') }}
+      OFFLOOK_WIN_SIGN_PUBLISHER: ${{ vars.OFFLOOK_WIN_SIGN_PUBLISHER || secrets.OFFLOOK_WIN_SIGN_PUBLISHER }}
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node scripts/release/configure-build.mjs
+      - uses: AFK-surf/pion/.github/actions/setup-pion@052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+        id: pion
+        timeout-minutes: 2
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_SHA }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+          self-test: version
+      - name: Require pinned compiler
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        shell: bash
+        run: exit 1
+      - name: Package Windows
+        timeout-minutes: 3
+        env:
+          PIONC: ${{ steps.pion.outputs.toolchain-dir }}\bin\pionc.exe
+          PION_QBE: ${{ steps.pion.outputs.toolchain-dir }}\bin\qbe.exe
+        run: ./scripts/build.ps1
+      - uses: actions/setup-java@v4
+        if: env.SIGN_WIN == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build pinned Jsign 8.0
+        if: env.SIGN_WIN == 'true'
+        shell: bash
+        env:
+          JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/jsign-src"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/ebourg/jsign.git "$JSIGN_REV"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$JSIGN_REV"
+          (cd "$src" && mvn -B -q -DskipTests -pl jsign -am package)
+          cp "$src"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign.jar"
+          java -jar "$RUNNER_TEMP/jsign.jar" --version
+      - name: Certum SimplySign
+        if: env.SIGN_WIN == 'true'
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          OFFLOOK_JSIGN_JAR: ${{ runner.temp }}\jsign.jar
+        run: node scripts/release/sign-win.mjs --require-signing out/Release
+      - name: Verify signed executables and archive final bytes
+        run: |
+          if ($env:SIGN_WIN -eq 'true') {
+            node scripts/release/sign-win.mjs --verify out/Release
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed" }
+          }
+          python scripts/release/zip-win.py out/Release out/windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-windows-x64
+          path: out/windows-x64.zip
+          if-no-files-found: error
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          seconds=$(( $(date +%s) - JOB_START_EPOCH ))
+          if (( seconds > 60 )); then echo "::warning title=CI duration > 60s::Took ${seconds}s"; fi
+
+  publish:
+    permissions:
+      contents: write
+    needs: [prepare, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
+    environment: release
+    env:
+      OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
+      OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
+      OFFLOOK_TEST_NONCE: ${{ needs.prepare.outputs.nonce }}
+      OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
+      OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
+      OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-*
+          merge-multiple: true
+          path: out/archives
+      - name: Verify both archives and publish the complete draft
+        env:
+          GH_TOKEN: ${{ env.PUBLISH == 'true' && github.token || '' }}
+          OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            node scripts/release/publish-release.mjs --publish
+          else
+            node scripts/release/publish-release.mjs --dry-run
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-manifests
+          path: |
+            out/archives/*/*.json
+            out/archives/*/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          seconds=$(( $(date +%s) - JOB_START_EPOCH ))
+          if (( seconds > 60 )); then echo "::warning title=CI duration > 60s::Took ${seconds}s"; fi

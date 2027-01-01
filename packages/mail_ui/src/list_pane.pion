@@ -114,6 +114,10 @@ fn scope_menu_entries(state : MailUiState) -> Array[desktop_ui::MenuEntry] {
       ],
     ),
   )
+  match state.on_update.v {
+    Some(send) => entries.push(desktop_ui::MenuEntry::item("检查更新", on_press=fn() { send(.Check) }))
+    None => ()
+  }
   entries
 }
 
@@ -300,6 +304,7 @@ pub fn list_pane(parent : view::View, state : MailUiState) -> Unit {
         at_start=false,
       )
 
+      update_banner(panel, state)
       agent_banner(panel, state)
 
       // Quiet unread hint bar between search input and list (0 height when unread_in_view == 0)
@@ -771,4 +776,39 @@ fn thread_row(
     },
     at_start=false,
   )
+}
+
+#render_thread
+fn update_banner(panel : view::View, state : MailUiState) -> Unit {
+  panel.pick(fn() { state.update.get() }, fn(slot : view::View, banner : UpdateBanner) {
+    let title = match banner {
+      .Hidden => return
+      .Available(v) => "新版本 v\{v}"
+      .Downloading(v) => "正在下载 v\{v}…"
+      .Ready(v) => "v\{v} 已就绪"
+    }
+    let _ = slot.box(fn(bar : view::View) {
+      let _ = bar.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((desktop_tokens::sp_16,0.0,desktop_tokens::sp_10,desktop_tokens::sp_4)))
+      .gap(desktop_tokens::sp_4)
+      let _ = desktop_ui::Label(bar, text=fn(){ title }, style=desktop_tokens::TextStyle::Footnote,
+        ink=desktop_ui::Ink::Secondary, lines=desktop_ui::Lines::One)
+      let _ = bar.box(fn(space : view::View) { let _ = space.grow(view::Live::Is(1.0)) })
+      if banner is .Downloading(_) { return }
+      let ready = banner is .Ready(_)
+      let _ = desktop_ui::Button(bar, label=fn(){ if ready { "重启更新" } else { "下载" } },
+        kind=desktop_ui::ButtonKind::Ghost, size=desktop_ui::ButtonSize::Xs,
+        on_press=fn(){
+          match state.on_update.v {
+            Some(send) => send(if ready { UpdateAction::Restart } else { UpdateAction::Download })
+            None => ()
+          }
+      })
+      if !ready {
+        let _ = desktop_ui::Button(bar, label=fn(){ "稍后" }, kind=desktop_ui::ButtonKind::Ghost,
+          size=desktop_ui::ButtonSize::Xs, on_press=fn(){ state.update.set(.Hidden) })
+      }
+    })
+  }, at_once=true, contents=true)
 }

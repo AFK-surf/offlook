@@ -1503,3 +1503,36 @@ test "R5 P2-2: Demo reply send timer firing at 5s never prematurely kills a newe
   }
   t.dispose()
 }
+
+test "update banner is quiet, dismissible and actionable" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  state.on_update.v = Some(fn(action) {
+    match action {
+      .Check => state.update.set(.Available("0.3.0"))
+      .Download => state.update.set(.Downloading("0.3.0"))
+      .Restart => state.update.set(.Hidden)
+    }
+  })
+  let t = ui::Tester::tree(fn(root){ MailAppView(root, state) },w=1440.0,h=900.0,words_over_held=false)
+  step_frames(t)
+  assert_not_contains_text(t,"新版本")
+  state.update.set(.Available("0.3.0"))
+  step_frames(t)
+  assert_contains_text(t,"新版本 v0.3.0")
+  desktop_audit::assert_desktop_native(t,label="available")
+  t.tap_text("稍后")
+  step_frames(t)
+  assert_not_contains_text(t,"新版本")
+  state.update.set(.Available("0.3.0"))
+  step_frames(t)
+  t.tap_text("下载")
+  step_frames(t)
+  assert_contains_text(t,"正在下载 v0.3.0")
+  state.update.set(.Ready("0.3.0"))
+  step_frames(t)
+  assert_contains_text(t,"v0.3.0 已就绪")
+  desktop_audit::assert_desktop_native(t,label="ready")
+  t.tap_text("重启更新")
+  step_frames(t)
+  assert_not_contains_text(t,"已就绪")
+}

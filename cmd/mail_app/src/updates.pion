@@ -1,0 +1,110 @@
+import "base64"
+import "fs_ops"
+import "hostapi"
+import "json"
+import "mail_ui"
+import "os"
+import "signals"
+import "strs"
+import "thread"
+import "ui"
+import "updater"
+import "view"
+
+fn update_key(key : String) -> Bool {
+  if key.length() != 44 { return false }
+  match base64::decode(key) {
+    Ok(bytes) => bytes.length() == 32 && base64::encode(bytes) == key && key != base64::encode(Bytes::new(32))
+    Err(_) => false
+  }
+}
+
+fn update_config(raw : String, platform : String, installed : Int) -> Option[updater::UpdateConfig] {
+  let doc = match json::parse(raw) { Ok(v) => v; Err(_) => return None }
+  let keys = match json::obj_get(doc,"updateKeys") { Some(v) => v; None => return None }
+  let base = strs::trim_suffix(j_str(doc,"feedBase"),"/")
+  let active = j_str(keys,"active")
+  let next = match json::obj_get(keys,"next") {
+    None => ""
+    Some(.JStr(s)) => s
+    _ => return None
+  }
+  if installed <= 0 || j_i64(doc,"build") != installed.to_int64() || j_str(doc,"channel") != "stable" ||
+  !base.starts_with("https://") || base.length() <= 8 || !update_key(active) || (next != "" && !update_key(next)) {
+    return None
+  }
+  let pinned = [active]
+  if next != "" && next != active { pinned.push(next) }
+  Some(updater::UpdateConfig::{
+    feed_url: base+"/latest-"+platform+".json", current_build: installed,
+    pinned_pubkeys: pinned.to_imm(), kind: "desktop", channel:"stable", current_os:""
+  })
+}
+
+fn update_metadata_path(exe : String, system : String) -> Option[(String, String)] {
+  let dir = executable_dir(exe)
+  match system {
+    "macos" if exe.ends_with(".app/Contents/MacOS/OfflookDesktop") =>
+    Some((strs::trim_suffix(dir,"MacOS/")+"Resources/build.json","macos-arm64"))
+    "windows" if strs::to_ascii_lower(exe.slice(dir.length(),exe.length())) == "offlook.exe" =>
+    Some((dir+"resources\\build.json","windows-x64"))
+    _ => None
+  }
+}
+
+// Before ui::run, only for a packaged executable with a matching native build number.
+fn installed_updates(exe : String) -> Option[updater::UpdateConfig] {
+  let build = hostapi::app_version()
+  if build <= 0 { return None }
+  let (file,platform) = match update_metadata_path(exe, os::os_name()) {
+    Some(path) => path
+    None => return None
+  }
+  match fs_ops::read_file(file,max_bytes=16384L) {
+    Ok(bytes) => update_config(bytes.as_view().to_string(),platform,build)
+    Err(_) => None
+  }
+}
+
+fn start_updates(world : World, cfg : updater::UpdateConfig, root : view::View, state : mail_ui::MailUiState) -> Unit {
+  let (worker,ctx) : (ui::Worker[updater::UpdateCommand,updater::UpdateEvent],ui::WorkerCtx[updater::UpdateCommand,updater::UpdateEvent]) = ui::Worker::pair()
+  let serve = fn() { updater::serve_updates(world,ctx) }
+  match thread::start(move serve) {
+    Ok(t) => t.detach()
+    Err(_) => return
+  }
+  bind_updates(root,state,updater::UpdateController::new(worker,cfg))
+}
+
+fn bind_updates(root : view::View, state : mail_ui::MailUiState, controller : updater::UpdateController) -> Unit {
+  let manual = signals::ref_new(false)
+  let version = signals::ref_new("")
+  state.on_update.v = Some(fn(action) {
+    manual.v = true
+    match action {
+      .Check => { let _ = controller.check() }
+      .Download => { let _ = controller.download() }
+      .Restart => { let _ = controller.restart() }
+    }
+  })
+  root.reacts(fn(){ controller.state() },fn(status : updater::UpdateState){
+    let banner : mail_ui::UpdateBanner = match status {
+      .Available(o) => { version.v = o.version; .Available(o.version) }
+      .Downloading(_) => .Downloading(version.v)
+      .Ready(o) => .Ready(o.version)
+      .Failed(_) | .UpToDate => {
+        if manual.v {
+          let msg = if status is .UpToDate { "已是最新版本" } else { "暂时无法更新，请稍后再试" }
+          let _ = state.notices.show(fn(){ msg }, ms=3000.0, id="offlook-update")
+        }
+        manual.v = false
+        .Hidden
+      }
+      _ => .Hidden
+    }
+    state.update.set(banner)
+  })
+  let _ = ui::after(root,8000.0,fn(){
+    if controller.state() is .Idle { let _ = controller.check() }
+  })
+}
