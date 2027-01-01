@@ -28,7 +28,7 @@ export function buildInfo(env) {
   return {version, build, buildSha, channel:'stable', feedBase, updateKeys:{active, next}}
 }
 
-if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const file = process.argv[2]
   mkdirSync(dirname(file), {recursive:true})
   writeFileSync(file, JSON.stringify(buildInfo(process.env))+'\n')

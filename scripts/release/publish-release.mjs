@@ -4,9 +4,55 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {resolve, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {buildInfo, validKey} from './build-info.mjs'
+import {validatePE} from './sign-win.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 export const platforms = ['macos-arm64','windows-x64']
+
+export function resolvePlatforms(raw) {
+  const value = (raw || 'both').trim()
+  if (value === 'both') return [...platforms]
+  if (platforms.includes(value)) return [value]
+  throw Error('Invalid platforms selection: ' + raw)
+}
+
+export function installerInfo(info, platform) {
+  if (platform === 'macos-arm64') {
+    return {input: 'macos-arm64.dmg', file: 'Offlook-' + info.version + '-macos-arm64.dmg'}
+  }
+  if (platform === 'windows-x64') {
+    return {input: 'windows-x64-setup.exe', file: 'Offlook-Setup-' + info.version + '-windows-x64.exe'}
+  }
+  throw Error('Unsupported platform: ' + platform)
+}
+
+export function checkInstaller(file, platform) {
+  const bytes = readFileSync(file)
+  if (!bytes.length) throw Error('Empty installer: ' + file)
+  if (platform === 'windows-x64') {
+    validatePE(file)
+    return bytes
+  }
+  if (platform === 'macos-arm64') {
+    if (bytes.length < 512 || bytes.subarray(bytes.length - 512, bytes.length - 508).toString('ascii') !== 'koly') {
+      throw Error('Invalid UDIF DMG trailer: ' + file)
+    }
+    return bytes
+  }
+  throw Error('Unsupported platform: ' + platform)
+}
+
+export function buildReleaseNotes(info, selected) {
+  const lines = ['## Downloads', '']
+  if (selected.includes('macos-arm64')) {
+    lines.push('- **macOS (Apple Silicon)**: `Offlook-' + info.version + '-macos-arm64.dmg` — open the disk image and drag Offlook to Applications.')
+  }
+  if (selected.includes('windows-x64')) {
+    lines.push('- **Windows (x64)**: `Offlook-Setup-' + info.version + '-windows-x64.exe` — per-user installer (no administrator privileges required).')
+  }
+  lines.push('', 'Signed `.zip` archives are used by the built-in auto-updater. Checksums for all installers and update archives are in `SHA256SUMS.txt`.')
+  return lines.join('\n')
+}
 
 // Only rehearsal packages use the per-run public nonce. It never protects a real feed.
 export function rehearsal(env) {
@@ -15,6 +61,7 @@ export function rehearsal(env) {
   }
   const seed = createHash('sha256').update('offlook-dry-run:'+env.OFFLOOK_TEST_NONCE).digest('base64')
   return {GITHUB_SHA:env.GITHUB_SHA, OFFLOOK_VERSION:env.OFFLOOK_VERSION, OFFLOOK_BUILD_NUMBER:env.OFFLOOK_BUILD_NUMBER,
+    OFFLOOK_PLATFORMS:env.OFFLOOK_PLATFORMS || 'both',
     OFFLOOK_UPDATE_SIGNING_KEY:seed, OFFLOOK_UPDATE_PUBLIC_KEY:signingKey(seed).active,
     OFFLOOK_UPDATE_NEXT_PUBLIC_KEY:'',OFFLOOK_FEED_BASE:'https://offlook.invalid'}
 }
@@ -102,7 +149,7 @@ async function listedRelease(client,tag) {
   }
 }
 
-async function publishDraft(client,info,out,archives,feeds) {
+async function publishDraft(client,info,out,installers,archives,feeds,selected) {
   const tag = 'v'+info.version
   if (await client.get('releases/tags/'+tag) || await listedRelease(client,tag)) {
     throw Error('Release or draft already exists: '+tag)
@@ -121,9 +168,10 @@ async function publishDraft(client,info,out,archives,feeds) {
     }
   }
   const files = names => names.map(name=>join(out,name))
-  client.gh('create',tag,'--draft','--target',info.buildSha,'--title','Offlook '+info.version,'--notes','Signed desktop builds for macOS arm64 and Windows x64.')
+  const notes = buildReleaseNotes(info, selected)
+  client.gh('create',tag,'--draft','--target',info.buildSha,'--title','Offlook '+info.version,'--notes',notes)
   try {
-    client.gh('upload',tag,...files([...archives,'SHA256SUMS.txt']))
+    client.gh('upload',tag,...files([...installers,...archives,'SHA256SUMS.txt']))
     client.gh('upload',tag,...files(feeds))
     client.gh('edit',tag,'--draft=false','--latest')
   } catch (err) {
@@ -140,32 +188,40 @@ async function publishDraft(client,info,out,archives,feeds) {
 export async function publish(env, dir, dryRun, client) {
   if (dryRun) env = rehearsal(env)
   else if (env.PUBLISH !== 'true' || env.OFFLOOK_TEST_NONCE) throw Error('Explicit production publishing required')
+  const selected = resolvePlatforms(env.OFFLOOK_PLATFORMS)
   const info = buildInfo(env)
   const key = signingKey(env.OFFLOOK_UPDATE_SIGNING_KEY)
   if (!info.feedBase || key.active !== info.updateKeys.active) throw Error('Feed base and matching public key required')
   const out = join(dir,dryRun?'dry-run':'release')
   mkdirSync(out,{recursive:true})
-  const archives = [], feeds = [], sums = []
-  for (const platform of platforms) {
+  const installers = [], archives = [], feeds = [], sums = []
+  for (const platform of selected) {
     const file = join(dir,platform+'.zip')
     checkArchive(file,platform,info,key)
+    const inst = installerInfo(info, platform)
+    const instBytes = checkInstaller(join(dir, inst.input), platform)
     const bytes = readFileSync(file)
     const feed = makeFeed(info,platform,bytes,key)
     const latest = 'latest-'+platform+'.json'
-    if (!dryRun) writeFileSync(join(out,feed.file),bytes)
+    if (!dryRun) {
+      writeFileSync(join(out,inst.file),instBytes)
+      writeFileSync(join(out,feed.file),bytes)
+    }
     writeFileSync(join(out,latest),JSON.stringify(feed)+'\n')
+    installers.push(inst.file)
     archives.push(feed.file)
     feeds.push(latest)
+    sums.push(digest(instBytes)+'  '+inst.file)
     sums.push(feed.sha256+'  '+feed.file)
   }
   writeFileSync(join(out,'SHA256SUMS.txt'),sums.join('\n')+'\n')
-  if (!dryRun) await publishDraft(client ?? github(env), info,out,archives,feeds)
-  const summary = {dryRun,version:info.version,build:info.build,keyId:key.id,archives,feeds}
+  if (!dryRun) await publishDraft(client ?? github(env), info,out,installers,archives,feeds,selected)
+  const summary = {dryRun,version:info.version,build:info.build,platforms:selected,keyId:key.id,installers,archives,feeds}
   writeFileSync(join(out,'summary.json'),JSON.stringify(summary,null,2)+'\n')
   return summary
 }
 
-if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const mode = process.argv[2]
   if (!['--dry-run','--publish'].includes(mode)) throw Error('Expected --dry-run or --publish')
   console.log(await publish(process.env,resolve('out/archives'),mode==='--dry-run'))

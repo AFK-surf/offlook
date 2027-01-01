@@ -172,6 +172,22 @@ jobs:
             [void][PeResCheck]::FreeLibrary($hMod)
           }
 
+      - name: Build and verify NSIS installer
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis) -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+          $info = Get-Content -Raw offlook\out\Release\resources\build.json | ConvertFrom-Json
+          $installerOut = "offlook\out\build\Offlook-Setup-$($info.version)-windows-x64.exe"
+          node offlook\scripts\release\win-installer.mjs --prepare-uninstaller offlook\out\Release offlook\out\installer-stage
+          if ($LASTEXITCODE -ne 0) { throw "Failed to prepare NSIS uninstaller" }
+          node offlook\scripts\release\win-installer.mjs --build offlook\out\Release $installerOut --signed-uninstaller offlook\out\installer-stage\Uninstall.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build NSIS installer" }
+          .\offlook\scripts\release\verify-win-installer.ps1 -InstallerPath $installerOut -ExpectedVersion $info.version
+
       - name: Pack pionc CAS before save
         id: pack-cas
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
@@ -192,7 +208,9 @@ jobs:
         timeout-minutes: 3
         with:
           name: Offlook-windows
-          path: offlook/out/build/Offlook-win-x64.zip
+          path: |
+            offlook/out/build/Offlook-win-x64.zip
+            offlook/out/build/Offlook-Setup-*-windows-x64.exe
           if-no-files-found: error
 
       - name: Check 60s duration target

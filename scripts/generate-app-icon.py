@@ -120,8 +120,44 @@ def _encode_png(width: int, height: int, rows: list[bytes]) -> bytes:
     )
 
 
-def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
-    """Renders the Offlook F1 layered-stack icon at `size x size` RGBA PNG.
+def _encode_ico_dib(size: int, rows: list[bytes]) -> bytes:
+    """Encodes top-down RGBA rows into a standard Windows 32-bit BGRA ICO DIB + 1-bpp AND mask."""
+    xor_buf = bytearray(size * size * 4)
+    and_stride = ((size + 31) // 32) * 4
+    and_buf = bytearray(and_stride * size)
+    for out_y, src_y in enumerate(range(size - 1, -1, -1)):
+        row = rows[src_y]
+        xor_row_off = out_y * size * 4
+        and_row_off = out_y * and_stride
+        for x in range(size):
+            so = x * 4
+            r, g, b, a = row[so], row[so + 1], row[so + 2], row[so + 3]
+            do = xor_row_off + so
+            xor_buf[do] = b
+            xor_buf[do + 1] = g
+            xor_buf[do + 2] = r
+            xor_buf[do + 3] = a
+            if a == 0:
+                and_buf[and_row_off + (x >> 3)] |= 0x80 >> (x & 7)
+    header = struct.pack(
+        "<IIIHHIIIIII",
+        40,                         # biSize
+        size,                       # biWidth
+        size * 2,                   # biHeight (XOR + AND)
+        1,                          # biPlanes
+        32,                         # biBitCount
+        0,                          # biCompression (BI_RGB)
+        len(xor_buf) + len(and_buf),# biSizeImage
+        0,                          # biXPelsPerMeter
+        0,                          # biYPelsPerMeter
+        0,                          # biClrUsed
+        0,                          # biClrImportant
+    )
+    return header + bytes(xor_buf) + bytes(and_buf)
+
+
+def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
+    """Renders the Offlook F1 layered-stack icon as top-down `size x size` RGBA rows.
 
     When `mac_inset=True`, applies standard macOS icon-grid breathing room (~8.5% per side)
     so the squircle sits visually balanced alongside Apple system icons in Dock & Finder.
@@ -525,7 +561,12 @@ def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
             row[off + 3] = int(round(tile_cov * 255.0))
 
         rows.append(bytes(row))
-    return _encode_png(size, size, rows)
+    return rows
+
+
+def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
+    """Renders the Offlook F1 layered-stack icon at `size x size` RGBA PNG."""
+    return _encode_png(size, size, _render_offlook_rgba(size, mac_inset=mac_inset))
 
 
 def write_icns(out_path: Path) -> None:
@@ -555,11 +596,11 @@ def write_icns(out_path: Path) -> None:
 def write_ico(out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sizes = [16, 32, 48, 256]
-    images = [(sz, render_offlook_png(sz, mac_inset=False)) for sz in sizes]
+    images = [(sz, _encode_ico_dib(sz, _render_offlook_rgba(sz, mac_inset=False))) for sz in sizes]
     header = struct.pack("<HHH", 0, 1, len(images))
     dir_entries = bytearray()
     offset = 6 + 16 * len(images)
-    for sz, png in images:
+    for sz, dib in images:
         dim = 0 if sz >= 256 else sz
         dir_entries += struct.pack(
             "<BBBBHHII",
@@ -569,11 +610,11 @@ def write_ico(out_path: Path) -> None:
             0,          # bReserved
             1,          # wPlanes
             32,         # wBitCount
-            len(png),   # dwBytesInRes
+            len(dib),   # dwBytesInRes
             offset,     # dwImageOffset
         )
-        offset += len(png)
-    out_path.write_bytes(header + bytes(dir_entries) + b"".join(png for _, png in images))
+        offset += len(dib)
+    out_path.write_bytes(header + bytes(dir_entries) + b"".join(dib for _, dib in images))
 
 
 def main() -> int:

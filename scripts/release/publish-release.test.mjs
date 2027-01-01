@@ -1,47 +1,122 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {randomBytes,verify} from 'node:crypto'
+import {createHash,randomBytes,verify} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {buildInfo} from './build-info.mjs'
-import {publish,signingKey,platforms,rehearsal} from './publish-release.mjs'
+import {publish,signingKey,platforms,rehearsal,resolvePlatforms,buildReleaseNotes} from './publish-release.mjs'
 
-function fixture(t,patch={},dryRun=false) {
+function dummyPE32() {
+  const buf = Buffer.alloc(256)
+  buf.write('MZ')
+  buf.writeUInt32LE(64, 60)
+  buf.write('PE', 64)
+  buf.writeUInt16LE(0x10b, 88)
+  return buf
+}
+
+function dummyDmg() {
+  const buf = Buffer.alloc(1024)
+  buf.write('offlook-dmg-fixture', 0, 'ascii')
+  buf.write('koly', buf.length - 512, 'ascii')
+  return buf
+}
+
+function fixture(t,patch={},dryRun=false,selected='both') {
   const dir = mkdtempSync(join(tmpdir(),'offlook-'))
   t.after(()=>rmSync(dir,{recursive:true}))
   const nonce = randomBytes(32).toString('hex')
   const seed = dryRun ? rehearsal({OFFLOOK_TEST_NONCE:nonce}).OFFLOOK_UPDATE_SIGNING_KEY : randomBytes(32).toString('base64')
   const key = signingKey(seed)
   const env = {GITHUB_SHA:'a'.repeat(40),PUBLISH:String(!dryRun),OFFLOOK_TEST_NONCE:dryRun ? nonce : '',
+    OFFLOOK_PLATFORMS:selected,
     OFFLOOK_FEED_BASE:dryRun ? 'https://offlook.invalid' : 'https://example.com/',
     OFFLOOK_UPDATE_SIGNING_KEY:seed,OFFLOOK_UPDATE_PUBLIC_KEY:key.active}
-  execFileSync('python3',['-I','-c',`
+  const activePlatforms = resolvePlatforms(selected)
+  if (activePlatforms.includes('macos-arm64')) {
+    execFileSync('python3',['-I','-c',`
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]+'/macos-arm64.zip','w') as z:
     for p in ['MacOS/OfflookDesktop','MacOS/offlook','MacOS/offlook-updater','Resources/build.json']:
         z.writestr('Offlook.app/Contents/'+p,sys.argv[2])
+`,dir,JSON.stringify(buildInfo(env))])
+    writeFileSync(join(dir,'macos-arm64.dmg'),dummyDmg())
+  }
+  if (activePlatforms.includes('windows-x64')) {
+    execFileSync('python3',['-I','-c',`
+import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]+'/windows-x64.zip','w') as z:
     for p in ['offlook.exe','offlook-cli.exe','offlook-updater.exe','resources/build.json']:
-        z.writestr(p,sys.argv[3])
-`,dir,JSON.stringify(buildInfo(env)),JSON.stringify({...buildInfo(env),...patch})])
+        z.writestr(p,sys.argv[2])
+`,dir,JSON.stringify({...buildInfo(env),...patch})])
+    writeFileSync(join(dir,'windows-x64-setup.exe'),dummyPE32())
+  }
   return {dir,key,env}
 }
 
-test('dry run signs both complete ZIPs without GitHub access',async t=>{
+test('dry run signs both complete ZIPs and checksums both installers without GitHub access',async t=>{
   const {env,dir,key} = fixture(t,{},true)
   const summary = await publish(env,dir,true,{get:assert.fail,gh:assert.fail})
   assert.ok(summary.dryRun)
+  assert.deepEqual(summary.platforms,platforms)
+  assert.deepEqual(summary.installers,['Offlook-0.2.0-macos-arm64.dmg','Offlook-Setup-0.2.0-windows-x64.exe'])
+  const sums = readFileSync(join(dir,'dry-run','SHA256SUMS.txt'),'utf8')
+  const macDmgHash = createHash('sha256').update(readFileSync(join(dir,'macos-arm64.dmg'))).digest('hex')
+  const winExeHash = createHash('sha256').update(readFileSync(join(dir,'windows-x64-setup.exe'))).digest('hex')
+  assert.ok(sums.includes(macDmgHash+'  Offlook-0.2.0-macos-arm64.dmg\n'))
+  assert.ok(sums.includes(winExeHash+'  Offlook-Setup-0.2.0-windows-x64.exe\n'))
   for (const platform of platforms) {
     const latest = JSON.parse(readFileSync(join(dir,'dry-run','latest-'+platform+'.json')))
     const {release,signature} = latest.signed
     const data = Buffer.from(release,'base64')
     assert.ok(verify(null,data,key.publicKey,Buffer.from(signature,'base64')))
     assert.equal(latest.file,JSON.parse(data).file)
+    // Auto-updater feeds MUST keep pointing to the ZIP update archives.
     assert.equal(latest.file,platform==='macos-arm64'?'Offlook-0.2.0-macos-arm64.zip':'Offlook-0.2.0-windows-x64-build200.zip')
     assert.equal(latest.versionCode,200)
+    assert.ok(sums.includes(latest.sha256+'  '+latest.file+'\n'))
   }
+})
+
+test('single-platform releases publish only the chosen platform installer, update ZIP, and feed',async t=>{
+  assert.throws(()=>resolvePlatforms('linux-x64'),/Invalid platforms/)
+  for (const target of ['windows-x64','macos-arm64']) {
+    const {env,dir} = fixture(t,{},false,target)
+    const calls = []
+    const client = {
+      get:path=>path==='releases?per_page=100' ? [] : null,
+      gh:(...args)=>calls.push(args)
+    }
+    const summary = await publish(env,dir,false,client)
+    assert.deepEqual(summary.platforms,[target])
+    assert.equal(summary.installers.length,1)
+    assert.equal(summary.archives.length,1)
+    assert.equal(summary.feeds.length,1)
+    const expectedInstaller = target==='windows-x64' ? 'Offlook-Setup-0.2.0-windows-x64.exe' : 'Offlook-0.2.0-macos-arm64.dmg'
+    const expectedZip = target==='windows-x64' ? 'Offlook-0.2.0-windows-x64-build200.zip' : 'Offlook-0.2.0-macos-arm64.zip'
+    assert.deepEqual(summary.installers,[expectedInstaller])
+    assert.deepEqual(summary.archives,[expectedZip])
+    assert.deepEqual(summary.feeds,['latest-'+target+'.json'])
+    const notesIdx = calls[0].indexOf('--notes') + 1
+    assert.ok(calls[0][notesIdx].includes(expectedInstaller))
+    assert.equal(calls[0][notesIdx].includes(target==='windows-x64'?'.dmg':'Setup-'),false)
+    const sums = readFileSync(join(dir,'release','SHA256SUMS.txt'),'utf8').trim().split('\n')
+    assert.equal(sums.length,2)
+    assert.ok(sums[0].endsWith('  '+expectedInstaller))
+    assert.ok(sums[1].endsWith('  '+expectedZip))
+  }
+})
+
+test('corrupt or missing installers stop publishing before any GitHub call',async t=>{
+  const winCase = fixture(t,{},false,'windows-x64')
+  writeFileSync(join(winCase.dir,'windows-x64-setup.exe'),'not-a-pe')
+  await assert.rejects(publish(winCase.env,winCase.dir,false,{get:assert.fail,gh:assert.fail}),/Invalid PE/)
+
+  const macCase = fixture(t,{},false,'macos-arm64')
+  writeFileSync(join(macCase.dir,'macos-arm64.dmg'),Buffer.alloc(600))
+  await assert.rejects(publish(macCase.env,macCase.dir,false,{get:assert.fail,gh:assert.fail}),/Invalid UDIF DMG/)
 })
 
 test('a mismatched key or stale archive stops both platforms before upload',async t=>{
@@ -119,10 +194,13 @@ test('only a complete draft becomes latest, including on the first release',asyn
     assert.equal(calls.length,4)
     assert.equal(calls[0][0],'create')
     assert.ok(calls[0].includes('--draft') && calls[0].includes(env.GITHUB_SHA))
-    assert.deepEqual(calls[1],['upload',tag,...files([...summary.archives,'SHA256SUMS.txt'])])
+    assert.deepEqual(calls[1],['upload',tag,...files([...summary.installers,...summary.archives,'SHA256SUMS.txt'])])
     assert.deepEqual(calls[2],['upload',tag,...files(summary.feeds)])
     assert.deepEqual(calls[3],['edit',tag,'--draft=false','--latest'])
     const sums = readFileSync(join(dir,'release','SHA256SUMS.txt'),'utf8')
+    for (const inst of summary.installers) {
+      assert.ok(sums.includes('  '+inst+'\n'))
+    }
     for (const name of summary.feeds) {
       const feed = JSON.parse(readFileSync(join(dir,'release',name)))
       assert.ok(sums.includes(feed.sha256+'  '+feed.file+'\n'))
@@ -145,21 +223,43 @@ test('a lost publish response never deletes a release that is already live',asyn
   assert.ok(published)
 })
 
-test('manual rehearsals work without production keys, publishing never falls back', async t => {
+test('prepare handles platform selection, PR dry-run defaults, and strict production publishing', async t => {
   const {dir,env:production} = fixture(t)
-  const env = {PATH:process.env.PATH,GITHUB_OUTPUT:join(dir,'plan'),GITHUB_SHA:'a'.repeat(40),
-    GITHUB_REF:'refs/heads/main',INPUT_VERSION:'0.3.0',INPUT_BUILD:'300'}
+  const out = join(dir,'plan')
+  const env = {PATH:process.env.PATH,GITHUB_OUTPUT:out,GITHUB_SHA:'a'.repeat(40),
+    GITHUB_REF:'refs/pull/14/merge',GITHUB_RUN_NUMBER:'7'}
   const plan = () => execFileSync(process.execPath,['scripts/release/prepare.mjs'],{env,stdio:'pipe'})
+
+  // Pull request dry-run works without explicit version/build inputs.
   plan()
-  assert.match(readFileSync(env.GITHUB_OUTPUT,'utf8'),/nonce=[a-f0-9]{64}/)
+  const prOut = readFileSync(out,'utf8')
+  assert.match(prOut,/version=0\.0\.0\nbuild=207\nnonce=[a-f0-9]{64}\nplatforms=both\nbuild_macos=true\nbuild_windows=true\n/)
+
+  // Single-platform rehearsal selection.
+  writeFileSync(out,'')
+  env.INPUT_VERSION = '0.3.0'
+  env.INPUT_BUILD = '300'
+  env.INPUT_PLATFORMS = 'windows-x64'
+  plan()
+  assert.match(readFileSync(out,'utf8'),/platforms=windows-x64\nbuild_macos=false\nbuild_windows=true\n/)
+
+  // Invalid platforms fail fast.
+  env.INPUT_PLATFORMS = 'bsd'
+  assert.throws(plan,/Invalid platforms/)
+  env.INPUT_PLATFORMS = 'macos-arm64'
+
+  // Production publishing requires explicit version, build, and matching key pair.
   env.PUBLISH='true'
-  assert.throws(plan,/Production publishing/)
-  env.GITHUB_REF='refs/tags/v0.3.0'
   assert.throws(plan,/Production publishing/)
   env.OFFLOOK_UPDATE_PUBLIC_KEY=production.OFFLOOK_UPDATE_PUBLIC_KEY
   env.OFFLOOK_UPDATE_SIGNING_KEY=production.OFFLOOK_UPDATE_SIGNING_KEY
+  writeFileSync(out,'')
   plan()
-  assert.match(readFileSync(env.GITHUB_OUTPUT,'utf8'),/version=0\.3\.0\nbuild=300\nnonce=\n$/)
+  assert.match(readFileSync(out,'utf8'),/version=0\.3\.0\nbuild=300\nnonce=\nplatforms=macos-arm64\nbuild_macos=true\nbuild_windows=false\n$/)
+
+  // Missing version/build fails in production mode.
+  env.INPUT_VERSION = ''
+  assert.throws(plan,/Version and build are required/)
 })
 
 test('a fully configured environment still rehearses with an isolated URL and fresh key', async t => {
@@ -186,4 +286,5 @@ test('a fully configured environment still rehearses with an isolated URL and fr
   run('prepare')
   const nonces = readFileSync(env.GITHUB_OUTPUT,'utf8').match(/^nonce=.+$/gm)
   assert.equal(new Set(nonces).size,2)
+  assert.match(buildReleaseNotes({version:'0.3.0'},['macos-arm64','windows-x64']),/Offlook-0\.3\.0-macos-arm64\.dmg[\s\S]*Offlook-Setup-0\.3\.0-windows-x64\.exe/)
 })

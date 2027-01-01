@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {scanPE,sign,verify,credentials,childEnv,PUBLISHER} from './sign-win.mjs'
+import {scanPE,validatePE,resolveTargets,sign,verify,credentials,childEnv,PUBLISHER} from './sign-win.mjs'
 
 test('scan every PE, including nested executables, reject malformed inputs', t => {
   const dir = mkdtempSync(join(tmpdir(),'offlook-'))
@@ -18,6 +18,28 @@ test('scan every PE, including nested executables, reject malformed inputs', t =
   assert.deepEqual(scanPE(dir),[join(dir,'a.exe'),join(dir,'sub/b.DLL')])
   writeFileSync(join(dir,'bad.exe'),'')
   assert.throws(()=>scanPE(dir),/Invalid PE/)
+})
+
+test('resolveTargets supports explicit --files batches including PE32 NSIS stubs', t => {
+  const dir = mkdtempSync(join(tmpdir(),'offlook-files-'))
+  t.after(()=>rmSync(dir,{recursive:true}))
+  const pe32 = Buffer.alloc(200)
+  pe32.write('MZ')
+  pe32.writeUInt32LE(64,60)
+  pe32.write('PE',64)
+  pe32.writeUInt16LE(0x10b,88)
+  const pe64 = Buffer.from(pe32)
+  pe64.writeUInt16LE(0x20b,88)
+  const setup = join(dir,'Offlook-Setup.exe')
+  const app = join(dir,'offlook.exe')
+  writeFileSync(setup,pe32)
+  writeFileSync(app,pe64)
+  assert.equal(validatePE(setup),setup)
+  assert.deepEqual(resolveTargets(['--files',setup,app,setup]),[setup,app].sort())
+  assert.throws(()=>resolveTargets(['--files']),/at least one PE/)
+  const bad = join(dir,'bad.bin')
+  writeFileSync(bad,'not-a-pe')
+  assert.throws(()=>resolveTargets(['--files',bad]),/Invalid PE/)
 })
 
 const env = {CERTUM_SIMPLYSIGN_USER:'demo@example.com',CERTUM_SIMPLYSIGN_TOTP_SECRET:'otpauth://totp/test?secret=ab-cd',

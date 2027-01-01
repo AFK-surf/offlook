@@ -73,4 +73,5 @@ with zipfile.ZipFile(sys.argv[2], "w") as archive:
                 entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
                 archive.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED)
 PY
-echo "build-mac.sh: out/build/Offlook.app, out/build/Offlook-mac.zip ($(wc -c < "$root/out/build/Offlook-mac.zip") bytes)"
+bash "$root/scripts/release/build-dmg.sh" "$app" "$root/out/build/Offlook-mac.dmg"
+echo "build-mac.sh: out/build/Offlook.app, out/build/Offlook-mac.zip ($(wc -c < "$root/out/build/Offlook-mac.zip" | tr -d ' ') bytes), out/build/Offlook-mac.dmg ($(wc -c < "$root/out/build/Offlook-mac.dmg" | tr -d ' ') bytes)"

@@ -7,21 +7,39 @@ import {setTimeout as sleep} from 'node:timers/promises'
 export const PUBLISHER = 'Open Source Developer Peng Xiao'
 export const publisher = env => env.OFFLOOK_WIN_SIGN_PUBLISHER?.trim() || PUBLISHER
 
+export function validatePE(file) {
+  const bytes = readFileSync(file)
+  const offset = bytes.length >= 64 ? bytes.readUInt32LE(60) : -1
+  if (offset < 64 || offset + 26 > bytes.length || bytes.readUInt16LE() !== 0x5a4d ||
+      bytes.readUInt32LE(offset) !== 0x4550 || ![0x10b,0x20b].includes(bytes.readUInt16LE(offset+24))) {
+    throw Error('Invalid PE file ' + file)
+  }
+  return file
+}
+
 export function scanPE(dir) {
   const files = []
   for (const entry of readdirSync(dir, {withFileTypes:true, recursive:true})) {
     if (!entry.isFile() || !/\.(exe|dll)$/i.test(entry.name)) continue
-    const file = join(entry.parentPath, entry.name)
-    const bytes = readFileSync(file)
-    const offset = bytes.length >= 64 ? bytes.readUInt32LE(60) : -1
-    if (offset < 64 || offset + 26 > bytes.length || bytes.readUInt16LE() !== 0x5a4d ||
-        bytes.readUInt32LE(offset) !== 0x4550 || ![0x10b,0x20b].includes(bytes.readUInt16LE(offset+24))) {
-      throw Error('Invalid PE file ' + file)
-    }
-    files.push(file)
+    files.push(validatePE(join(entry.parentPath, entry.name)))
   }
   if (!files.length) throw Error('No PE files found')
   return files.sort()
+}
+
+export function resolveTargets(args) {
+  if (args[0] === '--files') {
+    const files = [...new Set(args.slice(1).map(f => validatePE(resolve(f))))].sort()
+    if (!files.length) throw Error('Expected at least one PE file after --files')
+    return files
+  }
+  if (args.length !== 1) throw Error('Use --require-signing or --verify with a directory or --files <pe...>')
+  const dir = resolve(args[0])
+  const files = scanPE(dir)
+  for (const name of ['offlook.exe','offlook-cli.exe','offlook-updater.exe']) {
+    if (!files.includes(resolve(dir,name))) throw Error('Missing ' + name)
+  }
+  return files
 }
 
 export function credentials(env) {
@@ -83,13 +101,10 @@ export async function sign(files, env = process.env, run = spawnSync, wait = sle
   throw Error('Certum signing failed after three attempts')
 }
 
-if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [mode,dir] = process.argv.slice(2)
-  const files = scanPE(resolve(dir))
-  for (const name of ['offlook.exe','offlook-cli.exe','offlook-updater.exe']) {
-    if (!files.includes(resolve(dir,name))) throw Error('Missing ' + name)
-  }
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [mode, ...rest] = process.argv.slice(2)
+  const files = resolveTargets(rest)
   if (mode === '--verify') verify(files)
   else if (mode === '--require-signing') await sign(files)
-  else throw Error('Use --require-signing or --verify and a directory')
+  else throw Error('Use --require-signing or --verify with a directory or --files <pe...>')
 }

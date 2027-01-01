@@ -11,6 +11,14 @@ on:
         description: Positive increasing build number
         type: string
         required: true
+      platforms:
+        description: Target platform(s) to build and publish
+        type: choice
+        default: both
+        options:
+          - both
+          - windows-x64
+          - macos-arm64
       publish_release:
         type: boolean
         default: false
@@ -20,33 +28,36 @@ on:
       require_mac_signing:
         type: boolean
         default: false
-  push:
-    tags: ['v*']
+  pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: offlook-release
-  cancel-in-progress: false
+  group: offlook-release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  PUBLISH: ${{ (inputs.publish_release || startsWith(github.ref, 'refs/tags/v')) && 'true' || 'false' }}
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release && 'true' || 'false' }}
   PION_SHA: 052cf6d59dfa2d7e75afd29a7776168c477fe9b7
   PION_TOOLCHAIN_SHA256: |
     darwin-arm64 80b506848e255ee131fad8be7ceed3c39f9fd0089b9b0581883e34a5c25746d7
     windows-x86_64 15007e654ea46331bd1eb0da465498ee9bda0978e5febea87db7e08b822568e6
+  JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
-    environment: release
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 20 || 3 }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || '' }}
     outputs:
       version: ${{ steps.plan.outputs.version }}
       build: ${{ steps.plan.outputs.build }}
       nonce: ${{ steps.plan.outputs.nonce }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      build_macos: ${{ steps.plan.outputs.build_macos }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
     env:
       OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
       OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
@@ -58,10 +69,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Require release tags to point into main history
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -72,6 +79,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUILD: ${{ inputs.build_number }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
           OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}
 
       - name: Check 60s duration target
@@ -83,10 +91,12 @@ jobs:
 
   build-macos:
     needs: prepare
+    if: needs.prepare.outputs.build_macos == 'true'
     runs-on: macos-15
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
-    environment: release
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 20 || 3 }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || '' }}
     env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
       OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
       OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
       OFFLOOK_TEST_NONCE: ${{ needs.prepare.outputs.nonce }}
@@ -96,7 +106,9 @@ jobs:
     steps:
       - name: Record job start
         shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_CACHE_DIR=${{ runner.temp }}/pion-cas" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -116,6 +128,16 @@ jobs:
         if: steps.pion.outputs.toolchain-hit != 'true'
         shell: bash
         run: exit 1
+      - name: Restore pionc CAS
+        id: pion-cas
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-${{ hashFiles('pion.lock', 'cmd/mail_app/pion.lock', 'cmd/offlook_updater/pion.lock') }}-${{ hashFiles('pion.toml', 'packages/**', 'cmd/**') }}
+          restore-keys: |
+            pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-${{ hashFiles('pion.lock', 'cmd/mail_app/pion.lock', 'cmd/offlook_updater/pion.lock') }}-
+            pion-cas-macos-arm64-${{ env.PION_SHA }}-mt15.0-
       - name: Package and verify updater interoperability
         timeout-minutes: 3
         env:
@@ -125,9 +147,9 @@ jobs:
         run: |
           bash scripts/build-mac.sh
           OFFLOOK_TEST_CLI="$PWD/out/build/Offlook.app/Contents/MacOS/offlook" "$PIONC" test cmd/mail_app
-      - name: Sign and notarize
+      - name: Sign, notarize, and verify DMG
         env:
-          REQUIRED: ${{ inputs.require_mac_signing }}
+          REQUIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.require_mac_signing && 'true' || 'false' }}
           MAC_DEVELOPER_P12_B64: ${{ secrets.MAC_DEVELOPER_P12_B64 }}
           MAC_DEVELOPER_P12_PASSWORD: ${{ secrets.MAC_DEVELOPER_P12_PASSWORD }}
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
@@ -145,10 +167,14 @@ jobs:
             bash scripts/release/sign-mac.sh
           fi
           mv out/build/Offlook-mac.zip out/macos-arm64.zip
+          mv out/build/Offlook-mac.dmg out/macos-arm64.dmg
+          bash scripts/release/build-dmg.sh --verify out/macos-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-macos-arm64
-          path: out/macos-arm64.zip
+          path: |
+            out/macos-arm64.zip
+            out/macos-arm64.dmg
           if-no-files-found: error
 
       - name: Check 60s duration target
@@ -160,9 +186,10 @@ jobs:
 
   build-windows:
     needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
     runs-on: windows-2022
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
-    environment: release
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 20 || 3 }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || '' }}
     env:
       OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
       OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
@@ -170,12 +197,18 @@ jobs:
       OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
       OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
       OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
-      SIGN_WIN: ${{ inputs.require_win_signing || inputs.publish_release || startsWith(github.ref, 'refs/tags/v') }}
+      SIGN_WIN: ${{ github.event_name == 'workflow_dispatch' && (inputs.require_win_signing || inputs.publish_release) && 'true' || 'false' }}
       OFFLOOK_WIN_SIGN_PUBLISHER: ${{ vars.OFFLOOK_WIN_SIGN_PUBLISHER || secrets.OFFLOOK_WIN_SIGN_PUBLISHER }}
     steps:
       - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        shell: pwsh
+        run: |
+          "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PION_CACHE_DIR=${{ runner.temp }}\pion-cas" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $dirs = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache", $env:LOCALAPPDATA, $env:APPDATA,
+            'C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Windows Kits', 'C:\msys64')
+          try { Add-MpPreference -ExclusionPath $dirs -ErrorAction Stop } catch {}
+          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch {}
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -195,22 +228,47 @@ jobs:
         if: steps.pion.outputs.toolchain-hit != 'true'
         shell: bash
         run: exit 1
+      - name: Restore pionc CAS
+        id: pion-cas
+        timeout-minutes: 3
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('pion.lock', 'cmd/mail_app/pion.lock', 'cmd/offlook_updater/pion.lock') }}-${{ hashFiles('pion.toml', 'packages/**', 'cmd/**') }}
+          restore-keys: |
+            pion-cas-windows-${{ env.PION_SHA }}-${{ hashFiles('pion.lock', 'cmd/mail_app/pion.lock', 'cmd/offlook_updater/pion.lock') }}-
+            pion-cas-windows-${{ env.PION_SHA }}-
       - name: Package Windows
         timeout-minutes: 3
         env:
           PIONC: ${{ steps.pion.outputs.toolchain-dir }}\bin\pionc.exe
           PION_QBE: ${{ steps.pion.outputs.toolchain-dir }}\bin\qbe.exe
         run: ./scripts/build.ps1
+      - name: Prepare NSIS uninstaller
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis) -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+          node scripts/release/win-installer.mjs --prepare-uninstaller out/Release out/installer-stage
+          if ($LASTEXITCODE -ne 0) { throw "Failed to prepare NSIS uninstaller" }
       - uses: actions/setup-java@v4
         if: env.SIGN_WIN == 'true'
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build pinned Jsign 8.0
+      - name: Cache pinned Jsign 8.0
+        id: jsign-cache
         if: env.SIGN_WIN == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\jsign.jar
+          key: offlook-jsign-${{ runner.os }}-${{ env.JSIGN_REV }}
+      - name: Build pinned Jsign 8.0
+        if: env.SIGN_WIN == 'true' && steps.jsign-cache.outputs.cache-hit != 'true'
         shell: bash
-        env:
-          JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/jsign-src"
@@ -220,25 +278,51 @@ jobs:
           test "$(git -C "$src" rev-parse HEAD)" = "$JSIGN_REV"
           (cd "$src" && mvn -B -q -DskipTests -pl jsign -am package)
           cp "$src"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign.jar"
-          java -jar "$RUNNER_TEMP/jsign.jar" --version
-      - name: Certum SimplySign
+      - name: Verify Jsign jar
+        if: env.SIGN_WIN == 'true'
+        shell: bash
+        run: java -jar "$RUNNER_TEMP/jsign.jar" --version
+      - name: Certum SimplySign (app binaries and Uninstall.exe)
         if: env.SIGN_WIN == 'true'
         env:
           CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
           CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
           OFFLOOK_JSIGN_JAR: ${{ runner.temp }}\jsign.jar
-        run: node scripts/release/sign-win.mjs --require-signing out/Release
-      - name: Verify signed executables and archive final bytes
+        run: node scripts/release/sign-win.mjs --require-signing --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe
+      - name: Build NSIS Setup installer
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          node scripts/release/win-installer.mjs --build out/Release out/windows-x64-setup.exe --signed-uninstaller out/installer-stage/Uninstall.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build NSIS installer" }
+      - name: Certum SimplySign (Setup installer)
+        if: env.SIGN_WIN == 'true'
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          OFFLOOK_JSIGN_JAR: ${{ runner.temp }}\jsign.jar
+        run: node scripts/release/sign-win.mjs --require-signing --files out/windows-x64-setup.exe
+      - name: Verify signed executables, archive ZIP, and run installer E2E
+        timeout-minutes: 3
+        shell: pwsh
         run: |
           if ($env:SIGN_WIN -eq 'true') {
-            node scripts/release/sign-win.mjs --verify out/Release
+            node scripts/release/sign-win.mjs --verify --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe out/windows-x64-setup.exe
             if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed" }
           }
           python scripts/release/zip-win.py out/Release out/windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw "Windows ZIP creation failed" }
+          if ($env:SIGN_WIN -eq 'true') {
+            ./scripts/release/verify-win-installer.ps1 -InstallerPath out/windows-x64-setup.exe -ExpectedVersion $env:OFFLOOK_VERSION -VerifySigned
+          } else {
+            ./scripts/release/verify-win-installer.ps1 -InstallerPath out/windows-x64-setup.exe -ExpectedVersion $env:OFFLOOK_VERSION
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-windows-x64
-          path: out/windows-x64.zip
+          path: |
+            out/windows-x64.zip
+            out/windows-x64-setup.exe
           if-no-files-found: error
 
       - name: Check 60s duration target
@@ -252,13 +336,19 @@ jobs:
     permissions:
       contents: write
     needs: [prepare, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-macos.result == 'success' || (needs.prepare.outputs.build_macos != 'true' && needs.build-macos.result == 'skipped')) &&
+      (needs.build-windows.result == 'success' || (needs.prepare.outputs.build_windows != 'true' && needs.build-windows.result == 'skipped'))
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 20 || 3 }}
-    environment: release
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 20 || 3 }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || '' }}
     env:
       OFFLOOK_VERSION: ${{ needs.prepare.outputs.version }}
       OFFLOOK_BUILD_NUMBER: ${{ needs.prepare.outputs.build }}
       OFFLOOK_TEST_NONCE: ${{ needs.prepare.outputs.nonce }}
+      OFFLOOK_PLATFORMS: ${{ needs.prepare.outputs.platforms }}
       OFFLOOK_UPDATE_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_PUBLIC_KEY }}
       OFFLOOK_UPDATE_NEXT_PUBLIC_KEY: ${{ vars.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY || secrets.OFFLOOK_UPDATE_NEXT_PUBLIC_KEY }}
       OFFLOOK_FEED_BASE: ${{ vars.OFFLOOK_PUBLIC_RELEASE_BASE_URL || secrets.OFFLOOK_PUBLIC_RELEASE_BASE_URL }}
@@ -277,7 +367,7 @@ jobs:
           pattern: ${{ env.PUBLISH == 'true' && 'release' || 'dry-run' }}-*
           merge-multiple: true
           path: out/archives
-      - name: Verify both archives and publish the complete draft
+      - name: Verify artifacts and publish the complete draft
         env:
           GH_TOKEN: ${{ env.PUBLISH == 'true' && github.token || '' }}
           OFFLOOK_UPDATE_SIGNING_KEY: ${{ env.PUBLISH == 'true' && secrets.OFFLOOK_UPDATE_SIGNING_KEY || '' }}

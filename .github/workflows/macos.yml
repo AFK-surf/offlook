@@ -153,6 +153,7 @@ jobs:
           test -s offlook/out/build/Offlook.app/Contents/Resources/AppIcon.icns
           grep -q "<string>AppIcon</string>" offlook/out/build/Offlook.app/Contents/Info.plist
           codesign --verify --deep --strict -vv offlook/out/build/Offlook.app
+          bash offlook/scripts/release/build-dmg.sh --verify offlook/out/build/Offlook-mac.dmg
 
       - name: Pack pionc CAS before save
         id: pack-cas
@@ -173,7 +174,9 @@ jobs:
         timeout-minutes: 3
         with:
           name: Offlook-mac-${{ runner.arch }}
-          path: offlook/out/build/Offlook-mac.zip
+          path: |
+            offlook/out/build/Offlook-mac.zip
+            offlook/out/build/Offlook-mac.dmg
           if-no-files-found: error
 
       - name: Check 60s duration target
