@@ -1,0 +1,3 @@
+let GOOGLE_DESKTOP_ID : String = ""
+let GOOGLE_DESKTOP_SECRET : String = ""
+let MICROSOFT_DESKTOP_ID : String = ""

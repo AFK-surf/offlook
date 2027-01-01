@@ -778,11 +778,21 @@ test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS R
 }
 
 test "oauth client_id resolution and wire command/event round-trip" {
-  // Missing both custom and env returns clear Chinese guidance error
-  match resolve_oauth_client_id(.Google, "", fn(_) { "" }) {
-    Err(msg) => assert(msg.contains("OFFLOOK_GOOGLE_CLIENT_ID"), "expected env var hint")
-    Ok(_) => panic("expected error when client_id missing")
+  let google = resolve_oauth_client_id(.Google, "", fn(_) { "" })
+  if GOOGLE_DESKTOP_ID == "" {
+    match google {
+      Err(msg) => assert(!msg.contains("OFFLOOK_") && msg.contains("Google"), "login guidance")
+      Ok(_) => panic("expected error when client_id missing")
+    }
+  } else {
+    assert(google == Ok(GOOGLE_DESKTOP_ID), "packaged Google client")
+    assert(google_secret_for(GOOGLE_DESKTOP_ID, "") == Some(GOOGLE_DESKTOP_SECRET))
   }
+  if MICROSOFT_DESKTOP_ID != "" {
+    assert(resolve_oauth_client_id(.Microsoft, "", fn(_) { "" }) == Ok(MICROSOFT_DESKTOP_ID))
+  }
+  assert(google_secret_for("custom-id", "") == None)
+  assert(google_secret_for("custom-id", "custom-key") == Some("custom-key"))
   assert(
     resolve_oauth_client_id(.Microsoft, "", fn(k) { if k == "OFFLOOK_MICROSOFT_CLIENT_ID" { "ms-env-id" } else { "" } }) ==
     Ok("ms-env-id"),

@@ -558,7 +558,7 @@ fn AppBackend::build_provider(
   }
   match account.provider {
     .Gmail => {
-      let secret = if self.google_client_secret != "" { Some(self.google_client_secret) } else { None }
+      let secret = google_secret_for(conn.oauth_client_id, self.google_client_secret)
       let mut cfg = mail_proto::OAuthConfig::google(
         conn.oauth_client_id,
         "http://127.0.0.1/callback",
@@ -768,7 +768,7 @@ pub fn AppBackend::bind_oauth_account(
 ) -> Result[mail_core::Account, String] {
   let mut oauth_cfg = match provider {
     .Gmail => {
-      let secret = if self.google_client_secret != "" { Some(self.google_client_secret) } else { None }
+      let secret = google_secret_for(client_id, self.google_client_secret)
       mail_proto::OAuthConfig::google(client_id, redirect_uri, self.tls, client_secret=secret)
     }
     .Outlook => {

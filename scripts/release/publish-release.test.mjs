@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash,randomBytes,verify} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {buildInfo} from './build-info.mjs'
@@ -430,6 +430,27 @@ test('prepare handles platform selection, PR dry-run defaults, and strict produc
   // Missing version/build fails in production mode.
   env.INPUT_VERSION = ''
   assert.throws(plan,/Version and build are required/)
+})
+
+test('production requires a matched set of desktop OAuth settings', t => {
+  const dir = mkdtempSync(join(tmpdir(),'offlook-oauth-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const src = join(dir,'cmd/mail_app/src')
+  mkdirSync(src,{recursive:true})
+  const env = {PUBLISH:'true', OFFLOOK_GOOGLE_CLIENT_ID:'123-test.apps.googleusercontent.com',
+    OFFLOOK_GOOGLE_CLIENT_SECRET:'GOCSPX-'+'fixture', OFFLOOK_MICROSOFT_CLIENT_ID:'00000000-0000-0000-0000-000000000001'}
+  const run = () => execFileSync(process.execPath,[join(process.cwd(),'scripts/release/configure-build.mjs')],{cwd:dir,env,stdio:'pipe'})
+  run()
+  const source = readFileSync(join(src,'desktop_oauth.pion'),'utf8')
+  for (const key of Object.keys(env).filter(k=>k.startsWith('OFFLOOK_'))) {
+    const value = env[key]
+    assert.ok(source.includes('"'+value+'"'))
+    env[key] = ''
+    assert.throws(run,/invalid desktop OAuth/)
+    env[key] = value+'"'
+    assert.throws(run,/invalid desktop OAuth/)
+    env[key] = value
+  }
 })
 
 test('a fully configured environment still rehearses with an isolated URL and fresh key', async t => {
