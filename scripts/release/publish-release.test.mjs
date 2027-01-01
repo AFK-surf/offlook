@@ -29,23 +29,25 @@ function dummyMsix(outPath, version, signed, opts = {}) {
   const name = opts.name ?? 'surf.afk.offlook'
   const arch = opts.arch ?? 'x64'
   const ver = opts.versionOverride ?? msixVersion(version)
+  const rootTag = opts.rootTag ?? 'Package'
   const manifest = `<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+<${rootTag} xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
   <Identity Name="${name}" Publisher="${publisher}" Version="${ver}" ProcessorArchitecture="${arch}" />
-</Package>`
+</${rootTag}>`
+  const sigHeader = opts.sigHeader ?? 'PKCX-signed-payload'
   execFileSync('python3',['-I','-c',`
 import sys, zipfile
-out, manifest, signed, extras = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4:]
+out, manifest, signed, sig_header, extras = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4], sys.argv[5:]
 with zipfile.ZipFile(out,'w') as z:
     z.writestr('AppxManifest.xml', manifest)
     z.writestr('offlook.exe', b'MZ')
     z.writestr('offlook-cli.exe', b'MZ')
     z.writestr('resources.pri', b'PRI')
     if signed:
-        z.writestr('AppxSignature.p7x', b'P7X')
+        z.writestr('AppxSignature.p7x', sig_header.encode('ascii'))
     for extra in extras:
         z.writestr(extra, b'x')
-`,outPath,manifest,signed ? '1' : '0',...(opts.extras || [])])
+`,outPath,manifest,signed ? '1' : '0',sigHeader,...(opts.extras || [])])
 }
 
 function fixture(t,patch={},dryRun=false,selected='both') {
@@ -486,34 +488,53 @@ test('msixVersion, inspectMsix, makeAppInstaller, and macOS-only AppInstaller in
   dummyMsix(withBuildJson, '0.3.0', true, {extras: ['resources/build.json']})
   assert.throws(() => inspectMsix(withBuildJson, '0.3.0', true))
 
+  const dupCase = join(dir, 'dup-case.msix')
+  dummyMsix(dupCase, '0.3.0', true, {extras: ['Assets/Logo.png', 'assets/logo.png']})
+  assert.throws(() => inspectMsix(dupCase, '0.3.0', true))
+
+  const badRoot = join(dir, 'bad-root.msix')
+  dummyMsix(badRoot, '0.3.0', true, {rootTag: 'NotPackage'})
+  assert.throws(() => inspectMsix(badRoot, '0.3.0', true))
+
+  const badSig = join(dir, 'bad-sig.msix')
+  dummyMsix(badSig, '0.3.0', true, {sigHeader: 'NOPE1234'})
+  assert.throws(() => inspectMsix(badSig, '0.3.0', true))
+
   // GitHub Releases latest/download resolves MainPackage Uri to immutable /releases/download/vX.Y.Z/
+  const ghFeedBase = 'https://github.com/AFK-surf/offlook/releases/latest/download'
   const ghXml = makeAppInstaller(
-    {version: '0.3.0', feedBase: 'https://github.com/AFK-surf/offlook/releases/latest/download'},
+    {version: '0.3.0', feedBase: ghFeedBase},
     meta,
     'Offlook-0.3.0-windows-x64.msix'
   )
-  const parsedGh = validateAppInstallerXml(ghXml)
+  const parsedGh = validateAppInstallerXml(ghXml, {feedBase: ghFeedBase, version: '0.3.0'})
   assert.equal(parsedGh.uri, 'https://github.com/AFK-surf/offlook/releases/latest/download/Offlook.appinstaller')
   assert.equal(parsedGh.packageUri, 'https://github.com/AFK-surf/offlook/releases/download/v0.3.0/Offlook-0.3.0-windows-x64.msix')
 
   // Custom mirror keeps flat feedBase
+  const mirrorFeedBase = 'https://releases.example.com/offlook'
   const mirrorXml = makeAppInstaller(
-    {version: '0.3.0', feedBase: 'https://releases.example.com/offlook'},
+    {version: '0.3.0', feedBase: mirrorFeedBase},
     meta,
     'Offlook-0.3.0-windows-x64.msix'
   )
-  const parsedMirror = validateAppInstallerXml(mirrorXml)
+  const parsedMirror = validateAppInstallerXml(mirrorXml, {feedBase: mirrorFeedBase, version: '0.3.0'})
   assert.equal(parsedMirror.packageUri, 'https://releases.example.com/offlook/Offlook-0.3.0-windows-x64.msix')
 
-  // Reject malformed or tampered AppInstaller XML
+  // Reject malformed, mismatched, or element-injected AppInstaller XML
   assert.throws(() => validateAppInstallerXml(ghXml.replace('surf.afk.offlook', 'other.app')))
   assert.throws(() => validateAppInstallerXml(ghXml.replace('https://github.com', 'http://github.com')))
   assert.throws(() => validateAppInstallerXml(ghXml.replace('.msix', '.exe')))
+  assert.throws(() => validateAppInstallerXml(ghXml, {feedBase: ghFeedBase, version: '0.3.1'}))
+  assert.throws(() => validateAppInstallerXml(ghXml, {feedBase: mirrorFeedBase, version: '0.3.0'}))
+  assert.throws(() => validateAppInstallerXml(ghXml.replace('</AppInstaller>', '  <Dependencies />\n</AppInstaller>'), {feedBase: ghFeedBase, version: '0.3.0'}))
+  assert.throws(() => validateAppInstallerXml(ghXml.replace('</UpdateSettings>', '    <ForceUpdateFromAnyVersion>true</ForceUpdateFromAnyVersion>\n  </UpdateSettings>'), {feedBase: ghFeedBase, version: '0.3.0'}))
 
-  // macOS-only release inherits Offlook.appinstaller from latest live release
+  // macOS-only release inherits Offlook.appinstaller from the same Ed25519-verified Windows release
   const macOnly = fixture(t, {}, false, 'macos-arm64')
   macOnly.env.OFFLOOK_VERSION = '0.3.1'
   macOnly.env.OFFLOOK_BUILD_NUMBER = '215'
+  macOnly.env.OFFLOOK_FEED_BASE = ghFeedBase
   execFileSync('python3',['-I','-c',`
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]+'/macos-arm64.zip','w') as z:
@@ -551,4 +572,43 @@ with zipfile.ZipFile(sys.argv[1]+'/macos-arm64.zip','w') as z:
   const sums = readFileSync(join(macOnly.dir, 'release', 'SHA256SUMS.txt'), 'utf8')
   assert.ok(sums.includes(createHash('sha256').update(ghXml).digest('hex') + '  Offlook.appinstaller\n'))
   assert.ok(calls[2].some(arg => arg.endsWith('Offlook.appinstaller')))
+
+  // Tampered Offlook.appinstaller in the same release (foreign domain or injected <Dependencies>) fails closed before creating any draft
+  for (const badXml of [
+    ghXml.replace('https://github.com/AFK-surf/offlook/releases/download/v0.3.0/', 'https://evil.example.com/'),
+    ghXml.replace('</AppInstaller>', '  <Dependencies />\n</AppInstaller>'),
+  ]) {
+    const badClient = {
+      get: client.get,
+      getBytes: path => path === 'releases/assets/302' ? prevWinZip : Buffer.from(badXml, 'utf8'),
+      gh: assert.fail
+    }
+    await assert.rejects(publish(macOnly.env, macOnly.dir, false, badClient))
+  }
+
+  // If the latest verified Windows release has no Offlook.appinstaller, do NOT cross-page inherit an older one
+  const noAppInstRel = {
+    id: 31, tag_name: 'v0.3.0', draft: false, prerelease: false,
+    assets: [
+      {id: 301, name: 'latest-windows-x64.json'},
+      {id: 302, name: prevWinFeed.file},
+    ]
+  }
+  const olderRelWithAppInst = {
+    id: 29, tag_name: 'v0.2.9', draft: false, prerelease: false,
+    assets: [{id: 299, name: 'Offlook.appinstaller'}]
+  }
+  const skipCalls = []
+  const skipClient = {
+    get: path => {
+      if (path === 'releases?per_page=100') return [noAppInstRel, olderRelWithAppInst]
+      if (path === 'releases/latest') return noAppInstRel
+      if (path === 'releases/assets/301') return prevWinFeed
+      return null
+    },
+    getBytes: path => path === 'releases/assets/302' ? prevWinZip : assert.fail('must not fetch older AppInstaller'),
+    gh: (...args) => skipCalls.push(args)
+  }
+  const skipSummary = await publish(macOnly.env, macOnly.dir, false, skipClient)
+  assert.equal(skipSummary.feeds.includes('Offlook.appinstaller'), false)
 })

@@ -121,7 +121,19 @@ try {
             throw "MSIX SignerCertificate.Subject '$($sig.SignerCertificate.Subject)' != AppxManifest Publisher '$manifestPublisher'"
         }
 
-        # Best-effort local Add-AppxPackage check if supported on this Windows host (skipped cleanly on Server 2022 if sideloading/AppXSvc is unavailable).
+        foreach ($bin in @("offlook.exe", "offlook-cli.exe")) {
+            $binPath = Join-Path $unpackDir $bin
+            $binSig = Get-AuthenticodeSignature -LiteralPath $binPath
+            if ($binSig.Status -ne "Valid") {
+                throw "Unpacked $bin Authenticode status is '$($binSig.Status)' (expected Valid)"
+            }
+            if (-not $binSig.TimeStamperCertificate) {
+                throw "Unpacked $bin Authenticode signature is missing RFC3161 timestamp"
+            }
+        }
+
+        # Best-effort local Add-AppxPackage check if supported on this Windows host.
+        # Only swallow explicit host/policy codes (AppXSvc disabled or sideloading disallowed); fail on real package errors.
         if (Get-Command Add-AppxPackage -ErrorAction SilentlyContinue) {
             $installedPkg = $null
             $sideloaded = $false
@@ -130,15 +142,27 @@ try {
                 $installedPkg = Get-AppxPackage -Name "surf.afk.offlook" -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($installedPkg) { $sideloaded = $true }
             } catch {
-                Write-Host "verify-win-msix.ps1: Add-AppxPackage skipped on this runner ($($_.Exception.Message))"
+                $errMsg = $_.Exception.ToString()
+                $hr = if ($_.Exception.HResult) { '0x{0:X8}' -f ($_.Exception.HResult -band 0xFFFFFFFFL) } else { '' }
+                $envUnsupported = ($hr -in @('0x80070422', '0x80073CFF', '0x8007041D', '0x80070424')) -or
+                    ($errMsg -match '0x80070422|0x80073CFF|0x8007041D|0x80070424')
+                if ($envUnsupported) {
+                    Write-Host "verify-win-msix.ps1: Add-AppxPackage skipped on this runner ($hr $($_.Exception.Message))"
+                } else {
+                    throw
+                }
             }
             if ($sideloaded) {
                 try {
-                    $cliHelp = & offlook-cli.exe --help 2>&1
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Installed MSIX offlook-cli.exe --help failed (exit $LASTEXITCODE): $cliHelp"
+                    $aliasExe = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\offlook-cli.exe"
+                    if (-not (Test-Path -LiteralPath $aliasExe)) {
+                        throw "Installed MSIX did not register AppExecutionAlias at $aliasExe"
                     }
-                    Write-Host "verify-win-msix.ps1: Add-AppxPackage + offlook-cli.exe --help PASS"
+                    $cliHelp = & $aliasExe --help 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Installed MSIX $aliasExe --help failed (exit $LASTEXITCODE): $cliHelp"
+                    }
+                    Write-Host "verify-win-msix.ps1: Add-AppxPackage + $aliasExe --help PASS"
                 } finally {
                     Remove-AppxPackage -Package $installedPkg.PackageFullName -ErrorAction SilentlyContinue
                 }

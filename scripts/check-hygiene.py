@@ -35,7 +35,7 @@ ALLOWED_EMAIL_DOMAINS = (
 
 SKIP_DIRS = {".git", "out", ".pion", "__pycache__"}
 TEXT_SUFFIXES = {
-    ".pion", ".mjs", ".toml", ".yml", ".yaml", ".py", ".sh", ".ps1", ".md", ".txt", ".json",
+    ".pion", ".mjs", ".toml", ".yml", ".yaml", ".py", ".sh", ".ps1", ".md", ".txt", ".json", ".xml", ".appinstaller",
 }
 
 

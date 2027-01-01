@@ -179,7 +179,9 @@ pub fn main(world : World) -> Int {
 
   let exe = os::current_exe(world).unwrap_or("")
   let updates = installed_updates(exe)
-  let cli_path=companion_path(exe,os::os_name()=="windows")
+  let is_win = os::os_name() == "windows"
+  let local_app_data = if is_win { hostapi::env("LOCALAPPDATA") } else { "" }
+  let cli_path = companion_path(exe, is_win, local_app_data)
   let data_dir = resolve_data_dir()
   let downloads_dir = resolve_downloads_dir()
   let kr_dir = hostapi::env("OFFLOOK_KEYRING_DIR").trim()
@@ -539,6 +541,24 @@ fn executable_dir(exe : String) -> String {
   exe.slice(0,i)
 }
 
-fn companion_path(exe:String,windows:Bool)->String{
-  executable_dir(exe)+if windows{"offlook-cli.exe"}else{"offlook"}
+fn trim_trailing_sep(path : String) -> String {
+  let mut i = path.length()
+  while i > 0 && (path.code_unit_at(i - 1) == 47 || path.code_unit_at(i - 1) == 92) {
+    i = i - 1
+  }
+  path.slice(0, i)
+}
+
+fn companion_path(exe : String, windows : Bool, local_app_data : String) -> String {
+  if windows {
+    let norm = strs::to_ascii_lower(exe.replace("/", "\\"))
+    if norm.contains("\\windowsapps\\") {
+      let base = trim_trailing_sep(local_app_data.trim())
+      if base != "" {
+        return base + "\\Microsoft\\WindowsApps\\offlook-cli.exe"
+      }
+      return "offlook-cli.exe"
+    }
+  }
+  executable_dir(exe) + if windows { "offlook-cli.exe" } else { "offlook" }
 }

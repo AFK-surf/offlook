@@ -71,21 +71,29 @@ with zipfile.ZipFile(path) as z:
         sys.exit('Corrupt MSIX archive')
     names = z.namelist()
     norm = [n.replace('\\\\', '/').lower() for n in names]
+    if len(set(norm)) != len(norm):
+        sys.exit('Duplicate case-insensitive entry in MSIX archive')
     for req in ('appxmanifest.xml', 'offlook.exe', 'offlook-cli.exe', 'resources.pri'):
         if norm.count(req) != 1:
             sys.exit('Missing or duplicate MSIX entry: ' + req)
     for bad in ('resources/build.json', 'offlook-updater.exe'):
         if bad in norm:
             sys.exit('Forbidden MSIX entry: ' + bad)
-    if require_signed and norm.count('appxsignature.p7x') != 1:
-        sys.exit('Unsigned MSIX missing AppxSignature.p7x')
+    if require_signed:
+        if norm.count('appxsignature.p7x') != 1:
+            sys.exit('Unsigned MSIX missing AppxSignature.p7x')
+        sig_bytes = z.read(z.infolist()[norm.index('appxsignature.p7x')])
+        if len(sig_bytes) <= 4 or not sig_bytes.startswith(b'PKCX'):
+            sys.exit('Invalid AppxSignature.p7x header')
     m_idx = norm.index('appxmanifest.xml')
     info = z.infolist()[m_idx]
     if info.file_size > 65536:
         sys.exit('Oversized AppxManifest.xml')
     root = ET.fromstring(z.read(info))
-ns = {'m': 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'}
-ident = root.find('m:Identity', ns)
+ns_uri = 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'
+if root.tag != '{' + ns_uri + '}Package':
+    sys.exit('Unexpected AppxManifest root tag: ' + root.tag)
+ident = root.find('{' + ns_uri + '}Identity')
 if ident is None:
     sys.exit('Missing Identity in AppxManifest.xml')
 name = ident.attrib.get('Name', '')
@@ -113,16 +121,21 @@ export function inspectMsix(file, expectedVersion, requireSigned = false) {
   return JSON.parse(raw)
 }
 
+function appInstallerUrls(feedBase, version, msixFile) {
+  const base = (feedBase || '').replace(/\/+$/, '')
+  if (!/^https:\/\//i.test(base)) throw Error('Expected HTTPS feed base for AppInstaller')
+  const uri = base + '/' + APPINSTALLER_FILE
+  const packageUri = base.endsWith('/releases/latest/download')
+    ? base.replace(/\/releases\/latest\/download$/, '/releases/download/v' + version) + '/' + msixFile
+    : base + '/' + msixFile
+  return {uri, packageUri}
+}
+
 export function makeAppInstaller(info, msixMeta, msixFile) {
-  const feedBase = (info.feedBase || '').replace(/\/+$/, '')
-  if (!/^https:\/\//i.test(feedBase)) throw Error('Expected HTTPS feed base for AppInstaller')
   if (!msixMeta || msixMeta.name !== MSIX_PACKAGE_NAME || !msixMeta.publisher || !msixMeta.version) {
     throw Error('Invalid MSIX metadata for AppInstaller')
   }
-  const appInstallerUri = feedBase + '/' + APPINSTALLER_FILE
-  const packageUri = feedBase.endsWith('/releases/latest/download')
-    ? feedBase.replace(/\/releases\/latest\/download$/, '/releases/download/v' + info.version) + '/' + msixFile
-    : feedBase + '/' + msixFile
+  const {uri: appInstallerUri, packageUri} = appInstallerUrls(info.feedBase, info.version, msixFile)
   return [
     '<?xml version="1.0" encoding="utf-8"?>',
     '<AppInstaller',
@@ -146,6 +159,7 @@ export function makeAppInstaller(info, msixMeta, msixFile) {
 
 const validateAppInstallerScript = `
 import json, re, sys, xml.etree.ElementTree as ET
+expected_uri, expected_pkg_uri, expected_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 text = sys.stdin.read()
 if len(text) > 65536:
     sys.exit('Oversized AppInstaller XML')
@@ -153,6 +167,22 @@ root = ET.fromstring(text)
 ns = 'http://schemas.microsoft.com/appx/appinstaller/2018'
 if root.tag != '{' + ns + '}AppInstaller':
     sys.exit('Unexpected AppInstaller root tag: ' + root.tag)
+allowed_root_children = {'{' + ns + '}MainPackage', '{' + ns + '}UpdateSettings'}
+allowed_update_children = {'{' + ns + '}OnLaunch', '{' + ns + '}AutomaticBackgroundTask'}
+main_packages = []
+update_settings = []
+for child in list(root):
+    if child.tag not in allowed_root_children:
+        sys.exit('Forbidden AppInstaller child element: ' + child.tag)
+    if child.tag == '{' + ns + '}MainPackage':
+        main_packages.append(child)
+    elif child.tag == '{' + ns + '}UpdateSettings':
+        update_settings.append(child)
+        for sub in list(child):
+            if sub.tag not in allowed_update_children:
+                sys.exit('Forbidden UpdateSettings child element: ' + sub.tag)
+if len(main_packages) != 1 or len(update_settings) > 1:
+    sys.exit('AppInstaller must contain exactly one MainPackage and at most one UpdateSettings')
 ver_re = re.compile(r'^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$')
 def valid_ver(v):
     if not ver_re.match(v): return False
@@ -161,9 +191,7 @@ uri = root.attrib.get('Uri', '')
 ver = root.attrib.get('Version', '')
 if not valid_ver(ver) or not uri.startswith('https://'):
     sys.exit('Invalid AppInstaller root Uri or Version')
-mp = root.find('{' + ns + '}MainPackage')
-if mp is None:
-    sys.exit('Missing MainPackage in AppInstaller')
+mp = main_packages[0]
 name = mp.attrib.get('Name', '')
 pub = mp.attrib.get('Publisher', '')
 mp_ver = mp.attrib.get('Version', '')
@@ -173,13 +201,27 @@ if name != 'surf.afk.offlook' or not pub.strip() or mp_ver != ver or arch != 'x6
     sys.exit('Invalid MainPackage metadata in AppInstaller')
 if not mp_uri.startswith('https://') or not mp_uri.endswith('.msix'):
     sys.exit('Invalid MainPackage Uri in AppInstaller')
+if expected_uri and uri != expected_uri:
+    sys.exit('AppInstaller Uri mismatch: ' + uri)
+if expected_pkg_uri and mp_uri != expected_pkg_uri:
+    sys.exit('AppInstaller MainPackage Uri mismatch: ' + mp_uri)
+if expected_ver and ver != expected_ver:
+    sys.exit('AppInstaller Version mismatch: ' + ver)
 print(json.dumps({'name': name, 'publisher': pub, 'version': ver, 'architecture': arch, 'uri': uri, 'packageUri': mp_uri}))
 `
 
-export function validateAppInstallerXml(xmlText) {
+export function validateAppInstallerXml(xmlText, expected = null) {
+  let expectedUri = '', expectedPkgUri = '', expectedVer = ''
+  if (expected) {
+    expectedVer = msixVersion(expected.version)
+    const expectedFile = 'Offlook-' + expected.version + '-windows-x64.msix'
+    const urls = appInstallerUrls(expected.feedBase, expected.version, expectedFile)
+    expectedUri = urls.uri
+    expectedPkgUri = urls.packageUri
+  }
   const raw = execFileSync(
     'python3',
-    ['-I', '-c', validateAppInstallerScript],
+    ['-I', '-c', validateAppInstallerScript, expectedUri, expectedPkgUri, expectedVer],
     {input: xmlText, env: {PATH: process.env.PATH}, encoding: 'utf8'}
   )
   return JSON.parse(raw)
@@ -370,14 +412,6 @@ function findLatestPlatformFeed(liveReleases, platform) {
   return null
 }
 
-function findLatestAppInstaller(liveReleases) {
-  for (const rel of liveReleases) {
-    const asset = (rel.assets || []).find(a => a.name === APPINSTALLER_FILE)
-    if (asset) return {release: rel, asset}
-  }
-  return null
-}
-
 function buildTrustedPubkeys(info) {
   const map = new Map()
   for (const raw of [info.updateKeys.active, info.updateKeys.next]) {
@@ -451,18 +485,18 @@ async function publishDraft(client,info,out,installers,archives,feeds,sums,selec
       uploadFeeds.push(found.feedName)
       uploadSums.push(verified.sha256+'  '+verified.file)
       inherited.push({platform: other, version: verified.version, build: verified.build, file: verified.file})
-    }
-    if (!selected.includes('windows-x64')) {
-      const foundAppInst = findLatestAppInstaller(liveReleases)
-      if (foundAppInst) {
-        const rawAppInst = client.getBytes
-          ? await client.getBytes('releases/assets/'+foundAppInst.asset.id)
-          : await client.get('releases/assets/'+foundAppInst.asset.id, true)
-        const appInstBuf = Buffer.isBuffer(rawAppInst) ? rawAppInst : Buffer.from(rawAppInst)
-        validateAppInstallerXml(appInstBuf.toString('utf8'))
-        writeFileSync(join(out, APPINSTALLER_FILE), appInstBuf)
-        uploadFeeds.push(APPINSTALLER_FILE)
-        uploadSums.push(digest(appInstBuf)+'  '+APPINSTALLER_FILE)
+      if (other === 'windows-x64') {
+        const appInstAsset = (found.release.assets || []).find(a => a.name === APPINSTALLER_FILE)
+        if (appInstAsset) {
+          const rawAppInst = client.getBytes
+            ? await client.getBytes('releases/assets/'+appInstAsset.id)
+            : await client.get('releases/assets/'+appInstAsset.id, true)
+          const appInstBuf = Buffer.isBuffer(rawAppInst) ? rawAppInst : Buffer.from(rawAppInst)
+          validateAppInstallerXml(appInstBuf.toString('utf8'), {feedBase: info.feedBase, version: verified.version})
+          writeFileSync(join(out, APPINSTALLER_FILE), appInstBuf)
+          uploadFeeds.push(APPINSTALLER_FILE)
+          uploadSums.push(digest(appInstBuf)+'  '+APPINSTALLER_FILE)
+        }
       }
     }
   }
