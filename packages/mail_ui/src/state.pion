@@ -68,20 +68,29 @@ pub fn MailAppCallbacks::empty() -> MailAppCallbacks {
   }
 }
 
+///| Origin of an in-flight 5-second undoable send so undo/`SendFailed` restores the exact surface & recipients.
+#derive(Eq)
+pub enum PendingSendOrigin {
+  QuickReply(String, String, Bool)
+  ComposeModal(ComposeMode)
+}
+
 ///| Client-side metadata for an in-flight 5-second undoable send.
 #derive(Eq)
 pub struct PendingSendRecord {
   pub draft : mail_core::DraftPayload
   pub undo_id : Option[Int64]
   pub thread_id : String
-  pub is_reply : Bool
+  pub origin : PendingSendOrigin
 }
 
 ///| Compose dialog mode isolating New Mail drafts from Expanded Reply & Forward flows.
+///| Reply carries only threading headers (`account_id`, `thread_id`, `in_reply_to`, `references`);
+///| `To` and `Cc` are always read strictly from the visible editable modal fields.
 #derive(Eq)
 pub enum ComposeMode {
   NewMail
-  Reply(String, String, Option[String], Array[String], Array[mail_core::Address])
+  Reply(String, String, Option[String], Array[String])
   Forward(String, String)
 }
 
@@ -89,6 +98,7 @@ pub enum ComposeMode {
 pub struct SavedNewMailDraft {
   pub account_id : String
   pub to : String
+  pub cc : String
   pub subject : String
   pub body : String
 }
@@ -229,6 +239,8 @@ pub struct MailUiState {
   pub editing_rsvp_ids : signals::Signal[Array[String]]
   ///| Thread ID currently active in the inline quick reply editor (`None` = idle).
   pub reply_open_for : signals::Signal[Option[String]]
+  ///| Thread ID where the user explicitly switched to regular quick reply while an Agent draft is pending.
+  pub reply_override_agent : signals::Signal[Option[String]]
   ///| Whether quick reply targets Reply All (`true`, `A`) vs single Reply (`false`, `R`).
   pub reply_all : signals::Signal[Bool]
   ///| Exact `(account_id, thread_id)` currently bound to `reply_field` (prevents cross-thread leaks).
@@ -241,10 +253,13 @@ pub struct MailUiState {
   pub search_field : ui::Field
   pub reply_field : ui::Field
   pub compose_to_field : ui::Field
+  pub compose_cc_field : ui::Field
   pub compose_subject_field : ui::Field
   pub compose_body_field : ui::Field
   pub compose_account_id : signals::Signal[String]
   pub compose_to_error : signals::Signal[Bool]
+  pub compose_cc_error : signals::Signal[Bool]
+  pub compose_show_cc : signals::Signal[Bool]
   ///| Active compose modal mode (`NewMail` vs `Reply` vs `Forward`).
   pub compose_mode : signals::Signal[ComposeMode]
   ///| Preserved New Mail draft kept isolated from Reply / Forward.
@@ -393,6 +408,7 @@ fn make_state_core(
     allowed_images: signals::signal([]),
     editing_rsvp_ids: signals::signal([]),
     reply_open_for: signals::signal(None),
+    reply_override_agent: signals::signal(None),
     reply_all: signals::signal(false),
     reply_owner: ui::ref_new(init_owner),
     reply_drafts: Map::new(),
@@ -400,12 +416,15 @@ fn make_state_core(
     search_field: ui::Field::new(text=snap0.search_text),
     reply_field: ui::Field::new(),
     compose_to_field: ui::Field::new(),
+    compose_cc_field: ui::Field::new(),
     compose_subject_field: ui::Field::new(),
     compose_body_field: ui::Field::new(),
     compose_account_id: signals::signal(default_acct),
     compose_to_error: signals::signal(false),
+    compose_cc_error: signals::signal(false),
+    compose_show_cc: signals::signal(false),
     compose_mode: signals::signal(ComposeMode::NewMail),
-    new_mail_draft: ui::ref_new(SavedNewMailDraft::{ account_id: default_acct, to: "", subject: "", body: "" }),
+    new_mail_draft: ui::ref_new(SavedNewMailDraft::{ account_id: default_acct, to: "", cc: "", subject: "", body: "" }),
     last_list_scope: ui::ref_new(init_scope),
     add_step: signals::signal(AddAccountStep::PickProvider),
     oauth_client_id_field: ui::Field::new(),
@@ -607,6 +626,7 @@ pub fn MailUiState::sync_reply_owner(self : MailUiState, next_owner : Option[(St
   }
   self.save_current_reply_draft()
   self.reply_open_for.set(None)
+  self.reply_override_agent.set(None)
   self.reply_field.let_go()
   self.reply_owner.v = next_owner
   let next_txt = match next_owner {
@@ -807,7 +827,7 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
     }
     .SendCancelled(draft_id) => {
       match self.take_pending_send(draft_id) {
-        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.is_reply, thread_id=rec.thread_id)
+        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.origin, thread_id=rec.thread_id)
         None => ()
       }
       if self.snapshot.untracked().pending_undo_id is None {
@@ -817,7 +837,7 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
     }
     .SendFailed(draft_id, err) => {
       match self.take_pending_send(draft_id) {
-        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.is_reply, thread_id=rec.thread_id)
+        Some(rec) => self.restore_cancelled_draft(rec.draft, rec.origin, thread_id=rec.thread_id)
         None => ()
       }
       let msg = if err.trim() != "" { "发送失败：" + err } else { "发送失败，草稿已保留" }
@@ -846,47 +866,67 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
   }
 }
 
-///| Restores a cancelled draft back into the inline reply editor or compose modal.
-///| Reply drafts are always saved under their exact `(account_id, thread_id)` and ONLY populate
-///| the live `reply_field` if that exact thread is currently active.
+///| Restores a cancelled or failed draft back into its exact originating surface & recipients:
+///| - `QuickReply(aid, tid, reply_all)` saves under `(aid, tid)` and populates `reply_field` ONLY if active.
+///| - `ComposeModal(mode)` reopens the compose dialog with exact `to`, `cc`, `subject`, `body`, and `mode`,
+///|   preserving `new_mail_draft` untouched unless `mode == ComposeMode::NewMail`.
 pub fn MailUiState::restore_cancelled_draft(
   self : MailUiState,
   draft : mail_core::DraftPayload,
-  is_reply : Bool,
+  origin : PendingSendOrigin,
   thread_id~ : String = "",
 ) -> Unit {
-  if is_reply {
-    let target_tid = if thread_id != "" {
-      Some(thread_id)
-    } else {
-      self.snapshot.untracked().selected_thread_id
-    }
-    match target_tid {
-      Some(tid) => {
-        let key = thread_draft_key(draft.account_id, tid)
+  match origin {
+    .QuickReply(orig_aid, orig_tid, was_reply_all) => {
+      let target_aid = if orig_aid != "" { orig_aid } else { draft.account_id }
+      let target_tid = if orig_tid != "" {
+        orig_tid
+      } else if thread_id != "" {
+        thread_id
+      } else {
+        self.snapshot.untracked().selected_thread_id.unwrap_or("")
+      }
+      if target_tid != "" {
+        let key = thread_draft_key(target_aid, target_tid)
         self.reply_drafts.set(key, draft.body_text)
-        if self.reply_owner.v == Some((draft.account_id, tid)) {
+        if self.reply_owner.v == Some((target_aid, target_tid)) {
+          let snap = self.snapshot.untracked()
+          if pending_for(snap, target_tid) is Some(_) {
+            self.reply_override_agent.set(Some(target_tid))
+          }
+          self.reply_all.set(was_reply_all)
           self.reply_field.set(draft.body_text)
-          self.reply_open_for.set(Some(tid))
+          self.reply_open_for.set(Some(target_tid))
           self.reply_field.focus()
         }
       }
-      None => ()
     }
-  } else {
-    self.new_mail_draft.v = SavedNewMailDraft::{
-      account_id: draft.account_id,
-      to: join_email_list(draft.to),
-      subject: draft.subject,
-      body: draft.body_text,
+    .ComposeModal(orig_mode) => {
+      if self.compose_mode.untracked() == ComposeMode::NewMail && orig_mode != ComposeMode::NewMail {
+        self.save_new_mail_draft_if_active()
+      }
+      let to_str = join_email_list(draft.to)
+      let cc_str = join_email_list(draft.cc)
+      if orig_mode == ComposeMode::NewMail {
+        self.new_mail_draft.v = SavedNewMailDraft::{
+          account_id: draft.account_id,
+          to: to_str,
+          cc: cc_str,
+          subject: draft.subject,
+          body: draft.body_text,
+        }
+      }
+      self.compose_mode.set(orig_mode)
+      self.compose_account_id.set(draft.account_id)
+      self.compose_to_field.set(to_str)
+      self.compose_cc_field.set(cc_str)
+      self.compose_show_cc.set(!draft.cc.is_empty())
+      self.compose_subject_field.set(draft.subject)
+      self.compose_body_field.set(draft.body_text)
+      self.compose_to_error.set(false)
+      self.compose_cc_error.set(false)
+      self.compose_dialog.show()
     }
-    self.compose_mode.set(ComposeMode::NewMail)
-    self.compose_account_id.set(draft.account_id)
-    self.compose_to_field.set(join_email_list(draft.to))
-    self.compose_subject_field.set(draft.subject)
-    self.compose_body_field.set(draft.body_text)
-    self.compose_to_error.set(false)
-    self.compose_dialog.show()
   }
 }
 
@@ -970,7 +1010,7 @@ fn MailUiState::sync_undo_toast(self : MailUiState, snap : mail_core::MailboxSna
         intent=comma_ui::Intent::Info,
         ms=mail_core::undo_send_window_ms.to_double(),
         id="offlook-undo",
-        action_label="撤销 ⌘Z",
+        action_label=if is_mac_platform() { "撤销 ⌘Z" } else { "撤销 Ctrl+Z" },
         on_action=fn() { self.trigger_undo(Some(uid)) },
       )
     }
@@ -1074,6 +1114,7 @@ pub fn MailUiState::save_new_mail_draft_if_active(self : MailUiState) -> Unit {
     self.new_mail_draft.v = SavedNewMailDraft::{
       account_id: self.compose_account_id.untracked(),
       to: self.compose_to_field.text(),
+      cc: self.compose_cc_field.text(),
       subject: self.compose_subject_field.text(),
       body: self.compose_body_field.text(),
     }
@@ -1084,7 +1125,7 @@ pub fn MailUiState::save_new_mail_draft_if_active(self : MailUiState) -> Unit {
 pub fn MailUiState::clear_new_mail_draft(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   let default_acct = if snap.accounts.length() > 0 { snap.accounts[0].id } else { "" }
-  self.new_mail_draft.v = SavedNewMailDraft::{ account_id: default_acct, to: "", subject: "", body: "" }
+  self.new_mail_draft.v = SavedNewMailDraft::{ account_id: default_acct, to: "", cc: "", subject: "", body: "" }
 }
 
 ///| Opens the New Mail compose dialog (`C`), restoring any saved New Mail draft without leaking Reply/Forward edits.
@@ -1105,6 +1146,8 @@ pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
     }
     self.compose_account_id.set(acct)
     self.compose_to_field.set(saved.to)
+    self.compose_cc_field.set(saved.cc)
+    self.compose_show_cc.set(saved.cc.trim() != "")
     self.compose_subject_field.set(saved.subject)
     self.compose_body_field.set(saved.body)
     self.compose_mode.set(ComposeMode::NewMail)
@@ -1116,11 +1159,12 @@ pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
     self.compose_account_id.set(preferred)
   }
   self.compose_to_error.set(false)
+  self.compose_cc_error.set(false)
   self.compose_dialog.show()
 }
 
 ///| Expands the current quick reply into the full compose dialog without overwriting the New Mail draft.
-///| Preserves reply headers (`in_reply_to`, `references`, `cc`), multi-recipient `to`, and quoted context.
+///| Preserves reply headers (`in_reply_to`, `references`), populates visible editable `To` and `Cc` fields, and quotes context.
 pub fn MailUiState::expand_reply_to_compose(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if snap.accounts.is_empty() || snap.active_messages.is_empty() {
@@ -1155,13 +1199,16 @@ pub fn MailUiState::expand_reply_to_compose(self : MailUiState) -> Unit {
   }
   self.reply_field.let_go()
   self.compose_mode.set(
-    ComposeMode::Reply(sel.account_id, sel.thread_id, base_draft.in_reply_to, base_draft.references, base_draft.cc),
+    ComposeMode::Reply(sel.account_id, sel.thread_id, base_draft.in_reply_to, base_draft.references),
   )
   self.compose_account_id.set(base_draft.account_id)
   self.compose_to_field.set(join_email_list(base_draft.to))
+  self.compose_cc_field.set(join_email_list(base_draft.cc))
+  self.compose_show_cc.set(!base_draft.cc.is_empty())
   self.compose_subject_field.set(base_draft.subject)
   self.compose_body_field.set(full_body)
   self.compose_to_error.set(false)
+  self.compose_cc_error.set(false)
   self.compose_dialog.show()
 }
 
@@ -1181,6 +1228,8 @@ pub fn MailUiState::open_forward(self : MailUiState) -> Unit {
   self.compose_mode.set(ComposeMode::Forward(sel.account_id, sel.thread_id))
   self.compose_account_id.set(last.account_id)
   self.compose_to_field.set("")
+  self.compose_cc_field.set("")
+  self.compose_show_cc.set(false)
   let subj = if ascii_lower(last.subject).starts_with("fwd:") {
     last.subject
   } else {
@@ -1191,6 +1240,7 @@ pub fn MailUiState::open_forward(self : MailUiState) -> Unit {
   let fwd_body = "\n\n---------- 转发邮件 ----------\n发件人：\{last.from.display()} <\{last.from.email}>\n主题：\{last.subject}\n\n\{main_body}"
   self.compose_body_field.set(fwd_body)
   self.compose_to_error.set(false)
+  self.compose_cc_error.set(false)
   self.compose_dialog.show()
 }
 
@@ -1376,7 +1426,7 @@ pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unre
 }
 
 ///| Marks all unread messages in the current visible view as read using the snapshot's watermark.
-///| When `已加星` filter is active, scopes strictly to starred threads in the visible scope.
+///| When `已加星` sidebar filter is active, emits `MarkAllStarredRead` so the store uses exact visible thread scope.
 pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if self.search_field.text() != snap.search_text {
@@ -1386,17 +1436,11 @@ pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
     return
   }
   let wm = if snap.snapshot_watermark_ms > 0L { snap.snapshot_watermark_ms } else { (self.now_ms)() }
-  let effective_query = if self.filter_starred.untracked() {
-    let base_q = snap.search_text.trim().to_string()
-    if base_q == "" {
-      "is:starred in:\{folder_query_token(snap.active_folder)}"
-    } else {
-      "is:starred \{base_q}"
-    }
+  if self.filter_starred.untracked() {
+    self.emit(.MarkAllStarredRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
   } else {
-    snap.search_text
+    self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
   }
-  self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, effective_query, wm))
 }
 
 ///| Begins lightweight inline rename for an account inside the Manage Accounts modal.
@@ -1442,13 +1486,17 @@ pub fn MailUiState::toggle_star_selected(self : MailUiState) -> Unit {
 }
 
 ///| Opens/focuses the bottom quick reply editor for the visible selected thread.
-///| No-op if the selected thread is currently owned by a pending Agent draft review card.
+///| On a thread with regular messages + a pending Agent draft, switches to the regular quick reply composer
+///| while keeping the Agent draft untouched (user can switch back anytime).
 pub fn MailUiState::open_reply(self : MailUiState, reply_all~ : Bool = false) -> Unit {
   let snap = self.snapshot.untracked()
+  if snap.active_messages.is_empty() {
+    return
+  }
   match self.visible_selected_thread_untracked() {
     Some(t) => {
       if pending_for(snap, t.thread_id) is Some(_) {
-        return
+        self.reply_override_agent.set(Some(t.thread_id))
       }
       self.sync_reply_owner(Some((t.account_id, t.thread_id)))
       self.reply_all.set(reply_all)
@@ -1465,6 +1513,9 @@ pub fn MailUiState::close_reply(self : MailUiState) -> Unit {
   if self.reply_open_for.untracked() is Some(_) {
     self.reply_open_for.set(None)
   }
+  if self.reply_override_agent.untracked() is Some(_) {
+    self.reply_override_agent.set(None)
+  }
   if self.reply_field.focused() {
     self.reply_field.let_go()
   }
@@ -1478,7 +1529,7 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
     Some(t) => t
     None => return
   }
-  if pending_for(snap, sel.thread_id) is Some(_) {
+  if pending_for(snap, sel.thread_id) is Some(_) && self.reply_override_agent.untracked() != Some(sel.thread_id) {
     return
   }
   if self.reply_owner.v != Some((sel.account_id, sel.thread_id)) {
@@ -1499,21 +1550,23 @@ pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   }
   self.ensure_message_expanded(last.id)
   self.draft_seq.v = self.draft_seq.v + 1
+  let is_reply_all = self.reply_all.untracked()
   let draft = match
   mail_core::reply_draft(
     msgs,
     snap.accounts,
     "reply-\{self.draft_seq.v}",
     body,
-    reply_all=self.reply_all.untracked(),
+    reply_all=is_reply_all,
   ) {
     Some(d) => d
     None => return
   }
-  self.record_pending_send(draft, sel.thread_id, true)
+  self.record_pending_send(draft, sel.thread_id, PendingSendOrigin::QuickReply(sel.account_id, sel.thread_id, is_reply_all))
   self.reply_drafts.remove(thread_draft_key(sel.account_id, sel.thread_id))
   self.reply_field.set("")
   self.reply_open_for.set(None)
+  self.reply_override_agent.set(None)
   self.reply_field.let_go()
   self.emit(.QueueSend(draft))
 }
@@ -1523,14 +1576,14 @@ pub fn MailUiState::record_pending_send(
   self : MailUiState,
   draft : mail_core::DraftPayload,
   thread_id : String,
-  is_reply : Bool,
+  origin : PendingSendOrigin,
 ) -> Unit {
   let cur = self.pending_sends.untracked()
   let next : Array[PendingSendRecord] = []
   for r in cur {
     next.push(r)
   }
-  next.push(PendingSendRecord::{ draft, undo_id: None, thread_id, is_reply })
+  next.push(PendingSendRecord::{ draft, undo_id: None, thread_id, origin })
   self.pending_sends.set(next)
 }
 

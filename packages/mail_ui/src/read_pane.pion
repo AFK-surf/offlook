@@ -101,13 +101,16 @@ pub fn read_pane(
       by_hand=true,
     )
 
-    // Bottom pinned `ai_input_node`-style quick reply composer (shown ONLY when a regular visible thread
-    // is selected and no Agent pending draft card is active for it)
+    // Bottom pinned `ai_input_node`-style quick reply composer:
+    // shown when a regular visible thread is selected and either no Agent draft is pending
+    // OR the user explicitly switched to regular reply (`reply_override_agent`).
     panel.pick(
       fn() {
         let snap = state.snapshot.get()
         match cur_thread.get() {
-          Some(t) if !t.thread_id.starts_with("agent-") && pending_for(snap, t.thread_id) is None =>
+          Some(t) if !t.thread_id.starts_with("agent-") &&
+          !snap.active_messages.is_empty() &&
+          (pending_for(snap, t.thread_id) is None || state.reply_override_agent.get() == Some(t.thread_id)) =>
           Some((t.account_id, t.thread_id))
           _ => None
         }
@@ -151,13 +154,9 @@ fn read_top_bar(
     .gap(view::Live::Is(6.0))
 
     let has_sel = fn() -> Bool { cur_thread.get() is Some(_) }
-    let has_agent_card = fn() -> Bool {
-      match cur_thread.get() {
-        Some(t) => pending_for(state.snapshot.get(), t.thread_id) is Some(_)
-        None => false
-      }
+    let can_quick_reply = fn() -> Bool {
+      has_sel() && !state.snapshot.get().active_messages.is_empty()
     }
-    let can_quick_reply = fn() -> Bool { has_sel() && !has_agent_card() }
     let sel_is_archive = fn() -> Bool {
       match cur_thread.get() {
         Some(t) => t.folder == .Archive
@@ -1551,6 +1550,35 @@ fn pinned_quick_reply_bar(
               .allow_ellipsis(view::Live::Is(true))
               .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
             })
+
+            // When overriding a pending Agent draft, provide an explicit button to return to the Agent card
+            row.pick(
+              fn() { pending_for(state.snapshot.get(), tid) },
+              fn(back_slot : view::View, pending : Option[mail_core::AgentDraft]) -> Unit {
+                match pending {
+                  Some(a) => {
+                    let _ = comma_ui::button_node(
+                      back_slot,
+                      fn() { "回到 \{a.actor} 草稿" },
+                      fn() {
+                        state.save_current_reply_draft()
+                        state.reply_override_agent.set(None)
+                        state.reply_open_for.set(None)
+                        state.reply_field.let_go()
+                        state.review_request.set(a.draft.draft_id)
+                      },
+                      hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                      size=comma_ui::Size::Xs,
+                      height=24.0,
+                      words=comma_tokens::type_micro,
+                    )
+                  }
+                  None => ()
+                }
+              },
+              at_once=true,
+              contents=true,
+            )
           })
         },
       )

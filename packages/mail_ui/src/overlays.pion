@@ -172,8 +172,9 @@ fn parse_email_list(raw : String) -> Option[Array[mail_core::Address]] {
 }
 
 ///| Validates and submits the compose form via `AppCommand::QueueSend`.
-///| Supports multi-recipient `to` lists, preserves reply headers (`in_reply_to`, `references`, `cc`)
-///| in `ComposeMode::Reply`, and isolates New Mail drafts from Reply/Forward sends.
+///| Strictly reads user-visible `To` and `Cc` fields (never injects hidden recipients),
+///| preserves reply headers (`in_reply_to`, `references`) in `ComposeMode::Reply`,
+///| and isolates New Mail drafts from Reply/Forward sends.
 fn submit_compose(state : MailUiState) -> Unit {
   let to_addrs = match parse_email_list(state.compose_to_field.text()) {
     Some(xs) => xs
@@ -181,6 +182,20 @@ fn submit_compose(state : MailUiState) -> Unit {
       state.compose_to_error.set(true)
       state.compose_to_field.focus()
       return
+    }
+  }
+  let cc_raw = state.compose_cc_field.text().trim().to_string()
+  let raw_cc_addrs : Array[mail_core::Address] = if cc_raw == "" {
+    []
+  } else {
+    match parse_email_list(cc_raw) {
+      Some(xs) => xs
+      None => {
+        state.compose_cc_error.set(true)
+        state.compose_show_cc.set(true)
+        state.compose_cc_field.focus()
+        return
+      }
     }
   }
   let snap = state.snapshot.untracked()
@@ -200,28 +215,28 @@ fn submit_compose(state : MailUiState) -> Unit {
     return
   }
   state.compose_to_error.set(false)
+  state.compose_cc_error.set(false)
+  // Deduplicate Cc against To
+  let to_keys : Map[String, Bool] = Map::new()
+  for a in to_addrs {
+    to_keys.set(ascii_lower(a.email), true)
+  }
+  let cc_addrs : Array[mail_core::Address] = []
+  for c in raw_cc_addrs {
+    let k = ascii_lower(c.email)
+    if !to_keys.contains(k) {
+      to_keys.set(k, true)
+      cc_addrs.push(c)
+    }
+  }
   let subj = state.compose_subject_field.text().trim().to_string()
   let body = state.compose_body_field.text().trim().to_string()
   state.draft_seq.v = state.draft_seq.v + 1
   let mode = state.compose_mode.untracked()
-  let (cc_addrs, in_reply_to, references, reply_tid, is_reply) = match mode {
-    .Reply(_aid, tid, irt, refs, cc) => {
-      let to_keys : Map[String, Bool] = Map::new()
-      for a in to_addrs {
-        to_keys.set(ascii_lower(a.email), true)
-      }
-      let dedup_cc : Array[mail_core::Address] = []
-      for c in cc {
-        let k = ascii_lower(c.email)
-        if !to_keys.contains(k) {
-          to_keys.set(k, true)
-          dedup_cc.push(c)
-        }
-      }
-      (dedup_cc, irt, refs, tid, true)
-    }
-    .Forward(_, _) => ([], None, [], "", false)
-    .NewMail => ([], None, [], "", false)
+  let (in_reply_to, references, reply_tid) = match mode {
+    .Reply(_aid, tid, irt, refs) => (irt, refs, tid)
+    .Forward(_, _) => (None, [], "")
+    .NewMail => (None, [], "")
   }
   let draft = mail_core::DraftPayload::{
     draft_id: "compose-\{state.draft_seq.v}",
@@ -234,27 +249,34 @@ fn submit_compose(state : MailUiState) -> Unit {
     references,
     ical_reply: None,
   }
-  state.record_pending_send(draft, reply_tid, is_reply)
+  state.record_pending_send(draft, reply_tid, PendingSendOrigin::ComposeModal(mode))
   match mode {
     .NewMail => {
       state.clear_new_mail_draft()
       state.compose_to_field.set("")
+      state.compose_cc_field.set("")
+      state.compose_show_cc.set(false)
       state.compose_subject_field.set("")
       state.compose_body_field.set("")
     }
-    .Reply(aid, tid, _, _, _) => {
+    .Reply(aid, tid, _, _) => {
       state.reply_drafts.remove(thread_draft_key(aid, tid))
       if state.reply_owner.v == Some((aid, tid)) {
         state.reply_field.set("")
         state.reply_open_for.set(None)
+        state.reply_override_agent.set(None)
         state.reply_field.let_go()
       }
       state.compose_to_field.set("")
+      state.compose_cc_field.set("")
+      state.compose_show_cc.set(false)
       state.compose_subject_field.set("")
       state.compose_body_field.set("")
     }
     .Forward(_, _) => {
       state.compose_to_field.set("")
+      state.compose_cc_field.set("")
+      state.compose_show_cc.set(false)
       state.compose_subject_field.set("")
       state.compose_body_field.set("")
     }
@@ -288,7 +310,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
     fn() {
       match state.compose_mode.get() {
         .NewMail => "新邮件"
-        .Reply(_, _, _, _, _) => "回复邮件"
+        .Reply(_, _, _, _) => "回复邮件"
         .Forward(_, _) => "转发邮件"
       }
     },
@@ -394,14 +416,82 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
           let _ = comma_ui::input_node(
             slot,
             state.compose_to_field,
-            placeholder="邮箱地址",
+            placeholder="邮箱地址，多个以逗号分隔",
             label="收件人",
             size=comma_ui::ControlSize::ControlSm,
             invalid=fn() { state.compose_to_error.get() },
             edited=fn(_) { state.compose_to_error.set(false) },
           )
         })
+
+        // Show subtle "抄送" toggle when Cc row is collapsed
+        row.pick(
+          fn() { !state.compose_show_cc.get() && state.compose_cc_field.text() == "" },
+          fn(cc_btn_slot : view::View, show_toggle : Bool) -> Unit {
+            if show_toggle {
+              let _ = comma_ui::button_node(
+                cc_btn_slot,
+                fn() { "抄送" },
+                fn() {
+                  state.compose_show_cc.set(true)
+                  state.compose_cc_field.focus()
+                },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=28.0,
+                words=comma_tokens::type_mini,
+              )
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
       })
+
+      // Visible & editable Cc field (shown automatically when Cc is non-empty or user clicks "抄送")
+      body.pick(
+        fn() { state.compose_show_cc.get() || state.compose_cc_field.text() != "" },
+        fn(cc_slot : view::View, show_cc : Bool) -> Unit {
+          if show_cc {
+            let _ = cc_slot.box(fn(row : view::View) -> Unit {
+              let _ = row
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(12.0))
+
+              let _ = row.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl.width(view::Live::Is(Some(42.0))).shrink(view::Live::Is(0.0))
+                let _ = comma_ui::text_node(
+                  lbl,
+                  fn() { "抄送" },
+                  role=comma_tokens::type_mini,
+                  ink=fn() {
+                    let c = comma_ui::colors()
+                    if state.compose_cc_error.get() { c.text_error_primary } else { c.text_tertiary }
+                  },
+                  one_line=true,
+                )
+              })
+
+              let _ = row.box(fn(slot : view::View) -> Unit {
+                let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = comma_ui::input_node(
+                  slot,
+                  state.compose_cc_field,
+                  placeholder="抄送邮箱（可选，多个以逗号分隔）",
+                  label="抄送",
+                  size=comma_ui::ControlSize::ControlSm,
+                  invalid=fn() { state.compose_cc_error.get() },
+                  edited=fn(_) { state.compose_cc_error.set(false) },
+                )
+              })
+            })
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
 
       // Subject field
       let _ = body.box(fn(row : view::View) -> Unit {
@@ -442,7 +532,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
         fn() {
           match state.compose_mode.get() {
             .NewMail => "关闭后保留草稿"
-            .Reply(_, _, _, _, _) => "发送后同步清空该会话快捷回复草稿"
+            .Reply(_, _, _, _) => "发送后同步清空该会话快捷回复草稿"
             .Forward(_, _) => "转发不影响已保存的新邮件草稿"
           }
         },

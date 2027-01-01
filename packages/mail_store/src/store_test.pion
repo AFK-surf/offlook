@@ -1974,3 +1974,150 @@ test "R6 regressions: cancel unsent reverse read op (0 RPC) and atomic SQLite ro
 
   let _ = store.close()
 }
+
+test "PR13 R3 P1-1: starred MarkAllRead matches visible scope across (a) read starred parent, (b) archived starred parent, (c) search + starred, (d) direct is:starred search + watermark + 5s undo" {
+  let store = match MailStore::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let acc = mail_core::Account::{
+    id: "acc-p1",
+    provider: .Gmail,
+    email: "lin@example.com",
+    display_name: "Lin",
+    local_label: "",
+    status: .Idle,
+    cursor: None,
+    muted: false,
+  }
+  assert(store.upsert_account(acc).is_ok())
+
+  let mk = fn(
+    id : String,
+    mid : String,
+    irt : Option[String],
+    folder : mail_core::FolderKind,
+    from_email : String,
+    subj : String,
+    unread : Bool,
+    starred : Bool,
+    ts : Int64,
+  ) -> mail_core::Message {
+    mail_core::Message::{
+      id,
+      account_id: "acc-p1",
+      folder,
+      message_id: mid,
+      in_reply_to: irt,
+      references: match irt { Some(r) => [r]; None => [] },
+      from: mail_core::Address::new(from_email, from_email),
+      to: [mail_core::Address::new("Lin", "lin@example.com")],
+      cc: [],
+      subject: subj,
+      body_text: "Body \{id}",
+      body_html: None,
+      sent_at_ms: ts,
+      unread,
+      starred,
+      attachments: [],
+      invite: None,
+      ical_raw: None,
+      is_bulk: false,
+    }
+  }
+
+  // Case (a): Thread A in Inbox has STARRED READ parent (a1) + UNSTARRED UNREAD child reply (a2)
+  assert(store.upsert_messages([mk("a1", "<a1@ex>", None, .Inbox, "maya@example.org", "Thread A", false, true, 1000L)], now_ms=1000L).is_ok())
+  assert(store.upsert_messages([mk("a2", "<a2@ex>", Some("<a1@ex>"), .Inbox, "maya@example.org", "Re: Thread A", true, false, 1100L)], now_ms=1100L).is_ok())
+
+  // Case (a) second visible starred unread thread: Thread B in Inbox (starred + unread directly)
+  assert(store.upsert_messages([mk("b1", "<b1@ex>", None, .Inbox, "kenji@example.com", "Thread B", true, true, 1200L)], now_ms=1200L).is_ok())
+
+  // Case (b): Thread C has STARRED ARCHIVED parent (c1) + UNSTARRED UNREAD Inbox child (c2)
+  // In Inbox list, c1 is NOT in Inbox so Thread C is NOT starred in Inbox!
+  assert(store.upsert_messages([mk("c1", "<c1@ex>", None, .Archive, "kenji@example.com", "Thread C", false, true, 1300L)], now_ms=1300L).is_ok())
+  assert(store.upsert_messages([mk("c2", "<c2@ex>", Some("<c1@ex>"), .Inbox, "maya@example.org", "Re: Thread C", true, false, 1400L)], now_ms=1400L).is_ok())
+
+  // Unstarred unread Inbox thread D (must NEVER be touched by starred mark-all-read)
+  assert(store.upsert_messages([mk("d1", "<d1@ex>", None, .Inbox, "kenji@example.com", "Thread D", true, false, 1500L)], now_ms=1500L).is_ok())
+
+  // --- Verify (a) & (b): Inbox + starred_only=true ---
+  let snap_inbox = match store.query_snapshot(Some("acc-p1"), .Inbox, "", None, 2000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let mut visible_starred_unread = 0
+  for th in snap_inbox.threads {
+    if th.starred && th.unread_count > 0 {
+      visible_starred_unread = visible_starred_unread + 1
+    }
+  }
+  assert(visible_starred_unread == 2)
+
+  let (uid_ab, ch_ab) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-p1"), "", snap_inbox.snapshot_watermark_ms, now_ms=2000L, undo_ttl_ms=5000L, starred_only=true) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(ch_ab.length() == 2)
+  assert(!is_msg_unread(store, "acc-p1", "a2"))
+  assert(!is_msg_unread(store, "acc-p1", "b1"))
+  assert(is_msg_unread(store, "acc-p1", "c2"))
+  assert(is_msg_unread(store, "acc-p1", "d1"))
+  assert(store.undo_by_id(uid_ab, 2500L) == Ok(true))
+  assert(is_msg_unread(store, "acc-p1", "a2"))
+  assert(is_msg_unread(store, "acc-p1", "b1"))
+
+  // --- Verify (c): Search `from:kenji` + starred_only=true ---
+  let snap_kenji = match store.query_snapshot(Some("acc-p1"), .Inbox, "from:kenji", None, 3000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let mut vis_kenji_starred_unread = 0
+  for th in snap_kenji.threads {
+    if th.starred && th.unread_count > 0 {
+      vis_kenji_starred_unread = vis_kenji_starred_unread + 1
+    }
+  }
+  assert(vis_kenji_starred_unread == 1)
+  let (uid_c, ch_c) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-p1"), "from:kenji", snap_kenji.snapshot_watermark_ms, now_ms=3000L, undo_ttl_ms=5000L, starred_only=true) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(ch_c.length() == 1)
+  assert(!is_msg_unread(store, "acc-p1", "b1"))
+  assert(is_msg_unread(store, "acc-p1", "c2"))
+  assert(is_msg_unread(store, "acc-p1", "d1"))
+  assert(store.undo_by_id(uid_c, 3200L) == Ok(true))
+  assert(is_msg_unread(store, "acc-p1", "b1"))
+
+  // --- Verify (d): Direct search `is:starred` (starred_only=false) ---
+  assert(store.upsert_messages([mk("e1", "<e1@ex>", None, .Inbox, "maya@example.org", "Thread E", true, true, 3500L)], now_ms=3500L).is_ok())
+  let snap_direct = match store.query_snapshot(Some("acc-p1"), .Inbox, "is:starred", None, 4000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let mut vis_direct_unread = 0
+  for th in snap_direct.threads {
+    if th.unread_count > 0 {
+      vis_direct_unread = vis_direct_unread + 1
+    }
+  }
+  assert(vis_direct_unread == 2)
+  let (uid_d, ch_d) = match
+  store.mark_all_read_in_scope(.Inbox, Some("acc-p1"), "is:starred", snap_direct.snapshot_watermark_ms, now_ms=4000L, undo_ttl_ms=5000L, starred_only=false) {
+    Ok(r) => r
+    Err(e) => panic(e.message())
+  }
+  assert(ch_d.length() == 2)
+  assert(!is_msg_unread(store, "acc-p1", "b1"))
+  assert(!is_msg_unread(store, "acc-p1", "e1"))
+  assert(is_msg_unread(store, "acc-p1", "a2"))
+  assert(is_msg_unread(store, "acc-p1", "c2"))
+  assert(store.undo_by_id(uid_d, 4200L) == Ok(true))
+  assert(is_msg_unread(store, "acc-p1", "b1"))
+  assert(is_msg_unread(store, "acc-p1", "e1"))
+
+  let _ = store.close()
+}

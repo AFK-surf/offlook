@@ -194,154 +194,161 @@ pub fn sidebar_pane(
       corner=comma_tokens::radius_md,
     )
 
-    // Folder navigation list
-    let _ = side.box(fn(folders : view::View) -> Unit {
-      let _ = folders.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+    // Scrollable middle navigation region (folders + accounts) so 600pt-tall windows never squeeze footer
+    let _ = comma_ui::scroll_area_node(
+      side,
+      fn(nav_body : view::View) -> Unit {
+        let _ = nav_body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
 
-      // 收件箱
-      sidebar_folder_row(
-        folders,
-        "收件箱",
-        comma_icons::outlined_arrow_inbox,
-        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Inbox },
-        fn() {
-          state.set_filter_starred(false)
-          state.sidebar_drawer_open.set(false)
-          if state.snapshot.untracked().active_folder != .Inbox {
-            state.emit(.SelectFolder(.Inbox))
-          }
-        },
-        count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
-        brand_badge=true,
-      )
+        // Folder navigation list
+        let _ = nav_body.box(fn(folders : view::View) -> Unit {
+          let _ = folders.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
 
-      // 已加星
-      sidebar_folder_row(
-        folders,
-        "已加星",
-        icon_star_outlined,
-        fn() { state.filter_starred.get() },
-        fn() {
-          state.set_filter_starred(true)
-          state.sidebar_drawer_open.set(false)
-          if state.snapshot.untracked().active_folder != .Inbox {
-            state.emit(.SelectFolder(.Inbox))
-          }
-        },
-        count=fn() { starred_thread_count(state.snapshot.get()) },
-        brand_badge=false,
-      )
-
-      // 草稿
-      sidebar_folder_row(
-        folders,
-        "草稿",
-        comma_icons::outlined_file_text,
-        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Drafts },
-        fn() {
-          state.set_filter_starred(false)
-          state.sidebar_drawer_open.set(false)
-          state.emit(.SelectFolder(.Drafts))
-        },
-        count=fn() { folder_unread_count(state.snapshot.get(), .Drafts) },
-      )
-
-      // 已发送
-      sidebar_folder_row(
-        folders,
-        "已发送",
-        comma_icons::outlined_send,
-        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Sent },
-        fn() {
-          state.set_filter_starred(false)
-          state.sidebar_drawer_open.set(false)
-          state.emit(.SelectFolder(.Sent))
-        },
-      )
-
-      // 归档
-      sidebar_folder_row(
-        folders,
-        "归档",
-        comma_icons::outlined_archive_1,
-        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Archive },
-        fn() {
-          state.set_filter_starred(false)
-          state.sidebar_drawer_open.set(false)
-          state.emit(.SelectFolder(.Archive))
-        },
-      )
-
-      // 回收站
-      sidebar_folder_row(
-        folders,
-        "回收站",
-        comma_icons::outlined_trash_can,
-        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Trash },
-        fn() {
-          state.set_filter_starred(false)
-          state.sidebar_drawer_open.set(false)
-          state.emit(.SelectFolder(.Trash))
-        },
-      )
-    })
-
-    // 0.5pt divider separating folders and accounts
-    let _ = comma_ui::divider_node(side, inset=2.0)
-
-    // Accounts section
-    let _ = side.box(fn(accts_wrap : view::View) -> Unit {
-      let _ = accts_wrap
-      .fills_across(view::Live::Is(true))
-      .grow(view::Live::Is(1.0))
-      .shrink(view::Live::Is(1.0))
-      .min_height(view::Live::Is(Some(0.0)))
-      .gap(view::Live::Is(6.0))
-
-      let _ = accts_wrap.box(fn(hdr : view::View) -> Unit {
-        let _ = hdr
-        .row(view::Live::Is(true))
-        .fills_across(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::Is((8.0, 2.0, 6.0, 2.0)))
-
-        let _ = hdr.box(fn(lbl : view::View) -> Unit {
-          let _ = lbl
-          .grow(view::Live::Is(1.0))
-          .words(
-            view::Live::Is("账号"),
-            look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
+          // 收件箱
+          sidebar_folder_row(
+            folders,
+            "收件箱",
+            comma_icons::outlined_arrow_inbox,
+            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Inbox },
+            fn() {
+              state.set_filter_starred(false)
+              state.sidebar_drawer_open.set(false)
+              if state.snapshot.untracked().active_folder != .Inbox {
+                state.emit(.SelectFolder(.Inbox))
+              }
+            },
+            count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
+            brand_badge=true,
           )
-          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-        })
 
-        // Show subtle "全部" reset link only when filtered to a single account
-        hdr.show(fn() { state.snapshot.get().active_account_id is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
-          let _ = comma_ui::button_node(
-            slot,
-            fn() { "全部" },
-            fn() { state.emit(.SelectAccount(None)) },
-            hierarchy=comma_ui::Hierarchy::LinkColor,
-            size=comma_ui::Size::Xs,
-            words=comma_tokens::type_mini,
+          // 已加星
+          sidebar_folder_row(
+            folders,
+            "已加星",
+            icon_star_outlined,
+            fn() { state.filter_starred.get() },
+            fn() {
+              state.set_filter_starred(true)
+              state.sidebar_drawer_open.set(false)
+              if state.snapshot.untracked().active_folder != .Inbox {
+                state.emit(.SelectFolder(.Inbox))
+              }
+            },
+            count=fn() { starred_thread_count(state.snapshot.get()) },
+            brand_badge=false,
+          )
+
+          // 草稿
+          sidebar_folder_row(
+            folders,
+            "草稿",
+            comma_icons::outlined_file_text,
+            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Drafts },
+            fn() {
+              state.set_filter_starred(false)
+              state.sidebar_drawer_open.set(false)
+              state.emit(.SelectFolder(.Drafts))
+            },
+            count=fn() { folder_unread_count(state.snapshot.get(), .Drafts) },
+          )
+
+          // 已发送
+          sidebar_folder_row(
+            folders,
+            "已发送",
+            comma_icons::outlined_send,
+            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Sent },
+            fn() {
+              state.set_filter_starred(false)
+              state.sidebar_drawer_open.set(false)
+              state.emit(.SelectFolder(.Sent))
+            },
+          )
+
+          // 归档
+          sidebar_folder_row(
+            folders,
+            "归档",
+            comma_icons::outlined_archive_1,
+            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Archive },
+            fn() {
+              state.set_filter_starred(false)
+              state.sidebar_drawer_open.set(false)
+              state.emit(.SelectFolder(.Archive))
+            },
+          )
+
+          // 回收站
+          sidebar_folder_row(
+            folders,
+            "回收站",
+            comma_icons::outlined_trash_can,
+            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Trash },
+            fn() {
+              state.set_filter_starred(false)
+              state.sidebar_drawer_open.set(false)
+              state.emit(.SelectFolder(.Trash))
+            },
           )
         })
-      })
 
-      let _ = accts_wrap.box(fn(list : view::View) -> Unit {
-        let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
-        list.each(
-          fn() { state.snapshot.get().accounts },
-          fn(a : mail_core::Account) { a.id },
-          fn(slot : view::View, acct_sig : signals::Signal[mail_core::Account]) -> Unit {
-            let aid = acct_sig.untracked().id
-            sidebar_account_row(slot, state, aid, acct_sig)
-          },
-          at_once=true,
-          contents=true,
-        )
-      })
-    })
+        // 0.5pt divider separating folders and accounts
+        let _ = comma_ui::divider_node(nav_body, inset=2.0)
+
+        // Accounts section
+        let _ = nav_body.box(fn(accts_wrap : view::View) -> Unit {
+          let _ = accts_wrap
+          .fills_across(view::Live::Is(true))
+          .gap(view::Live::Is(6.0))
+
+          let _ = accts_wrap.box(fn(hdr : view::View) -> Unit {
+            let _ = hdr
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((8.0, 2.0, 6.0, 2.0)))
+
+            let _ = hdr.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .grow(view::Live::Is(1.0))
+              .words(
+                view::Live::Is("账号"),
+                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
+              )
+              .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+
+            // Show subtle "全部" reset link only when filtered to a single account
+            hdr.show(fn() { state.snapshot.get().active_account_id is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+              let _ = comma_ui::button_node(
+                slot,
+                fn() { "全部" },
+                fn() { state.emit(.SelectAccount(None)) },
+                hierarchy=comma_ui::Hierarchy::LinkColor,
+                size=comma_ui::Size::Xs,
+                words=comma_tokens::type_mini,
+              )
+            })
+          })
+
+          let _ = accts_wrap.box(fn(list : view::View) -> Unit {
+            let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+            list.each(
+              fn() { state.snapshot.get().accounts },
+              fn(a : mail_core::Account) { a.id },
+              fn(slot : view::View, acct_sig : signals::Signal[mail_core::Account]) -> Unit {
+                let aid = acct_sig.untracked().id
+                sidebar_account_row(slot, state, aid, acct_sig)
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        })
+      },
+      label="文件夹与账号",
+      by_hand=true,
+    )
 
     // Quiet bottom footer bar: manage accounts, light/dark toggle, settings menu
     let _ = comma_ui::divider_node(side, inset=0.0)
@@ -349,6 +356,7 @@ pub fn sidebar_pane(
       let _ = foot
       .row(view::Live::Is(true))
       .fills_across(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::Is((2.0, 2.0, 2.0, 0.0)))
       .gap(view::Live::Is(4.0))

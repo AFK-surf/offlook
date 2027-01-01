@@ -58,6 +58,7 @@ pub enum AppCommand {
   TrashThreads(Array[String])
   SetRead(Array[String], Bool)
   MarkAllRead(FolderKind, Option[String], String, Int64)
+  MarkAllStarredRead(FolderKind, Option[String], String, Int64)
   SetStarred(String, Bool)
   QueueSend(DraftPayload)
   ReviewAgentDraft(String)

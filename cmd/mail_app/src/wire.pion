@@ -300,6 +300,14 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
       json::field("q", json::JsonValue::JStr(search_text)),
       json::field("wm", json::JsonValue::JInt(watermark_ms)),
     ])
+    .MarkAllStarredRead(folder, aid, search_text, watermark_ms) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("mark_all_starred_read")),
+      json::field("f", json::JsonValue::JStr(folder_str(folder))),
+      json::field("id", enc_opt_str(aid)),
+      json::field("q", json::JsonValue::JStr(search_text)),
+      json::field("wm", json::JsonValue::JInt(watermark_ms)),
+    ])
     .SetStarred(tid, starred) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("set_starred")),
@@ -373,6 +381,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.SetRead(j_strs(doc, "tids"), j_bool(doc, "v")))
   } else if t == "mark_all_read" {
     Some(.MarkAllRead(str_folder(j_str(doc, "f")), j_opt_str(doc, "id"), j_str(doc, "q"), j_i64(doc, "wm")))
+  } else if t == "mark_all_starred_read" {
+    Some(.MarkAllStarredRead(str_folder(j_str(doc, "f")), j_opt_str(doc, "id"), j_str(doc, "q"), j_i64(doc, "wm")))
   } else if t == "set_starred" {
     Some(.SetStarred(j_str(doc, "tid"), j_bool(doc, "v")))
   } else if t=="review_agent"{Some(.ReviewAgentDraft(j_str(doc,"id")))}else if t=="confirm_agent"{Some(.ConfirmAgentDraft(j_str(doc,"id"),j_str(doc,"body")))}

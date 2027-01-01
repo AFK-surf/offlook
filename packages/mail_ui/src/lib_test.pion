@@ -1701,19 +1701,22 @@ test "P0-1: Agent draft Cmd+Enter strictly requires Agent field focus (search, e
   t.key(ui::key_escape)
   step_frames(t)
 
-  // Case 3: Pressing R while Agent review card owns thread must NOT open unmounted reply or confirm Agent draft
+  // Case 3: Pressing R on a thread with regular messages + pending Agent draft switches to regular reply
+  // (keeping Agent draft intact), and Cmd+Enter sends regular reply — NEVER approving Agent draft!
   t.key(ui::key_of_char('r'))
   step_frames(t)
-  if state.reply_open_for.untracked() is Some(_) {
-    panic("expected R not to open hidden quick reply while Agent card owns thread")
+  if state.reply_override_agent.untracked() != Some(tid) {
+    panic("expected R to switch to regular quick reply without deleting Agent draft")
   }
   t.key(ui::key_code_enter, mods=ui::mod_cmd)
   step_frames(t)
   for c in cmds {
     if c is .ConfirmAgentDraft(_, _) {
-      panic("Cmd+Enter after R on Agent-owned thread must NOT approve Agent draft")
+      panic("Cmd+Enter while regular reply is open must NOT approve Agent draft")
     }
   }
+  t.key(ui::key_escape)
+  step_frames(t)
 
   // Case 4: Focusing the Agent draft field + Cmd+Enter DOES confirm
   let f = match state.agent_fields.get("agent-p0") {
@@ -1798,7 +1801,7 @@ test "P0-2: Snapshot auto-switch on archive or account change never leaks reply 
     references: [],
     ical_reply: None,
   }
-  state.restore_cancelled_draft(other_draft, true, thread_id=tid0)
+  state.restore_cancelled_draft(other_draft, PendingSendOrigin::QuickReply(acct0, tid0, false), thread_id=tid0)
   if state.reply_field.text() != "gmail draft" {
     panic("cancelled draft from another thread must NOT overwrite active reply_field")
   }
@@ -2108,17 +2111,26 @@ test "P2-2: Narrow windows (800x600 and 640x600) collapse sidebar into drawer wi
     step_frames(t)
     assert_comma_clean(t, "narrow-\{w}x\{h}")
 
-    // Sidebar is collapsed by default; tapping drawer toggle opens it, Esc closes it
+    // Sidebar is collapsed by default; tapping drawer toggle opens it with ZERO squeeze faults, Esc closes it
     assert_not_contains_text(t, "写邮件")
     t.tap_by_name("展开导航栏")
     step_frames(t)
     assert_contains_text(t, "写邮件")
     assert_contains_text(t, "草稿")
+    assert_comma_clean(t, "narrow-drawer-open-\{w}x\{h}")
     t.key(ui::key_escape)
     step_frames(t)
     assert_not_contains_text(t, "写邮件")
     t.dispose()
   }
+
+  // Also verify wide inline sidebar at 960x600 has ZERO squeeze faults (R3 P2-1)
+  let wide_short = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t_wide = make_tester(wide_short, w=960.0, h=600.0, body_slot=demo_body_slot())
+  step_frames(t_wide)
+  assert_contains_text(t_wide, "写邮件")
+  assert_comma_clean(t_wide, "wide-inline-960x600")
+  t_wide.dispose()
 }
 
 test "P2-3: Non-macOS (Windows platform=3) shortcuts help shows Ctrl instead of ⌘" {
@@ -2133,5 +2145,306 @@ test "P2-3: Non-macOS (Windows platform=3) shortcuts help shows Ctrl instead of 
   assert_contains_text(t, "Ctrl + ↵")
   assert_contains_text(t, "Ctrl + Z")
   assert_not_contains_text(t, "⌘")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // R3 P2-3: Archive undo toast on Windows shows "撤销 Ctrl+Z", NEVER "撤销 ⌘Z"
+  t.key(ui::key_of_char('e'))
+  step_frames(t)
+  assert_contains_text(t, "撤销 Ctrl+Z")
+  assert_not_contains_text(t, "撤销 ⌘Z")
+  t.dispose()
+}
+
+test "R3 P0-1: Expanded Reply All exposes visible editable Cc field and never sends hidden Cc" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let base = MailUiState::demo().snapshot.untracked()
+  let orig_msgs = base.active_messages
+  let last_idx = orig_msgs.length() - 1
+  let patched_msgs : Array[mail_core::Message] = []
+  for i, m in orig_msgs {
+    if i == last_idx {
+      patched_msgs.push(mail_core::Message::{
+        ..m,
+        cc: [mail_core::Address::new("Extra", "extra@example.org")],
+      })
+    } else {
+      patched_msgs.push(m)
+    }
+  }
+  let snap = mail_core::MailboxSnapshot::{ ..base, active_messages: patched_msgs }
+  let state = MailUiState::new(
+    snapshot=signals::signal(snap),
+    on_command=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+    theme_mode=signals::signal(ThemeMode::Light),
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Press A -> expand to compose dialog -> Cc field MUST be visibly rendered containing extra@example.org
+  t.key(ui::key_of_char('a'))
+  step_frames(t)
+  state.expand_reply_to_compose()
+  t.advance(300.0)
+  step_frames(t)
+  assert_contains_text(t, "抄送")
+  let mut cc_sem_visible = false
+  for n in t.semantics() {
+    if n.label == "抄送" && n.value == "extra@example.org" && !n.hidden && n.rect.2 > 0.0 && n.rect.3 > 0.0 {
+      cc_sem_visible = true
+      break
+    }
+  }
+  if !cc_sem_visible {
+    panic("expected visible editable Cc field with value 'extra@example.org' in semantic tree")
+  }
+  if state.compose_cc_field.text() != "extra@example.org" {
+    panic("expected visible Cc field to contain 'extra@example.org', got '\{state.compose_cc_field.text()}'")
+  }
+
+  // Invalid Cc blocks send with visible error
+  state.compose_to_field.set("only@example.com")
+  state.compose_cc_field.set("not-an-email")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  if !sent.is_empty() || !state.compose_cc_error.untracked() {
+    panic("expected invalid Cc address to block send and set compose_cc_error")
+  }
+
+  // User edits To to only@example.com and clears visible Cc -> sent draft MUST have empty Cc!
+  state.compose_cc_field.set("")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  if sent.length() != 1 {
+    panic("expected 1 queued send")
+  }
+  if sent[0].to.length() != 1 || sent[0].to[0].email != "only@example.com" || !sent[0].cc.is_empty() {
+    panic("expected cleared Cc field to send ZERO hidden Cc, got \{sent[0].cc.length()} cc")
+  }
+  t.dispose()
+}
+
+test "R3 P0-2 + P1-2: Undo and SendFailed restore exact ComposeModal recipients and never clobber New Mail draft on Forward undo" {
+  let sent : Array[mail_core::DraftPayload] = []
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c) {
+      match c {
+        .QueueSend(d) => sent.push(d)
+        _ => ()
+      }
+    },
+  )
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Part A (P0-2): A -> expand -> narrow To to single recipient -> send -> undo (Cmd+Z) -> resend -> MUST keep single recipient!
+  t.key(ui::key_of_char('a'))
+  step_frames(t)
+  state.expand_reply_to_compose()
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_to_field.set("only@example.com")
+  state.compose_cc_field.set("")
+  state.compose_body_field.set("精确单人发送")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  assert(sent.length() == 1 && sent[0].to.length() == 1 && sent[0].to[0].email == "only@example.com")
+
+  // Undo send via Cmd+Z -> MUST reopen ComposeModal with exact edited recipient only@example.com
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  if !state.compose_dialog.is_open() {
+    panic("expected undoing expanded reply to reopen ComposeModal")
+  }
+  if state.compose_to_field.text() != "only@example.com" {
+    panic("expected restored ComposeModal To to remain 'only@example.com', got '\{state.compose_to_field.text()}'")
+  }
+  // Resend via Cmd+Enter -> MUST still target ONLY only@example.com!
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  assert(sent.length() == 2 && sent[1].to.length() == 1 && sent[1].to[0].email == "only@example.com")
+
+  // Inject SendFailed for the 2nd send -> MUST also restore exact ComposeModal with only@example.com
+  state.apply_event(.SendFailed(sent[1].draft_id, "SMTP 550"))
+  t.advance(300.0)
+  step_frames(t)
+  assert(state.compose_dialog.is_open() && state.compose_to_field.text() == "only@example.com")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Part B (P1-2): C write "original" -> Esc -> F write "forward" -> Send -> Cmd+Z -> Esc -> C -> MUST still have "original"!
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_to_field.set("orig@example.com")
+  state.compose_subject_field.set("Original Subj")
+  state.compose_body_field.set("original")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  t.key(ui::key_of_char('f'))
+  t.advance(300.0)
+  step_frames(t)
+  state.compose_to_field.set("fwd@example.org")
+  state.compose_body_field.set("forward")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Undo the forward send -> reopens Forward modal, NOT overwriting new_mail_draft
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.advance(300.0)
+  step_frames(t)
+  assert(state.compose_dialog.is_open() && state.compose_body_field.text() == "forward")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Press C -> original New Mail draft MUST be intact!
+  t.key(ui::key_of_char('c'))
+  t.advance(300.0)
+  step_frames(t)
+  if state.compose_to_field.text() != "orig@example.com" || state.compose_body_field.text() != "original" {
+    panic("expected undoing Forward NOT to clobber saved New Mail draft, got to='\{state.compose_to_field.text()}' body='\{state.compose_body_field.text()}'")
+  }
+  t.dispose()
+}
+
+test "R3 P1-3: Pending Agent draft still allows R/A regular reply without deleting Agent draft and isolates Cmd+Enter" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let base = MailUiState::demo().snapshot.untracked()
+  let tid = base.threads[0].thread_id
+  let draft = mail_core::DraftPayload::{
+    draft_id: "agent-r3",
+    account_id: base.threads[0].account_id,
+    to: [mail_core::Address::new("Maya", "maya@example.org")],
+    cc: [],
+    subject: "Re: 设计评审",
+    body_text: "Agent 建议的回复",
+    in_reply_to: None,
+    references: [],
+    ical_reply: None,
+  }
+  let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
+  let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), pending_drafts: [a] }
+  let state = MailUiState::new(snapshot=signals::signal(snap), on_command=fn(c) { cmds.push(c) })
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // Press R -> opens regular quick reply while Agent draft stays untouched
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  assert_contains_text(t, "回到 Claude 草稿")
+  assert(state.snapshot.untracked().pending_drafts.length() == 1)
+
+  // Type regular reply and press Cmd+Enter -> emits QueueSend (NEVER ConfirmAgentDraft!)
+  state.reply_field.set("我自己写的回复")
+  t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  step_frames(t)
+  let mut saw_queue = false
+  let mut saw_confirm = false
+  for c in cmds {
+    match c {
+      .QueueSend(d) if d.body_text == "我自己写的回复" => saw_queue = true
+      .ConfirmAgentDraft(_, _) => saw_confirm = true
+      _ => ()
+    }
+  }
+  if !saw_queue || saw_confirm {
+    panic("expected regular quick reply Cmd+Enter to emit QueueSend and NEVER ConfirmAgentDraft")
+  }
+  t.dispose()
+}
+
+test "R3 P1-4: Opening drawer in narrow window then resizing to >=960pt auto-closes drawer and unlocks shortcuts" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, w=800.0, h=600.0, body_slot=demo_body_slot())
+  step_frames(t)
+  let tid0 = state.snapshot.untracked().selected_thread_id
+
+  // Open drawer in narrow window
+  t.tap_by_name("展开导航栏")
+  step_frames(t)
+  assert(state.sidebar_drawer_open.untracked())
+
+  // Resize window wider (>= 960pt) -> drawer flag auto-clears and main shortcuts work immediately!
+  t.resize(1200.0, 800.0)
+  step_frames(t)
+  if state.sidebar_drawer_open.untracked() {
+    panic("expected resizing to wide window >=960pt to auto-close sidebar_drawer_open")
+  }
+  t.key(ui::key_of_char('j'))
+  step_frames(t)
+  if state.snapshot.untracked().selected_thread_id == tid0 {
+    panic("expected main J shortcut to work after resizing from narrow open drawer to wide window")
+  }
+  t.dispose()
+}
+
+fn wcag_channel(c8 : Int64) -> Double {
+  let s = c8.to_double() / 255.0
+  if s <= 0.03928 {
+    s / 12.92
+  } else {
+    let base = (s + 0.055) / 1.055
+    // Fast accurate approximation of pow(base, 2.4) for WCAG sRGB linearization (error < 0.002)
+    base * base * (base.sqrt())
+  }
+}
+
+fn wcag_luminance(rgba : Int64) -> Double {
+  let r = (rgba >> 24) & 0xFFL
+  let g = (rgba >> 16) & 0xFFL
+  let b = (rgba >> 8) & 0xFFL
+  0.2126 * wcag_channel(r) + 0.7152 * wcag_channel(g) + 0.0722 * wcag_channel(b)
+}
+
+fn wcag_contrast(fg : Int64, bg : Int64) -> Double {
+  let l1 = wcag_luminance(fg)
+  let l2 = wcag_luminance(bg)
+  let hi = if l1 > l2 { l1 } else { l2 }
+  let lo = if l1 > l2 { l2 } else { l1 }
+  (hi + 0.05) / (lo + 0.05)
+}
+
+test "R3 P2-2: Search input placeholder uses high-contrast ink (>= 4.5:1) in light and dark modes" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  if t.find("搜索全部邮件") is None {
+    panic("expected search placeholder '搜索全部邮件' to be rendered")
+  }
+  let light_fg = search_placeholder_ink()
+  let light_bg = comma_ui::colors().bg_primary
+  let light_ratio = wcag_contrast(light_fg, light_bg)
+  if light_ratio < 4.5 {
+    panic("expected light search placeholder contrast >= 4.5:1, got \{light_ratio} (fg=\{light_fg}, bg=\{light_bg})")
+  }
+  assert_comma_clean(t, "search-placeholder-light")
+
+  state.theme_mode.set(ThemeMode::Dark)
+  step_frames(t)
+  let dark_fg = search_placeholder_ink()
+  let dark_bg = comma_ui::colors().bg_primary
+  let dark_ratio = wcag_contrast(dark_fg, dark_bg)
+  if dark_ratio < 4.5 {
+    panic("expected dark search placeholder contrast >= 4.5:1, got \{dark_ratio} (fg=\{dark_fg}, bg=\{dark_bg})")
+  }
+  assert_comma_clean(t, "search-placeholder-dark")
   t.dispose()
 }

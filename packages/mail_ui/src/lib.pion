@@ -48,6 +48,17 @@ pub fn MailAppView(
     None => ()
   }
 
+  // Automatically collapse narrow drawer flag when resizing back to a wide window (>= 960pt)
+  root.reacts(
+    fn() { is_narrow_window() },
+    fn(narrow : Bool) -> Unit {
+      if !narrow && state.sidebar_drawer_open.untracked() {
+        state.sidebar_drawer_open.set(false)
+      }
+    },
+    at_start=false,
+  )
+
   let shell = root
   .fill()
   .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
@@ -96,7 +107,7 @@ pub fn MailAppView(
               if comma_ui::is_dark() { c.main_panel_bg } else { c.bg_primary }
             }))
 
-            list_pane(workbench, state)
+            list_pane(workbench, layer, state)
             let _ = comma_ui::divider_node(workbench, vertical=true)
             read_pane(workbench, layer, state, body_slot?=body_slot)
           })
@@ -111,7 +122,13 @@ pub fn MailAppView(
                 let _ = backdrop
                 .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
                 .row(view::Live::Is(true))
-                .ground(view::Live::By(fn() { comma_ui::colors().bg_overlay }))
+                .ground(view::Live::By(fn() {
+                  if comma_ui::is_dark() {
+                    comma_tokens::palette_alpha_black30
+                  } else {
+                    comma_tokens::palette_alpha_black10
+                  }
+                }))
 
                 let _ = backdrop.box(fn(drawer : view::View) -> Unit {
                   let _ = drawer
@@ -264,7 +281,7 @@ pub fn MailAppView(
       state.settings_menu_open.set(false)
       return true
     }
-    if state.sidebar_drawer_open.untracked() {
+    if is_narrow_window() && state.sidebar_drawer_open.untracked() {
       state.sidebar_drawer_open.set(false)
       return true
     }
@@ -344,11 +361,11 @@ fn is_narrow_window() -> Bool {
   ww > 0.0 && ww < 960.0
 }
 
-///| True when main workspace shortcuts are eligible (no open menu/drawer/modal and at least one account bound).
+///| True when main workspace shortcuts are eligible (no open menu/visible narrow drawer/modal and at least one account bound).
 fn can_run_main_shortcut(state : MailUiState) -> Bool {
   !state.settings_menu_open.untracked() &&
   !state.compose_from_menu_open.untracked() &&
-  !state.sidebar_drawer_open.untracked() &&
+  !(is_narrow_window() && state.sidebar_drawer_open.untracked()) &&
   !state.has_modal_open() &&
   !state.snapshot.untracked().accounts.is_empty()
 }

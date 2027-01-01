@@ -194,5 +194,50 @@ pub fn main(world : World) -> Int {
     }
     io_println(world, "OK: \{out_path}")
   }
+
+  // 9. Compose modal with visible Cc field (expanded Reply All, light mode)
+  let compose_cc_path = "\{out_dir}/offlook-compose-cc-light.png"
+  if !film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.open_reply(reply_all=true)
+      state.expand_reply_to_compose()
+      state.compose_cc_field.set("design-review@example.org")
+      state.compose_show_cc.set(true)
+    },
+    path=compose_cc_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+    theme=mail_ui::comma_theme,
+  ) {
+    io_println(world, "FAIL: failed to render \{compose_cc_path}")
+    return 1
+  }
+  io_println(world, "OK: \{compose_cc_path}")
+
+  // 10. Narrow window (800x600) with sidebar drawer open (zero squeeze)
+  let narrow_drawer_path = "\{out_dir}/offlook-narrow-drawer-light.png"
+  if !film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.sidebar_drawer_open.set(true)
+    },
+    path=narrow_drawer_path,
+    w=800.0,
+    h=600.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+    theme=mail_ui::comma_theme,
+  ) {
+    io_println(world, "FAIL: failed to render \{narrow_drawer_path}")
+    return 1
+  }
+  io_println(world, "OK: \{narrow_drawer_path}")
   0
 }

@@ -1188,7 +1188,12 @@ pub fn build_demo_state(
         messages_ref.v = updated
         emit(.SnapshotUpdated(make_snap()))
       }
-      .MarkAllRead(folder, acct_opt, q_raw, _watermark_ms) => {
+      .MarkAllRead(folder, acct_opt, q_raw, _watermark_ms) |
+      .MarkAllStarredRead(folder, acct_opt, q_raw, _watermark_ms) => {
+        let starred_only = match cmd {
+          .MarkAllStarredRead(_, _, _, _) => true
+          _ => false
+        }
         let q_trimmed = q_raw.trim().to_string()
         let searching = q_trimmed != ""
         let query = mail_core::parse_query(q_trimmed)
@@ -1196,24 +1201,8 @@ pub fn build_demo_state(
           emit(.SnapshotUpdated(make_snap()))
           return
         }
-        let starred_msg_ids : Map[String, Bool] = Map::new()
-        if query.is_starred == Some(true) {
-          let built = mail_core::build_threads(messages_ref.v)
-          for th in built {
-            if th.starred {
-              for mid in th.message_ids {
-                starred_msg_ids.set("\{th.account_id}\n\{mid}", true)
-              }
-            }
-          }
-        }
-        let check_query = if query.is_starred == Some(true) {
-          mail_core::SearchQuery::{ ..query, is_starred: None }
-        } else {
-          query
-        }
-        let changed_keys : Array[String] = []
-        let updated : Array[mail_core::Message] = []
+        // Compute the exact same matched message set as `build_snapshot`
+        let matched : Array[mail_core::Message] = []
         for m in messages_ref.v {
           let acct_ok = if !query.accounts.is_empty() {
             true
@@ -1223,18 +1212,36 @@ pub fn build_demo_state(
               None => true
             }
           }
-          let star_ok = if query.is_starred == Some(true) {
-            m.starred || starred_msg_ids.contains("\{m.account_id}\n\{m.id}")
-          } else {
-            true
-          }
           let scope_ok = if searching {
-            (folder == .Trash || m.folder != .Trash) && star_ok && mail_core::matches_message(check_query, m)
+            (folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m)
           } else {
             m.folder == folder
           }
-          if m.unread && acct_ok && scope_ok {
-            changed_keys.push("\{m.account_id}\n\{m.id}")
+          if acct_ok && scope_ok {
+            matched.push(m)
+          }
+        }
+        let target_keys : Map[String, Bool] = Map::new()
+        if starred_only {
+          let built = mail_core::build_threads(matched)
+          for th in built {
+            if th.starred {
+              for mid in th.message_ids {
+                target_keys.set("\{th.account_id}\n\{mid}", true)
+              }
+            }
+          }
+        } else {
+          for m in matched {
+            target_keys.set("\{m.account_id}\n\{m.id}", true)
+          }
+        }
+        let changed_keys : Array[String] = []
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          let key = "\{m.account_id}\n\{m.id}"
+          if m.unread && target_keys.contains(key) {
+            changed_keys.push(key)
             updated.push(mail_core::Message::{ ..m, unread: false })
           } else {
             updated.push(m)
