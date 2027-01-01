@@ -31,10 +31,32 @@ export function validateMsix(file) {
     }
   }
   if (eocd < 0) throw Error('Invalid MSIX file ' + file)
-  const count = bytes.readUInt16LE(eocd + 10)
-  const cdSize = bytes.readUInt32LE(eocd + 12)
-  const cdOffset = bytes.readUInt32LE(eocd + 16)
-  if (cdOffset + cdSize > eocd) throw Error('Invalid MSIX file ' + file)
+  let count = bytes.readUInt16LE(eocd + 10)
+  let cdSize = bytes.readUInt32LE(eocd + 12)
+  let cdOffset = bytes.readUInt32LE(eocd + 16)
+  let cdLimit = eocd
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff || count === 0xffff) {
+    if (eocd < 20 || bytes.readUInt32LE(eocd - 20) !== 0x07064b50) {
+      throw Error('Invalid MSIX file ' + file)
+    }
+    const z64OffBig = bytes.readBigUInt64LE(eocd - 12)
+    if (z64OffBig > BigInt(eocd - 20)) throw Error('Invalid MSIX file ' + file)
+    const z64Off = Number(z64OffBig)
+    if (z64Off + 56 > eocd - 20 || bytes.readUInt32LE(z64Off) !== 0x06064b50) {
+      throw Error('Invalid MSIX file ' + file)
+    }
+    const countBig = bytes.readBigUInt64LE(z64Off + 32)
+    const cdSizeBig = bytes.readBigUInt64LE(z64Off + 40)
+    const cdOffsetBig = bytes.readBigUInt64LE(z64Off + 48)
+    if (countBig > 0x7fffffffn || cdOffsetBig + cdSizeBig > z64OffBig) {
+      throw Error('Invalid MSIX file ' + file)
+    }
+    count = Number(countBig)
+    cdSize = Number(cdSizeBig)
+    cdOffset = Number(cdOffsetBig)
+    cdLimit = z64Off
+  }
+  if (cdOffset + cdSize > cdLimit) throw Error('Invalid MSIX file ' + file)
   let pos = cdOffset
   let manifests = 0
   for (let i = 0; i < count; i++) {
@@ -165,7 +187,8 @@ export async function sign(files, env = process.env, run = spawnSync, wait = sle
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, ...rest] = process.argv.slice(2)
   const files = resolveTargets(rest)
-  if (mode === '--verify') verify(files)
+  if (mode === '--validate') { /* resolveTargets already validated every target */ }
+  else if (mode === '--verify') verify(files)
   else if (mode === '--require-signing') await sign(files)
-  else throw Error('Use --require-signing or --verify with a directory or --files <pe...>')
+  else throw Error('Use --validate, --require-signing or --verify with a directory or --files <pe|msix...>')
 }
