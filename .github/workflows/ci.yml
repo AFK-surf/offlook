@@ -29,16 +29,16 @@ jobs:
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           echo "PION_CACHE_DIR=${{ runner.temp }}/pion-cas" >> "$GITHUB_ENV"
 
-      - name: Checkout Mail
+      - name: Checkout Offlook
         timeout-minutes: 1
         uses: actions/checkout@v4
         with:
-          path: mail
+          path: offlook
           persist-credentials: false
 
       - name: Check repository hygiene
         timeout-minutes: 1
-        run: python3 mail/scripts/check-hygiene.py
+        run: python3 offlook/scripts/check-hygiene.py
 
       - name: Fetch prebuilt Pion toolchain
         id: pion
@@ -78,9 +78,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-${{ hashFiles('mail/pion.toml', 'mail/packages/**', 'mail/cmd/**') }}
+          key: pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
           restore-keys: |
-            pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-
+            pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-
             pion-cas-linux-x86_64-${{ env.PION_SHA }}-
 
       - name: Bootstrap pionc2
@@ -139,7 +139,7 @@ jobs:
 
       - name: Format, check, and test
         timeout-minutes: 3
-        working-directory: mail
+        working-directory: offlook
         run: |
           set -eu
           "$PIONC" fmt --check
@@ -151,7 +151,7 @@ jobs:
         id: pack-cas
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         timeout-minutes: 1
-        run: python3 -I mail/.github/scripts/pack_ci_cas.py mail/pion.lock mail/cmd/mail_app/pion.lock
+        run: python3 -I offlook/.github/scripts/pack_ci_cas.py offlook/pion.lock offlook/cmd/mail_app/pion.lock
 
       - name: Save pionc CAS
         if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pack-cas.outputs.ok == 'true'
@@ -160,7 +160,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('mail/pion.lock', 'mail/cmd/mail_app/pion.lock') }}-${{ hashFiles('mail/pion.toml', 'mail/packages/**', 'mail/cmd/**') }}
+          key: pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('offlook/pion.lock', 'offlook/cmd/mail_app/pion.lock') }}-${{ hashFiles('offlook/pion.toml', 'offlook/packages/**', 'offlook/cmd/**') }}
 
       - name: Check 60s duration target
         if: always()
