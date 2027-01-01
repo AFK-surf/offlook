@@ -1,0 +1,618 @@
+///| Comma UI left sidebar seated on `bg_window`:
+///| - Offlook F1 brand mark + sync trigger
+///| - Electric blue (`#205BFF`) full-width "写邮件" primary CTA
+///| - Folder navigation (收件箱 / 已加星 / 已发送 / 归档 / 回收站) with count pills
+///| - Accounts section with colored provider icons, short names, emails, and unread counts
+///| - Quiet footer utility bar (manage accounts, light/dark toggle, settings menu with Add/Agent/Shortcuts/Updates)
+
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "mail_core"
+import "signals"
+import "ui"
+import "view"
+
+let sidebar_w_wide : Double = 224.0
+let sidebar_w_compact : Double = 188.0
+
+fn folder_unread_count(snap : mail_core::MailboxSnapshot, folder : mail_core::FolderKind) -> Int {
+  for pair in snap.unread_by_folder {
+    if pair.0 == folder {
+      return pair.1
+    }
+  }
+  0
+}
+
+fn starred_thread_count(snap : mail_core::MailboxSnapshot) -> Int {
+  let mut n = 0
+  for t in snap.threads {
+    if t.starred {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
+  let rows : Array[comma_ui::MenuRow] = [
+    comma_ui::menu_item(
+      "添加邮箱…",
+      fn() { state.open_add_account() },
+      icon=comma_icons::outlined_plus_large,
+    ),
+    comma_ui::menu_item(
+      "管理账号…",
+      fn() { state.open_manage_accounts() },
+      icon=comma_icons::outlined_key_2,
+    ),
+    comma_ui::menu_item(
+      "接入 Agent…",
+      fn() { show_agent_dialog(state) },
+      icon=comma_icons::outlined_sparkles_two,
+      divided=true,
+    ),
+    comma_ui::menu_item(
+      "键盘快捷键",
+      fn() { state.open_shortcuts_help() },
+      shortcut="?",
+    ),
+    comma_ui::menu_submenu(
+      "外观",
+      [
+        comma_ui::menu_item(
+          "跟随系统",
+          fn() { state.theme_mode.set(ThemeMode::System) },
+          checked=state.theme_mode.get() == ThemeMode::System,
+        ),
+        comma_ui::menu_item(
+          "浅色",
+          fn() { state.theme_mode.set(ThemeMode::Light) },
+          checked=state.theme_mode.get() == ThemeMode::Light,
+        ),
+        comma_ui::menu_item(
+          "深色",
+          fn() { state.theme_mode.set(ThemeMode::Dark) },
+          checked=state.theme_mode.get() == ThemeMode::Dark,
+        ),
+      ],
+      divided=true,
+      icon=if state.is_dark() { comma_icons::outlined_moon } else { comma_icons::outlined_sun },
+    ),
+  ]
+  match state.on_update.v {
+    Some(send) =>
+    rows.push(
+      comma_ui::menu_item(
+        "检查更新",
+        fn() { send(.Check) },
+        icon=comma_icons::outlined_arrow_rotate_clockwise,
+        divided=true,
+      ),
+    )
+    None => ()
+  }
+  rows
+}
+
+///| Renders the Comma left sidebar on `bg_window`.
+#render_thread
+pub fn sidebar_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiState) -> Unit {
+  let any_syncing = signals::broadcast_computed(fn(_) {
+    for a in state.snapshot.get().accounts {
+      if a.status == .Syncing {
+        return true
+      }
+    }
+    false
+  })
+
+  let _ = parent.box(fn(side : view::View) -> Unit {
+    let _ = side
+    .width(view::Live::By(fn() {
+      let ww = ui::window_size_now().0
+      if ww > 0.0 && ww < 1080.0 {
+        Some(sidebar_w_compact)
+      } else {
+        Some(sidebar_w_wide)
+      }
+    }))
+    .shrink(view::Live::Is(0.0))
+    .min_height(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is((12.0, 14.0, 12.0, 12.0)))
+    .gap(view::Live::Is(12.0))
+    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="邮箱导航"))))
+
+    // Top brand header: Offlook F1 mark + wordmark + quiet sync trigger
+    let _ = side.box(fn(brand : view::View) -> Unit {
+      let _ = brand
+      .row(view::Live::Is(true))
+      .fills_across(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((4.0, 2.0, 2.0, 2.0)))
+      .gap(view::Live::Is(10.0))
+
+      offlook_app_icon(brand, size=24.0)
+
+      let _ = brand.box(fn(title : view::View) -> Unit {
+        let _ = title
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(
+          view::Live::Is("Offlook"),
+          look=comma_ui::words_in(
+            comma_tokens::TypeRole::{ size: 17.0, line: 22.0, tracking: -0.02 },
+            weight=comma_tokens::weight_semibold,
+            max_lines=1,
+          ),
+        )
+        .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      })
+
+      let sync_btn = comma_ui::button_node(
+        brand,
+        fn() { if any_syncing.get() { "正在同步" } else { "同步邮件" } },
+        fn() { state.emit(.SyncNow(state.snapshot.untracked().active_account_id)) },
+        hierarchy=comma_ui::Hierarchy::TertiaryGray,
+        size=comma_ui::Size::Xs,
+        leading=comma_icons::outlined_arrow_rotate_clockwise,
+        icon_only=true,
+        height=28.0,
+        icon_side=15.0,
+        hover_ground=fn() { comma_ui::colors().sidebar_bg_item },
+      )
+      comma_ui::tooltip_node(
+        layer,
+        sync_btn,
+        fn() { if any_syncing.get() { "正在同步" } else { "同步邮件" } },
+        side=view::Side::Right,
+      )
+    })
+
+    // Primary electric-blue Compose button (`#205BFF`)
+    let _ = comma_ui::button_node(
+      side,
+      fn() { "写邮件" },
+      fn() { state.open_compose() },
+      hierarchy=comma_ui::Hierarchy::Primary,
+      size=comma_ui::Size::Sm,
+      leading=comma_icons::outlined_edit_big,
+      full_width=true,
+      height=38.0,
+      icon_side=16.0,
+      corner=comma_tokens::radius_md,
+    )
+
+    // Folder navigation list
+    let _ = side.box(fn(folders : view::View) -> Unit {
+      let _ = folders.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+
+      // 收件箱
+      sidebar_folder_row(
+        folders,
+        "收件箱",
+        comma_icons::outlined_arrow_inbox,
+        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Inbox },
+        fn() {
+          state.filter_starred.set(false)
+          state.sidebar_drawer_open.set(false)
+          if state.snapshot.untracked().active_folder != .Inbox {
+            state.emit(.SelectFolder(.Inbox))
+          }
+        },
+        count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
+        brand_badge=true,
+      )
+
+      // 已加星
+      sidebar_folder_row(
+        folders,
+        "已加星",
+        icon_star_outlined,
+        fn() { state.filter_starred.get() },
+        fn() {
+          state.filter_starred.set(true)
+          state.sidebar_drawer_open.set(false)
+          if state.snapshot.untracked().active_folder != .Inbox {
+            state.emit(.SelectFolder(.Inbox))
+          }
+        },
+        count=fn() { starred_thread_count(state.snapshot.get()) },
+        brand_badge=false,
+      )
+
+      // 已发送
+      sidebar_folder_row(
+        folders,
+        "已发送",
+        comma_icons::outlined_send,
+        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Sent },
+        fn() {
+          state.filter_starred.set(false)
+          state.sidebar_drawer_open.set(false)
+          state.emit(.SelectFolder(.Sent))
+        },
+      )
+
+      // 归档
+      sidebar_folder_row(
+        folders,
+        "归档",
+        comma_icons::outlined_archive_1,
+        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Archive },
+        fn() {
+          state.filter_starred.set(false)
+          state.sidebar_drawer_open.set(false)
+          state.emit(.SelectFolder(.Archive))
+        },
+      )
+
+      // 回收站
+      sidebar_folder_row(
+        folders,
+        "回收站",
+        comma_icons::outlined_trash_can,
+        fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Trash },
+        fn() {
+          state.filter_starred.set(false)
+          state.sidebar_drawer_open.set(false)
+          state.emit(.SelectFolder(.Trash))
+        },
+      )
+    })
+
+    // 0.5pt divider separating folders and accounts
+    let _ = comma_ui::divider_node(side, inset=2.0)
+
+    // Accounts section
+    let _ = side.box(fn(accts_wrap : view::View) -> Unit {
+      let _ = accts_wrap
+      .fills_across(view::Live::Is(true))
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_height(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(6.0))
+
+      let _ = accts_wrap.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((8.0, 2.0, 6.0, 2.0)))
+
+        let _ = hdr.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl
+          .grow(view::Live::Is(1.0))
+          .words(
+            view::Live::Is("账号"),
+            look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
+          )
+          .ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        })
+
+        // Show subtle "全部" reset link only when filtered to a single account
+        hdr.show(fn() { state.snapshot.get().active_account_id is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = comma_ui::button_node(
+            slot,
+            fn() { "全部" },
+            fn() { state.emit(.SelectAccount(None)) },
+            hierarchy=comma_ui::Hierarchy::LinkColor,
+            size=comma_ui::Size::Xs,
+            words=comma_tokens::type_mini,
+          )
+        })
+      })
+
+      let _ = accts_wrap.box(fn(list : view::View) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+        list.each(
+          fn() { state.snapshot.get().accounts },
+          fn(a : mail_core::Account) { a.id },
+          fn(slot : view::View, acct_sig : signals::Signal[mail_core::Account]) -> Unit {
+            let aid = acct_sig.untracked().id
+            sidebar_account_row(slot, state, aid, acct_sig)
+          },
+          at_once=true,
+          contents=true,
+        )
+      })
+    })
+
+    // Quiet bottom footer bar: manage accounts, light/dark toggle, settings menu
+    let _ = comma_ui::divider_node(side, inset=0.0)
+    let _ = side.box(fn(foot : view::View) -> Unit {
+      let _ = foot
+      .row(view::Live::Is(true))
+      .fills_across(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((2.0, 2.0, 2.0, 0.0)))
+      .gap(view::Live::Is(4.0))
+
+      let manage_btn = comma_ui::button_node(
+        foot,
+        fn() { "管理账号" },
+        fn() { state.open_manage_accounts() },
+        hierarchy=comma_ui::Hierarchy::TertiaryGray,
+        size=comma_ui::Size::Xs,
+        leading=comma_icons::outlined_key_2,
+        height=30.0,
+        icon_side=15.0,
+        words=comma_tokens::type_mini,
+        hover_ground=fn() { comma_ui::colors().sidebar_bg_item },
+      )
+      let _ = manage_btn
+
+      let _ = foot.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+
+      // Theme toggle button (light / dark)
+      let theme_btn = comma_ui::shell_icon_button_node_toggle(
+        foot,
+        comma_icons::outlined_moon,
+        comma_icons::outlined_sun,
+        fn() { state.is_dark() },
+        fn() { if state.is_dark() { "切换浅色" } else { "切换深色" } },
+        fn() { state.toggle_theme() },
+      )
+      comma_ui::tooltip_node(
+        layer,
+        theme_btn,
+        fn() { if state.is_dark() { "切换浅色" } else { "切换深色" } },
+        side=view::Side::Top,
+      )
+
+      // More / Settings menu (Add account, Manage accounts, Agent MCP, Shortcuts, Appearance, Check updates)
+      let more_btn = comma_ui::shell_icon_button_node(
+        foot,
+        comma_icons::outlined_settings_gear_2,
+        fn() { "更多选项" },
+        fn() { state.settings_menu_open.set(!state.settings_menu_open.untracked()) },
+      )
+      comma_ui::menu_node(
+        layer,
+        more_btn,
+        state.settings_menu_open,
+        fn() { settings_menu_rows(state) },
+        label="设置菜单",
+        width=216.0,
+        side=view::Side::Top,
+        along=view::Along::Start,
+        live=true,
+      )
+    })
+  })
+}
+
+#render_thread
+fn sidebar_folder_row(
+  parent : view::View,
+  label : String,
+  icon : comma_icons::Icon,
+  active : () -> Bool,
+  on_press : () -> Unit,
+  count~ : () -> Int = fn() { 0 },
+  brand_badge~ : Bool = false,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() { label },
+    fn(_v : view::View) { on_press() },
+    fn(row : view::View, _b : headless::Button) -> Unit {
+      let _ = row
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(34.0)))
+      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+      .gap(view::Live::Is(10.0))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if active() {
+          if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
+        } else if row.pointed() {
+          comma_ui::alpha(c.sidebar_bg_item, 0.45)
+        } else {
+          0L
+        }
+      }))
+
+      let _ = comma_ui::icon_node(
+        row,
+        icon,
+        16.0,
+        fn() {
+          let c = comma_ui::colors()
+          if active() { c.text_primary } else { c.sidebar_icon_secondary }
+        },
+      )
+
+      let _ = row.box(fn(lbl : view::View) -> Unit {
+        let _ = lbl
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(
+          view::Live::Is(label),
+          look=comma_ui::words_in(
+            comma_tokens::type_small,
+            weight=comma_tokens::weight_medium,
+            max_lines=1,
+          ),
+        )
+        .ink(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          if active() { c.text_primary } else { c.text_secondary }
+        }))
+      })
+
+      row.show(fn() { count() > 0 }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .min_width(view::Live::Is(Some(20.0)))
+          .height(view::Live::Is(Some(20.0)))
+          .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+          .radius(view::Live::Is(10.0))
+          .shrink(view::Live::Is(0.0))
+          .center()
+          .ground(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if brand_badge {
+              if comma_ui::is_dark() { c.utility_brand_200 } else { 0xDCE8FFFFL }
+            } else {
+              if comma_ui::is_dark() { c.bg_quaternary } else { 0xE7E8EBFFL }
+            }
+          }))
+          let _ = pill.box(fn(n : view::View) -> Unit {
+            let look = view::WordsLook::{
+              ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1),
+              tabular: Some(true),
+            }
+            let _ = n
+            .words(view::Live::By(fn() { "\{count()}" }), look=look)
+            .ink(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              if brand_badge {
+                if comma_ui::is_dark() { c.utility_brand_700 } else { c.button_primary_bg }
+              } else {
+                c.text_tertiary
+              }
+            }))
+          })
+        })
+      })
+
+      comma_ui::ring_node(row, ink=comma_ui::focus_ink_gray())
+    },
+  )
+}
+
+#render_thread
+fn sidebar_account_row(
+  parent : view::View,
+  state : MailUiState,
+  aid : String,
+  acct_sig : signals::Signal[mail_core::Account],
+) -> Unit {
+  let is_active = fn() -> Bool { state.snapshot.get().active_account_id == Some(aid) }
+  let unread = fn() -> Int { account_unread_count(state.snapshot.get(), aid) }
+  let short_name_fn = fn() -> String {
+    mail_core::account_short_name(state.snapshot.get().accounts, aid)
+  }
+
+  let _ = headless::button(
+    parent,
+    fn() { "\{short_name_fn()} \{acct_sig.get().email}" },
+    fn(_v : view::View) {
+      let cur = state.snapshot.untracked().active_account_id
+      if cur == Some(aid) {
+        state.emit(.SelectAccount(None))
+      } else {
+        state.emit(.SelectAccount(Some(aid)))
+      }
+      state.sidebar_drawer_open.set(false)
+    },
+    fn(row : view::View, _b : headless::Button) -> Unit {
+      let _ = row
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+      .gap(view::Live::Is(10.0))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if is_active() {
+          if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
+        } else if row.pointed() {
+          comma_ui::alpha(c.sidebar_bg_item, 0.45)
+        } else {
+          0L
+        }
+      }))
+
+      // Colored provider icon
+      let _ = row.box(fn(ic : view::View) -> Unit {
+        let _ = ic.fixed(18.0, 18.0).shrink(view::Live::Is(0.0)).center()
+        provider_color_icon_by(ic, fn() { acct_sig.get().provider }, size=15.0)
+      })
+
+      // Short label + email address
+      let _ = row.box(fn(info : view::View) -> Unit {
+        let _ = info
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(1.0))
+
+        let _ = info.box(fn(nm : view::View) -> Unit {
+          let _ = nm
+          .min_width(view::Live::Is(Some(0.0)))
+          .words(
+            view::Live::By(short_name_fn),
+            look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1),
+          )
+          .allow_ellipsis(view::Live::Is(true))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+        })
+
+        let _ = info.box(fn(em : view::View) -> Unit {
+          let _ = em
+          .min_width(view::Live::Is(Some(0.0)))
+          .words(
+            view::Live::By(fn() { acct_sig.get().email }),
+            look=comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
+          )
+          .allow_ellipsis(view::Live::Is(true))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        })
+      })
+
+      // Right unread pill or error dot
+      row.pick(
+        fn() {
+          match acct_sig.get().status {
+            .Error(_) => -1
+            _ => unread()
+          }
+        },
+        fn(slot : view::View, badge_val : Int) -> Unit {
+          if badge_val < 0 {
+            let _ = comma_ui::indicator_node(slot, comma_ui::Signal::Bad, label="需重新授权", size=1)
+          } else if badge_val > 0 {
+            let _ = slot.box(fn(pill : view::View) -> Unit {
+              let _ = pill
+              .min_width(view::Live::Is(Some(20.0)))
+              .height(view::Live::Is(Some(20.0)))
+              .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+              .radius(view::Live::Is(10.0))
+              .shrink(view::Live::Is(0.0))
+              .center()
+              .ground(view::Live::By(fn() {
+                let c = comma_ui::colors()
+                if comma_ui::is_dark() { c.bg_quaternary } else { 0xE7E8EBFFL }
+              }))
+              let _ = pill.box(fn(n : view::View) -> Unit {
+                let look = view::WordsLook::{
+                  ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_medium, max_lines=1),
+                  tabular: Some(true),
+                }
+                let _ = n
+                .words(view::Live::By(fn() { "\{badge_val}" }), look=look)
+                .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+            })
+          }
+        },
+        at_once=true,
+        contents=true,
+      )
+
+      comma_ui::ring_node(row, ink=comma_ui::focus_ink_gray())
+    },
+  )
+}

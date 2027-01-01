@@ -1,6 +1,6 @@
-///| Comprehensive headless `ui::Tester` + `desktop_audit` test suite for Offlook (`packages/mail_ui`).
+///| Comprehensive headless `ui::Tester` test suite for Offlook (`packages/mail_ui` on Comma UI).
 
-import "desktop_audit"
+import "comma_ui"
 import "mail_core"
 import "signals"
 import "ui"
@@ -34,29 +34,66 @@ fn assert_no_hygiene_slop(t : ui::Tester) -> Unit {
   }
 }
 
+fn assert_no_faults(label : String, kind : String, faults : Array[String]) -> Unit {
+  if !faults.is_empty() {
+    panic("\{label}: \{kind} faults (\{faults.length()}): \{faults[0]}")
+  }
+}
+
+fn assert_comma_clean(t : ui::Tester, label : String) -> Unit {
+  assert_no_hygiene_slop(t)
+  assert_no_faults(label, "scroll", t.scroll_faults())
+  assert_no_faults(label, "unnamed_press", t.unnamed_press_faults())
+  assert_no_faults(label, "untracked_read", t.untracked_read_faults())
+  assert_no_faults(label, "effect_in_view", t.effect_in_view_faults())
+}
+
+fn assert_idle_and_laid_zero(t : ui::Tester, label : String) -> Unit {
+  // Let any enter/mount transition settle cleanly
+  t.advance(450.0)
+  step_frames(t)
+  t.assert_idle()
+  t.frame()
+  let p = t.frame_perf()
+  let laid = if p.tree_laid > p.laid { p.tree_laid } else { p.laid }
+  if laid != 0 {
+    panic("expected steady-state laid == 0 in \{label}, got \{laid}")
+  }
+  if t.wanted_after().is_finite() {
+    panic("expected no pending wakeup at rest in \{label}, got wanted_after=\{t.wanted_after()} (\{t.wanted_why()})")
+  }
+}
+
 fn step_frames(t : ui::Tester) -> Unit {
   t.frame()
   t.frame()
 }
 
-test "desktop_audit light and dark native gates + laid==0 + idle_2s==0" {
-  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
+fn make_tester(
+  state : MailUiState,
+  w~ : Double = 1440.0,
+  h~ : Double = 900.0,
+  platform~ : Int = 0,
+  body_slot? : MessageBodySlot,
+) -> ui::Tester {
+  ui::Tester::tree(
+    fn(root) { MailAppView(root, state, body_slot?=body_slot) },
+    w~,
+    h~,
+    platform~,
+    theme=comma_theme,
     words_over_held=false,
   )
+}
+
+test "Comma UI light and dark gates + laid==0 + idle quiet" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
-  desktop_audit::walk_on(t, 20)
-  desktop_audit::assert_desktop_native(t, label="offlook-light")
-  assert_no_hygiene_slop(t)
-  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-light-idle")
-  t.frame()
-  let p = t.frame_perf()
-  let laid = if p.tree_laid > p.laid { p.tree_laid } else { p.laid }
-  if laid != 0 {
-    panic("expected steady-state laid == 0 in light mode, got \{laid}")
+  assert_comma_clean(t, "offlook-light")
+  assert_idle_and_laid_zero(t, "offlook-light")
+  if comma_ui::is_dark() {
+    panic("expected light mode")
   }
 
   // Switch to Dark mode and select newsletter thread with remote images shown
@@ -67,20 +104,15 @@ test "desktop_audit light and dark native gates + laid==0 + idle_2s==0" {
     state.toggle_remote_images(threads[2].thread_id)
   }
   step_frames(t)
-  desktop_audit::walk_on(t, 20)
-  desktop_audit::assert_desktop_native(t, label="offlook-dark-html")
-  assert_no_hygiene_slop(t)
-  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-dark-idle")
-  t.frame()
-  let p2 = t.frame_perf()
-  let laid2 = if p2.tree_laid > p2.laid { p2.tree_laid } else { p2.laid }
-  if laid2 != 0 {
-    panic("expected steady-state laid == 0 in dark mode, got \{laid2}")
+  assert_comma_clean(t, "offlook-dark-html")
+  assert_idle_and_laid_zero(t, "offlook-dark-html")
+  if !comma_ui::is_dark() {
+    panic("expected dark mode")
   }
   t.dispose()
 }
 
-test "0-account onboarding renders cleanly and auto-transitions to two-pane UI when account arrives" {
+test "0-account onboarding renders cleanly and auto-transitions to workspace when account arrives" {
   let empty_snap = mail_core::MailboxSnapshot::{
     accounts: [],
     pending_drafts: [],
@@ -108,17 +140,16 @@ test "0-account onboarding renders cleanly and auto-transitions to two-pane UI w
     fn(root) { mail_app_with_state(root, state) },
     w=1440.0,
     h=900.0,
+    theme=comma_theme,
     words_over_held=false,
   )
   step_frames(t)
-  desktop_audit::walk_on(t, 12)
-  desktop_audit::assert_desktop_native(t, label="offlook-onboarding")
-  assert_no_hygiene_slop(t)
+  assert_comma_clean(t, "offlook-onboarding")
   assert_contains_text(t, "连接你的邮箱")
   assert_contains_text(t, "Google")
   assert_contains_text(t, "Microsoft")
   assert_contains_text(t, "其他邮箱")
-  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-onboarding-idle")
+  assert_idle_and_laid_zero(t, "offlook-onboarding")
 
   // Host delivers first connected account via AppEvent::SnapshotUpdated
   state.apply_event(.SnapshotUpdated(demo_snapshot()))
@@ -129,9 +160,9 @@ test "0-account onboarding renders cleanly and auto-transitions to two-pane UI w
   t.dispose()
 }
 
-test "J/K and Arrow keys navigate threads and keep list scrolled cleanly" {
+test "J/K and Arrow keys navigate threads cleanly" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
   let threads = state.snapshot.untracked().threads
   if threads.length() < 3 {
@@ -174,7 +205,7 @@ test "J/K and Arrow keys navigate threads and keep list scrolled cleanly" {
 
 test "E archives thread, preserves reply draft, and Cmd+Z restores it" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
   let count_before = state.snapshot.untracked().threads.length()
   let archived_id = state.snapshot.untracked().selected_thread_id.unwrap_or("")
@@ -206,11 +237,11 @@ test "E archives thread, preserves reply draft, and Cmd+Z restores it" {
 
 test "R inline reply + Cmd+Enter send + 5s expiry commits send and post-expiry Cmd+Z does not cancel" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
   let initial_msgs = state.snapshot.untracked().active_messages.length()
 
-  // Press R to open inline reply
+  // Press R to focus quick reply
   t.key(ui::key_of_char('r'))
   step_frames(t)
   if state.reply_open_for.untracked() is None {
@@ -229,7 +260,7 @@ test "R inline reply + Cmd+Enter send + 5s expiry commits send and post-expiry C
   }
   assert_contains_text(t, "撤销发送")
 
-  // Advance virtual clock by 5000ms -> UndoStack::tick commits send and emits SendCommitted
+  // Advance virtual clock by 5100ms -> UndoStack::tick commits send and emits SendCommitted
   t.advance(5100.0)
   step_frames(t)
   if state.pending_sends.untracked().length() != 0 {
@@ -251,7 +282,7 @@ test "R inline reply + Cmd+Enter send + 5s expiry commits send and post-expiry C
 test "Targeted inline cancel-send cancels the send rather than a later archive" {
   let cmds : Array[mail_core::AppCommand] = []
   let state = MailUiState::demo(theme_mode=ThemeMode::Light, observer=fn(c) { cmds.push(c) })
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
   let threads = state.snapshot.untracked().threads
   let tid0 = threads[0].thread_id
@@ -287,7 +318,6 @@ test "Targeted inline cancel-send cancels the send rather than a later archive" 
   t.tap_text("撤销发送")
   step_frames(t)
 
-  // Assert the emitted TriggerUndo targeted Some(send_undo_id), NOT None
   let mut saw_targeted_undo = false
   for c in cmds {
     match c {
@@ -298,7 +328,6 @@ test "Targeted inline cancel-send cancels the send rather than a later archive" 
   if !saw_targeted_undo {
     panic("expected inline cancel-send button to emit TriggerUndo(Some(send_undo_id))")
   }
-  // Assert the reply was cancelled & draft restored to reply_field, while thread 1 remains archived
   if state.snapshot.untracked().active_messages.length() != msgs0_before {
     panic("expected targeted cancel-send to remove the sent reply message")
   }
@@ -313,10 +342,11 @@ test "Targeted inline cancel-send cancels the send rather than a later archive" 
 
 test "C compose modal preserves draft on real Esc and submits via Cmd+Enter" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
   t.key(ui::key_of_char('c'))
+  t.advance(300.0)
   step_frames(t)
   assert_contains_text(t, "新邮件")
 
@@ -327,11 +357,13 @@ test "C compose modal preserves draft on real Esc and submits via Cmd+Enter" {
 
   // Real Esc key closes compose modal while preserving draft fields
   t.key(ui::key_escape)
+  t.advance(300.0)
   step_frames(t)
   assert_not_contains_text(t, "收件人")
 
   // Reopen compose via C -> draft fields must still be intact
   t.key(ui::key_of_char('c'))
+  t.advance(300.0)
   step_frames(t)
   if state.compose_to_field.text() != "maya.reyes@example.com" ||
   state.compose_subject_field.text() != "测试主题" ||
@@ -341,6 +373,7 @@ test "C compose modal preserves draft on real Esc and submits via Cmd+Enter" {
 
   // Send via ⌘↵ -> closes modal and clears draft
   t.key(ui::key_code_enter, mods=ui::mod_cmd)
+  t.advance(300.0)
   step_frames(t)
   if state.compose_to_field.text() != "" || state.compose_body_field.text() != "" {
     panic("expected compose draft fields to clear after sending")
@@ -348,15 +381,9 @@ test "C compose modal preserves draft on real Esc and submits via Cmd+Enter" {
   t.dispose()
 }
 
-test "Focus-aware shortcuts: typing j/e in search or reply does not trigger shortcuts and Ctrl+K/Z not hijacked on macOS" {
+test "Focus-aware shortcuts: typing j/e in search or reply does not trigger shortcuts, and platform command modifiers work" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state) },
-    w=1440.0,
-    h=900.0,
-    platform=1,
-    words_over_held=false,
-  )
+  let t = make_tester(state, platform=0)
   step_frames(t)
   let init_sel = state.snapshot.untracked().selected_thread_id
   let init_count = state.snapshot.untracked().threads.length()
@@ -370,7 +397,6 @@ test "Focus-aware shortcuts: typing j/e in search or reply does not trigger shor
   if state.snapshot.untracked().threads.length() != init_count && state.snapshot.untracked().search_text == "" {
     panic("expected typing e in search field not to archive a thread")
   }
-  // Clear search with Esc
   t.key(ui::key_escape)
   step_frames(t)
   if state.snapshot.untracked().threads.length() != init_count {
@@ -395,13 +421,93 @@ test "Focus-aware shortcuts: typing j/e in search or reply does not trigger shor
   t.key(ui::key_escape)
   step_frames(t)
 
-  // On macOS (platform=1), Ctrl+K must NOT hijack search focus
+  // On macOS (platform=0), Ctrl+K must NOT hijack search focus
   state.search_field.let_go()
   t.frame()
   t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
   step_frames(t)
   if state.search_field.focused() {
     panic("expected Ctrl+K on macOS not to hijack search focus")
+  }
+  t.dispose()
+
+  // On Windows (platform=3), Ctrl+K focuses search
+  let win_state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t_win = make_tester(win_state, platform=3)
+  step_frames(t_win)
+  t_win.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  step_frames(t_win)
+  if !win_state.search_field.focused() {
+    panic("expected Ctrl+K on Windows to focus search")
+  }
+  t_win.dispose()
+}
+
+test "Additional shortcuts: A reply-all, F forward, S star, # trash, ? shortcuts help, and segmented filter" {
+  let cmds : Array[mail_core::AppCommand] = []
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light, observer=fn(c) { cmds.push(c) })
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+
+  // S toggles star on selected thread
+  let first_id = state.snapshot.untracked().selected_thread_id.unwrap_or("")
+  let was_starred = state.snapshot.untracked().threads[0].starred
+  t.key(ui::key_of_char('s'))
+  step_frames(t)
+  if state.snapshot.untracked().threads[0].starred == was_starred {
+    panic("expected S shortcut to toggle star on thread \{first_id}")
+  }
+
+  // F opens Forward compose modal with "Fwd:" prefix
+  t.key(ui::key_of_char('f'))
+  t.advance(300.0)
+  step_frames(t)
+  if !state.compose_dialog.is_open() {
+    panic("expected F shortcut to open compose modal for forwarding")
+  }
+  if !state.compose_subject_field.text().starts_with("Fwd:") {
+    panic("expected forward subject to start with 'Fwd:', got '\{state.compose_subject_field.text()}'")
+  }
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // ? opens Shortcuts Help modal
+  t.key(ui::key_of_char('?'))
+  t.advance(300.0)
+  step_frames(t)
+  assert_contains_text(t, "快捷键")
+  assert_contains_text(t, "全部标为已读")
+  t.key(ui::key_escape)
+  t.advance(300.0)
+  step_frames(t)
+
+  // Segmented filter "未读" shows only unread threads
+  t.click(view::Role::Radio, label="未读")
+  t.advance(300.0)
+  step_frames(t)
+  if !state.filter_unread.untracked() {
+    panic("expected tapping 未读 to enable unread filter")
+  }
+  let unread_visible = state.visible_threads()
+  for th in unread_visible {
+    if th.unread_count <= 0 {
+      panic("expected only unread threads when filter_unread=true")
+    }
+  }
+  t.click(view::Role::Radio, label="全部")
+  t.advance(300.0)
+  step_frames(t)
+  if state.filter_unread.untracked() {
+    panic("expected tapping 全部 to disable unread filter")
+  }
+
+  // # moves selected thread to trash
+  let before_trash = state.snapshot.untracked().threads.length()
+  t.key(ui::key_of_char('#'))
+  step_frames(t)
+  if state.snapshot.untracked().threads.length() != before_trash - 1 {
+    panic("expected # shortcut to move selected thread to trash")
   }
   t.dispose()
 }
@@ -417,11 +523,10 @@ test "Search emits SetSearch once per change and external SnapshotUpdated backfl
       }
     },
   )
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
   search_cmds.clear()
 
-  // Single edit in search_field -> SetSearch must fire exactly once (no duplicate on_change + reacts)
   state.search_field.set("Fieldnotes")
   step_frames(t)
   if search_cmds.length() != 1 || search_cmds[0] != "Fieldnotes" {
@@ -431,7 +536,6 @@ test "Search emits SetSearch once per change and external SnapshotUpdated backfl
     panic("expected search 'Fieldnotes' to match 1 thread")
   }
 
-  // External SnapshotUpdated with different search_text flows back into search_field
   let cur = state.snapshot.untracked()
   state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, search_text: "invoice" }))
   step_frames(t)
@@ -441,21 +545,34 @@ test "Search emits SetSearch once per change and external SnapshotUpdated backfl
   t.dispose()
 }
 
-test "Single-account view hides provider badges and multi-account same provider disambiguates" {
+test "Single-account view hides provider badges in workbench and multi-account same provider disambiguates" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
-  // Unified view shows Outlook badge
-  assert_contains_text(t, "Outlook")
+  // Unified view shows Outlook badge inside workbench (x >= 224.0)
+  let mut saw_outlook_in_workbench = false
+  for d in t.drawn() {
+    if d.x >= 224.0 && d.words.contains("Outlook") {
+      saw_outlook_in_workbench = true
+      break
+    }
+  }
+  if !saw_outlook_in_workbench {
+    panic("expected Outlook source badge in workbench under unified view")
+  }
 
-  // Switch to Gmail-only account -> Outlook must not appear anywhere in list or header
+  // Switch to Gmail-only account -> Outlook badge must not appear in workbench (list + read pane)
   state.emit(.SelectAccount(Some("acct-gmail")))
   step_frames(t)
-  assert_not_contains_text(t, "Outlook")
+  for d in t.drawn() {
+    if d.x >= 224.0 && d.words.contains("Outlook") {
+      panic("expected Outlook source badge hidden inside workbench when filtered to Gmail-only")
+    }
+  }
   if state.snapshot.untracked().active_account_id != Some("acct-gmail") {
     panic("expected active_account_id to be Some('acct-gmail')")
   }
-  // Multi-account disambiguation: private local_label wins; display_name real name never leaks into badge
+
   let two_gmail_accts : Array[mail_core::Account] = [
     mail_core::Account::{
       id: "g1",
@@ -502,13 +619,13 @@ test "Single-account view hides provider badges and multi-account same provider 
     panic("expected disambiguated alias 'alex.work' for bare-default duplicate Gmail provider")
   }
   if account_badge_label(two_gmail_accts, "g2") != "个人" {
-    panic("expected custom display_name '个人' to be preserved")
+    panic("expected custom local_label '个人' to be preserved")
   }
   if account_badge_label(two_gmail_accts, "o1") != "Outlook" {
     panic("expected provider label 'Outlook' for unique provider")
   }
   if account_badge_label(two_gmail_accts, "i1") != "Example" {
-    panic("expected IMAP domain body 'Example' for empty display_name")
+    panic("expected IMAP domain body 'Example' for empty local_label")
   }
   t.dispose()
 }
@@ -525,11 +642,11 @@ test "Account binding async state machine: IMAP form -> Connecting -> Failed -> 
     on_open_link: None,
   }
   let state = MailUiState::demo(theme_mode=ThemeMode::Light, callbacks=cbs)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // Open Add Account dialog -> select IMAP -> fill form -> click "连接"
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   assert_contains_text(t, "添加邮箱")
   t.tap_text("其他邮箱")
@@ -553,39 +670,39 @@ test "Account binding async state machine: IMAP form -> Connecting -> Failed -> 
   }
   assert_contains_text(t, "正在连接并验证 dev@example.net")
 
-  // Host reports auth failure -> stays on dialog with clear message
   state.set_add_account_step(.Failed("应用专用密码不正确，请检查后重试"))
   step_frames(t)
   assert_contains_text(t, "应用专用密码不正确")
 
-  // Retry -> enters Connecting again -> Host reports success -> shows Connected state
   state.retry_add_account()
   step_frames(t)
   state.set_add_account_step(.Connected("dev@example.net"))
   step_frames(t)
   assert_contains_text(t, "dev@example.net 已连接")
 
-  // Close add dialog, open Manage Accounts, trigger confirmed removal
   state.add_dialog.close()
+  t.advance(300.0)
   step_frames(t)
   state.open_manage_accounts()
-  for _ in 0..<40 {
-    t.frame()
-  }
+  t.advance(350.0)
+  step_frames(t)
   assert_contains_text(t, "管理账号")
   t.tap_text("移除")
+  t.advance(300.0)
   step_frames(t)
   assert_contains_text(t, "移除邮箱账号")
   t.tap_text("移除账号")
+  t.advance(300.0)
   step_frames(t)
   if removed.length() != 1 {
     panic("expected on_remove_account to fire once after confirmation, got \{removed.length()}")
   }
 
-  // Also verify OAuth waiting state transitions cleanly on Google pick
   state.manage_dialog.close()
+  t.advance(300.0)
   step_frames(t)
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   t.tap_text("Google")
   step_frames(t)
@@ -603,9 +720,9 @@ test "Remote image privacy banner + reactive MessageBodySlot never tears down on
   ) -> Unit {
     mount_count.v = mount_count.v + 1
     let _ = parent.box(fn(b : view::View) -> Unit {
-      let _ = desktop_ui::Label(
+      let _ = comma_ui::text_node(
         b,
-        text=fn() {
+        fn() {
           let state_str = if images_allowed() { "IMAGES_ON" } else { "IMAGES_OFF" }
           "\{msg_fn().id} \{state_str}"
         },
@@ -613,15 +730,9 @@ test "Remote image privacy banner + reactive MessageBodySlot never tears down on
     })
   })
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=custom_slot) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t = make_tester(state, body_slot=custom_slot)
   step_frames(t)
 
-  // Navigate to Fieldnotes newsletter (thread 2) which has remote images
   let threads = state.snapshot.untracked().threads
   state.select_thread(threads[2].thread_id)
   step_frames(t)
@@ -629,7 +740,6 @@ test "Remote image privacy banner + reactive MessageBodySlot never tears down on
   assert_contains_text(t, "IMAGES_OFF")
   let mounts_before = mount_count.v
 
-  // Toggle remote images on -> banner flips & reactive closure updates WITHOUT remounting slot
   t.tap_text("显示图片")
   step_frames(t)
   assert_contains_text(t, "图片已显示，追踪像素仍被拦截")
@@ -658,24 +768,20 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
       }
     },
   )
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // Select invite thread (thread 1)
   let threads = state.snapshot.untracked().threads
   state.select_thread(threads[1].thread_id)
   step_frames(t)
   assert_contains_text(t, "新版结算流程走查")
-  // Non-ics attachment (checkout-flow-notes.pdf) must remain visible while .ics is filtered out
   assert_contains_text(t, "checkout-flow-notes.pdf")
   assert_not_contains_text(t, "invite.ics")
 
-  // Clicking attachment when on_save_attachment is None must NOT show fake "已保存" toast
   t.tap_text("checkout-flow-notes.pdf")
   step_frames(t)
   assert_not_contains_text(t, "已保存")
 
-  // Click 接受 -> emits RespondInvite(Accepted)
   t.tap_text("接受")
   step_frames(t)
   assert_contains_text(t, "已接受")
@@ -683,7 +789,6 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
     panic("expected RespondInvite(Accepted) on 接受 press")
   }
 
-  // Click 更改 -> toggles local RSVP edit mode WITHOUT emitting RespondInvite(NeedsAction)
   t.tap_text("更改")
   step_frames(t)
   if rsvp_cmds.length() != 1 {
@@ -692,7 +797,6 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
   assert_contains_text(t, "暂定")
   assert_contains_text(t, "婉拒")
 
-  // Single-recipient invite copy check (m.to.length() <= 1 -> no "另外 0 人")
   let cur = state.snapshot.untracked()
   let m0 = cur.active_messages[0]
   let single_msg = mail_core::Message::{ ..m0, to: [mail_core::Address::new("我", "alex@example.com")] }
@@ -705,39 +809,33 @@ test "Calendar invite RSVP: single-recipient copy, local 更改 edit, non-ics at
 }
 
 test "format.pion Gregorian calendar 2027+, leap year, standard > quotes, CJK whitespace, and reply_recipients" {
-  // 2027-03-15 10:30 UTC (UTC+0) -> year=2027, month=3, day=15
   let mar_2027_ms : Int64 = 1805106600000L
   let (y27, m27, d27, _, h27, min27, _) = civil_from_ms(mar_2027_ms, 0)
   if y27 != 2027L || m27 != 3L || d27 != 15L || h27 != 10L || min27 != 30L {
     panic("expected 2027-03-15 10:30, got \{y27}-\{m27}-\{d27} \{h27}:\{min27}")
   }
 
-  // 2028-02-29 08:05 UTC (leap day!)
   let leap_2028_ms : Int64 = 1835424300000L
   let (y28, m28, d28, _, _, _, _) = civil_from_ms(leap_2028_ms, 0)
   if y28 != 2028L || m28 != 2L || d28 != 29L {
     panic("expected 2028-02-29, got \{y28}-\{m28}-\{d28}")
   }
 
-  // Cross-year formatting includes year
   let cross_label = format_list_time(mar_2027_ms, leap_2028_ms, 0)
   if !cross_label.contains("2027") {
     panic("expected cross-year date to contain '2027', got '\{cross_label}'")
   }
 
-  // Standard `> ` plain-text quote splitting
   let (main_body, quote_count, quoted_text) = split_quoted_body("好的，我来跟进。\n\n> 上一封邮件内容\n> 第二行引用")
   if main_body != "好的，我来跟进。" || quote_count != 1 || !quoted_text.contains("上一封邮件内容") {
     panic("expected standard '>' quote splitting to separate main body and quoted block")
   }
 
-  // CJK whitespace collapse must not insert spaces around Chinese punctuation
   let collapsed = collapse_whitespace("第一行，\n第二行。\nHello\nworld")
   if collapsed != "第一行，第二行。Hello world" {
     panic("unexpected collapse_whitespace output: '\{collapsed}'")
   }
 
-  // reply_recipients filters against snapshot accounts emails, not hardcoded "我"
   let snap = demo_snapshot()
   let m_other = mail_core::Message::{
     ..snap.active_messages[0],
@@ -757,11 +855,11 @@ test "format.pion Gregorian calendar 2027+, leap year, standard > quotes, CJK wh
 
 test "Removing last account after Connected resets onboarding back to PickProvider" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // Connect an account so `add_step` reaches `Connected`
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   t.tap_text("其他邮箱")
   step_frames(t)
@@ -773,9 +871,9 @@ test "Removing last account after Connected resets onboarding back to PickProvid
   state.set_add_account_step(.Connected("user@example.net"))
   step_frames(t)
   state.add_dialog.close()
+  t.advance(300.0)
   step_frames(t)
 
-  // Host removes the last account -> empty accounts snapshot arrives
   let empty_snap = mail_core::MailboxSnapshot::{
     accounts: [],
     pending_drafts: [],
@@ -815,11 +913,11 @@ test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + sta
     on_open_link: None,
   }
   let state = MailUiState::demo(theme_mode=ThemeMode::Light, callbacks=cbs)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // 1. IMAP connect -> Failed keeps credentials for retry -> Retry -> Connected clears secrets
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   t.tap_text("其他邮箱")
   step_frames(t)
@@ -829,14 +927,12 @@ test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + sta
   t.tap_text("连接")
   step_frames(t)
 
-  // Failure retains password/request so user can retry without retyping everything
   state.set_add_account_step(.Failed("临时网络错误"))
   step_frames(t)
   if state.imap_pass_field.text() != "super-secret-imap-pass" || state.last_add_request.v is None {
     panic("expected Failed state to preserve form credentials for retry")
   }
 
-  // Retry and succeed -> Connected MUST clear password, email, and last_add_request
   t.advance(300.0)
   step_frames(t)
   t.click(view::Role::Button, label="重试")
@@ -854,14 +950,13 @@ test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + sta
   t.advance(300.0)
   step_frames(t)
 
-  // Reopen add dialog -> fields stay empty
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   if state.imap_pass_field.text() != "" || state.last_add_request.v is Some(_) {
     panic("expected reopening add dialog to have empty credentials")
   }
 
-  // 2. Start OAuthWaiting -> dismiss modal with Esc -> fires on_cancel_add_account + resets to PickProvider
   t.tap_text("Google")
   step_frames(t)
   match state.add_step.untracked() {
@@ -878,7 +973,6 @@ test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + sta
     panic("expected Esc close of OAuthWaiting to reset add_step to PickProvider")
   }
 
-  // 3. Stale late Connected/Failed callbacks arriving after cancel MUST be ignored
   state.set_add_account_step(.Connected("stale@example.com"))
   state.set_add_account_step(.Failed("stale error"))
   step_frames(t)
@@ -890,10 +984,9 @@ test "IMAP secrets cleared on Connected/reopen + Esc cancel fires callback + sta
 
 test "Search backflow protects active typing from stale async echoes and still syncs when blurred" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // Focus search input and type "a", then quickly "abc"
   state.focus_search()
   step_frames(t)
   state.search_field.set("a")
@@ -904,7 +997,6 @@ test "Search backflow protects active typing from stale async echoes and still s
     panic("expected search_field to remain focused while typing")
   }
 
-  // Simulate out-of-order stale async echo from earlier "a" query
   let cur = state.snapshot.untracked()
   state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, search_text: "a" }))
   step_frames(t)
@@ -912,7 +1004,6 @@ test "Search backflow protects active typing from stale async echoes and still s
     panic("expected stale echo 'a' NOT to clobber active typing 'abc', got '\{state.search_field.text()}'")
   }
 
-  // Once blurred, external snapshot.search_text syncs cleanly into search_field
   state.search_field.let_go()
   step_frames(t)
   state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, search_text: "invoice" }))
@@ -952,7 +1043,6 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
       subject: subj,
       body_text: "Body text for item \{tag}.",
       body_html: None,
-      // Newest first: item 00 is newest, item 29 is oldest
       sent_at_ms: demo_anchor_ms - (i.to_int64() + 1L) * 60000L,
       unread: i % 3 == 0,
       starred: false,
@@ -982,14 +1072,14 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
     tz_offset_min=fn() { demo_tz_offset_min },
   )
 
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
   let vp = match state.list_scroll.shown_by() {
     Some(v) => v
     None => panic("expected list_scroll viewport to be mounted")
   }
-  let (_, vp_y, _, vp_h) = vp.rect()
+  let (vp_x, vp_y, vp_w, vp_h) = vp.rect()
   if vp_h <= 0.0 {
     panic("expected positive list viewport height, got \{vp_h}")
   }
@@ -997,8 +1087,7 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
   let assert_row_in_viewport = fn(subject_needle : String) -> Unit {
     let mut found = false
     for d in t.drawn() {
-      // List panel occupies left ~340px (reading pane title is on the right >340px)
-      if d.x < 340.0 && d.words.contains(subject_needle) {
+      if d.x >= vp_x - 2.0 && d.x < vp_x + vp_w && d.words.contains(subject_needle) {
         found = true
         if d.y < vp_y - 1.0 || d.y + d.h > vp_y + vp_h + 1.0 {
           panic("selected row '\{subject_needle}' at y=[\{d.y}, \{d.y + d.h}] is outside list viewport [\{vp_y}, \{vp_y + vp_h}]")
@@ -1011,7 +1100,6 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
     }
   }
 
-  // Press J 25 times -> selects "Thread Item 25" (far below initial 900px viewport)
   let mut j = 0
   while j < 25 {
     t.key(ui::key_of_char('j'))
@@ -1025,7 +1113,6 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
   }
   assert_row_in_viewport("Thread Item 25")
 
-  // Press K 20 times -> moves back up to "Thread Item 05"
   let mut k = 0
   while k < 20 {
     t.key(ui::key_of_char('k'))
@@ -1041,19 +1128,111 @@ test "30 threads J/K scroll-follow keeps selected row strictly inside list viewp
   t.dispose()
 }
 
+test "O(1) windowed thread list handles 10,000 threads smoothly with laid==0 and bounded DOM" {
+  let acct = mail_core::Account::{
+    id: "acct-1",
+    display_name: "Lin Chen",
+    local_label: "",
+    email: "lin@example.com",
+    provider: .Gmail,
+    cursor: None,
+    status: .Idle,
+    muted: false,
+  }
+  let threads : Array[mail_core::ThreadSummary] = []
+  let mut i = 0
+  while i < 10000 {
+    let tid = "t-\{i}"
+    threads.push(mail_core::ThreadSummary::{
+      thread_id: tid,
+      account_id: "acct-1",
+      folder: .Inbox,
+      subject: "Bulk Mail #\{i}",
+      snippet: "Windowed list performance verification snippet #\{i}",
+      participants: [mail_core::Address::new("Sender \{i}", "s\{i}@example.org")],
+      message_ids: ["m-\{i}"],
+      message_count: 1,
+      unread_count: if i % 4 == 0 { 1 } else { 0 },
+      starred: i % 10 == 0,
+      has_attachment: false,
+      has_invite: false,
+      latest_at_ms: demo_anchor_ms - (i.to_int64() + 1L) * 1000L,
+    })
+    i = i + 1
+  }
+  let first_msg = mail_core::Message::{
+    id: "m-0",
+    account_id: "acct-1",
+    folder: .Inbox,
+    message_id: "<m-0@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: mail_core::Address::new("Sender 0", "s0@example.org"),
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Bulk Mail #0",
+    body_text: "Body of bulk mail #0.",
+    body_html: None,
+    sent_at_ms: demo_anchor_ms - 1000L,
+    unread: true,
+    starred: true,
+    attachments: [],
+    invite: None,
+    ical_raw: None,
+    is_bulk: false,
+  }
+  let big_snap = mail_core::MailboxSnapshot::{
+    accounts: [acct],
+    pending_drafts: [],
+    active_account_id: None,
+    active_folder: .Inbox,
+    search_text: "",
+    threads,
+    selected_thread_id: Some("t-0"),
+    active_messages: [first_msg],
+    pending_undo_id: None,
+    pending_undo_label: None,
+    unread_by_folder: [(.Inbox, 2500)],
+    unread_by_account: [("acct-1", 2500)],
+    snapshot_watermark_ms: 1L,
+  }
+  let snap_sig = signals::signal(big_snap)
+  let state = MailUiState::new(
+    snapshot=snap_sig,
+    on_command=fn(_) { () },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+    tz_offset_min=fn() { demo_tz_offset_min },
+  )
+  let t = make_tester(state)
+  step_frames(t)
+
+  // Only visible window + 2-row overscan should be mounted/drawn — nowhere near 10,000 rows!
+  let mut bulk_drawn = 0
+  for d in t.drawn() {
+    if d.words.starts_with("Bulk Mail #") {
+      bulk_drawn = bulk_drawn + 1
+    }
+  }
+  if bulk_drawn == 0 || bulk_drawn > 30 {
+    panic("expected O(1) windowed list to draw ~10-20 rows for 10,000 threads, got \{bulk_drawn}")
+  }
+  assert_idle_and_laid_zero(t, "10k-windowed-list")
+  t.dispose()
+}
+
 test "ManageAccounts per-account mute switch emits SetAccountMuted and updates snapshot" {
   let cmds : Array[mail_core::AppCommand] = []
   let state = MailUiState::demo(theme_mode=ThemeMode::Light, observer=fn(c) { cmds.push(c) })
-  let t = ui::Tester::tree(fn(root : view::View) { MailAppView(root, state, body_slot=demo_body_slot()) }, w=1440.0, h=900.0)
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
 
   state.open_manage_accounts()
-  for _ in 0..<40 {
-    t.frame()
-  }
+  t.advance(350.0)
+  step_frames(t)
   assert_contains_text(t, "管理账号")
   assert_contains_text(t, "通知")
-  desktop_audit::assert_desktop_native(t, label="offlook-manage-accounts")
+  assert_comma_clean(t, "offlook-manage-accounts")
 
   let first_id = state.snapshot.untracked().accounts[0].id
   state.set_account_muted(first_id, true)
@@ -1066,7 +1245,7 @@ test "ManageAccounts per-account mute switch emits SetAccountMuted and updates s
   t.dispose()
 }
 
-test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback with 0 desktop_audit violations" {
+test "OAuth sync failure exposes custom Client ID retry and IMAP fallback cleanly" {
   let received : Array[AddAccountRequest] = []
   let state_box : signals::Ref[Option[MailUiState]] = ui::ref_new(None)
   let cbs = MailAppCallbacks::{
@@ -1087,11 +1266,11 @@ test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback w
   }
   let state = MailUiState::demo(theme_mode=ThemeMode::Light, callbacks=cbs)
   state_box.v = Some(state)
-  let t = ui::Tester::tree(fn(root : view::View) { MailAppView(root, state) }, w=1440.0, h=900.0, words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
 
-  // Click Google -> synchronously fails due to missing env Client ID
   state.open_add_account()
+  t.advance(300.0)
   step_frames(t)
   t.tap_text("Google")
   step_frames(t)
@@ -1101,11 +1280,8 @@ test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback w
   }
   assert_contains_text(t, "自定义 OAuth Client ID")
   assert_contains_text(t, "改用应用专用密码 (IMAP)")
-  desktop_audit::walk_on(t, 12)
-  desktop_audit::assert_desktop_native(t, label="offlook-oauth-failed-custom-cid")
-  assert_no_hygiene_slop(t)
+  assert_comma_clean(t, "offlook-oauth-failed-custom-cid")
 
-  // Enter custom Client ID and click 重试 -> passes new Client ID to on_add_account
   state.oauth_client_id_field.set("custom-google-cid-987")
   step_frames(t)
   t.click(view::Role::Button, label="重试")
@@ -1121,7 +1297,6 @@ test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback w
     _ => panic("expected retry with custom Client ID to enter OAuthWaiting(Google)")
   }
 
-  // Trigger Failed again -> one-click switch to ImapForm
   state.set_add_account_step(.Failed("仍然无法连接"))
   step_frames(t)
   t.tap_text("改用应用专用密码 (IMAP)")
@@ -1132,7 +1307,7 @@ test "P1-1 OAuth sync failure exposes custom Client ID retry and IMAP fallback w
   t.dispose()
 }
 
-test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-accounts pass desktop_audit + laid==0 + idle_2s==0 with zero bare-letter placeholders" {
+test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-accounts pass gates with zero bare-letter placeholders" {
   let assert_no_bare_provider_letters = fn(t : ui::Tester) -> Unit {
     for d in t.drawn() {
       if d.words == "G" || d.words == "M" || d.words == "@" {
@@ -1140,88 +1315,53 @@ test "Vector icons: onboarding light/dark, add-account picker/OAuth, and manage-
       }
     }
   }
-  let assert_steady_laid_zero = fn(t : ui::Tester, label : String) -> Unit {
-    t.frame()
-    let p = t.frame_perf()
-    let laid = if p.tree_laid > p.laid { p.tree_laid } else { p.laid }
-    if laid != 0 {
-      panic("expected steady-state laid == 0 in \{label}, got \{laid}")
-    }
-  }
 
   // 1. 0-account onboarding (light & dark)
   let state_onboard = MailUiState::demo(theme_mode=ThemeMode::Light, empty_accounts=true)
-  let t_onboard = ui::Tester::tree(
-    fn(root) { MailAppView(root, state_onboard, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t_onboard = make_tester(state_onboard, body_slot=demo_body_slot())
   step_frames(t_onboard)
-  desktop_audit::walk_on(t_onboard, 12)
-  desktop_audit::assert_desktop_native(t_onboard, label="offlook-onboarding-light-icons")
-  assert_no_hygiene_slop(t_onboard)
+  assert_comma_clean(t_onboard, "offlook-onboarding-light-icons")
   assert_no_bare_provider_letters(t_onboard)
-  desktop_audit::assert_idle_quiet(t_onboard, ms=2000.0, most=0, label="offlook-onboarding-light-icons-idle")
-  assert_steady_laid_zero(t_onboard, "onboarding-light")
+  assert_idle_and_laid_zero(t_onboard, "onboarding-light")
 
   state_onboard.theme_mode.set(ThemeMode::Dark)
   step_frames(t_onboard)
-  desktop_audit::walk_on(t_onboard, 12)
-  desktop_audit::assert_desktop_native(t_onboard, label="offlook-onboarding-dark-icons")
-  assert_no_hygiene_slop(t_onboard)
+  assert_comma_clean(t_onboard, "offlook-onboarding-dark-icons")
   assert_no_bare_provider_letters(t_onboard)
-  desktop_audit::assert_idle_quiet(t_onboard, ms=2000.0, most=0, label="offlook-onboarding-dark-icons-idle")
-  assert_steady_laid_zero(t_onboard, "onboarding-dark")
+  assert_idle_and_laid_zero(t_onboard, "onboarding-dark")
   t_onboard.dispose()
 
   // 2. Add Account modal (PickProvider + OAuthWaiting) & Manage Accounts modal
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
 
   state.open_add_account()
-  for _ in 0..<40 {
-    t.frame()
-  }
-  desktop_audit::walk_on(t, 12)
-  desktop_audit::assert_desktop_native(t, label="offlook-add-account-picker-icons")
-  assert_no_hygiene_slop(t)
+  t.advance(350.0)
+  step_frames(t)
+  assert_comma_clean(t, "offlook-add-account-picker-icons")
   assert_no_bare_provider_letters(t)
-  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-add-account-picker-idle")
-  assert_steady_laid_zero(t, "add-account-picker")
+  assert_idle_and_laid_zero(t, "add-account-picker")
 
-  // Enter OAuth waiting state (shows compact provider icon beside spinner)
   t.tap_text("Google")
   step_frames(t)
   assert_contains_text(t, "正在等待系统浏览器完成 Google 授权")
   assert_no_bare_provider_letters(t)
-  desktop_audit::assert_desktop_native(t, label="offlook-oauth-waiting-icons")
+  assert_comma_clean(t, "offlook-oauth-waiting-icons")
   state.add_dialog.close()
-  for _ in 0..<40 {
-    t.frame()
-  }
+  t.advance(350.0)
+  step_frames(t)
 
-  // Open Manage Accounts modal (each row displays its provider vector icon)
   state.open_manage_accounts()
-  for _ in 0..<40 {
-    t.frame()
-  }
-  desktop_audit::walk_on(t, 12)
-  desktop_audit::assert_desktop_native(t, label="offlook-manage-accounts-icons")
-  assert_no_hygiene_slop(t)
+  t.advance(350.0)
+  step_frames(t)
+  assert_comma_clean(t, "offlook-manage-accounts-icons")
   assert_no_bare_provider_letters(t)
-  desktop_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="offlook-manage-accounts-icons-idle")
-  assert_steady_laid_zero(t, "manage-accounts")
+  assert_idle_and_laid_zero(t, "manage-accounts")
   t.dispose()
 }
 
-test "agent review card, send intent and setup dialog pass desktop audit" {
+test "agent review card, send intent and setup dialog pass gates" {
   let base = MailUiState::demo().snapshot.untracked()
   let cmds : Array[mail_core::AppCommand] = []
   let tid = base.threads[0].thread_id
@@ -1239,13 +1379,12 @@ test "agent review card, send intent and setup dialog pass desktop audit" {
   let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
   let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), active_messages: [], pending_drafts: [a] }
   let state = MailUiState::new(snapshot=signals::signal(snap), on_command=fn(c) { cmds.push(c) })
-  let t = ui::Tester::tree(fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) }, w=1280.0, h=800.0, words_over_held=false)
+  let t = make_tester(state, w=1280.0, h=800.0, body_slot=demo_body_slot())
   step_frames(t)
-  desktop_audit::walk_on(t, 20)
   assert_contains_text(t, "1 封草稿等你确认")
   assert_contains_text(t, "Claude 起草")
   assert_contains_text(t, "kai@example.com")
-  desktop_audit::assert_desktop_native(t, label="offlook-agent-review")
+  assert_comma_clean(t, "offlook-agent-review")
   t.tap_text("查看")
   step_frames(t)
   assert(cmds.contains(.ReviewAgentDraft("agent-1")))
@@ -1271,11 +1410,12 @@ test "agent review card, send intent and setup dialog pass desktop audit" {
   step_frames(t)
   assert_not_contains_text(t, "封草稿等你确认")
   show_agent_dialog(state)
+  t.advance(350.0)
   step_frames(t)
-  desktop_audit::walk_on(t, 20)
   assert_contains_text(t, "接入 Agent")
-  desktop_audit::assert_desktop_native(t, label="offlook-agent-dialog")
-  t.tap_text("Codex")
+  assert_comma_clean(t, "offlook-agent-dialog")
+  t.click(view::Role::Radio, label="Codex")
+  t.advance(300.0)
   step_frames(t)
   t.tap_text("复制")
   step_frames(t)
@@ -1289,23 +1429,17 @@ test "Windows setup command quotes paths for cmd and PowerShell" {
   assert(agent_command("C:\\a\"b.exe", 0).contains("\"C:\\a\\\"b.exe\""))
 }
 
-test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+I marks all read with 5s undo, inline rename works" {
+test "quick-read: dot toggles without selecting, U toggles selected, Shift+I marks all read with 5s undo, inline rename works" {
   let cmds : Array[mail_core::AppCommand] = []
   let state = MailUiState::demo(
     theme_mode=ThemeMode::Light,
     observer=fn(c) { cmds.push(c) },
   )
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
 
-  // 1. Unread hint row is visible with "5 封未读" and "全部已读", and source names are visible
-  assert_contains_text(t, "5 封未读")
-  assert_contains_text(t, "全部已读")
+  // 1. Mark-all-read action & source names are visible
+  assert_contains_text(t, "全部标为已读")
   assert_contains_text(t, "工作")
   assert_contains_text(t, "个人")
   assert_contains_text(t, "Outlook")
@@ -1327,7 +1461,6 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
   if state.snapshot.untracked().pending_undo_id is Some(_) {
     panic("single-thread quick read must NOT push an undo toast")
   }
-  assert_contains_text(t, "4 封未读")
 
   // 3. Pressing U toggles read/unread on currently selected thread (threads[0] starts read -> becomes unread)
   t.key(ui::key_of_char('u'), mods=0)
@@ -1341,17 +1474,17 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
     panic("pressing U again should mark it back to read")
   }
 
-  // 4. Pressing Shift+I marks all remaining 4 unread threads as read -> hint row disappears, undo toast appears
+  // 4. Pressing Shift+I marks all remaining 4 unread threads as read -> button hides, undo toast appears
   t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
   step_frames(t)
   if unread_in_view(state.snapshot.untracked()) != 0 {
     panic("expected 0 unread after Shift+I")
   }
-  assert_not_contains_text(t, "全部已读")
+  assert_not_contains_text(t, "全部标为已读")
   assert_contains_text(t, "已将 4 封标为已读")
-  desktop_audit::assert_desktop_native(t, label="offlook-after-mark-all-read")
+  assert_comma_clean(t, "offlook-after-mark-all-read")
 
-  // 5. Cmd+Z undoes batch mark-all-read and restores ONLY the 4 previously unread threads (threads[0] stays read!)
+  // 5. Cmd+Z undoes batch mark-all-read and restores ONLY the 4 previously unread threads
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   step_frames(t)
   if unread_in_view(state.snapshot.untracked()) != 4 {
@@ -1361,11 +1494,10 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
     panic("originally-read thread[0] must remain read after undoing MarkAllRead")
   }
 
-  // 6. Real pointer click on "改名" inside Manage Accounts + Enter submits RenameAccount without touching display_name
+  // 6. Real pointer click on "改名" inside Manage Accounts + Enter submits RenameAccount
   state.open_manage_accounts()
-  for _ in 0..<40 {
-    t.frame()
-  }
+  t.advance(350.0)
+  step_frames(t)
   t.tap_text("改名")
   step_frames(t)
   state.rename_account_field.set("工作室")
@@ -1385,7 +1517,7 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
     panic("expected RenameAccount command emitted")
   }
 
-  // P2-1: Unrelated SnapshotUpdated echoing old unread state does NOT wipe in-flight optimistic_read!
+  // Unrelated SnapshotUpdated echoing old unread state does NOT wipe in-flight optimistic_read
   let detached_cmds : Array[mail_core::AppCommand] = []
   let snap_sig = signals::signal(demo_snapshot())
   let detached = MailUiState::new(
@@ -1395,7 +1527,6 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
   )
   let t1_id = snap_sig.untracked().threads[1].thread_id
   detached.toggle_read_thread(t1_id, true)
-  // Simulate an unrelated earlier SnapshotUpdated arriving before SetRead is processed (t1 still unread)
   detached.apply_event(.SnapshotUpdated(snap_sig.untracked()))
   detached.toggle_read_thread(t1_id, true)
   if detached_cmds.length() != 2 || detached_cmds[0] != .SetRead([t1_id], true) || detached_cmds[1] != .SetRead([t1_id], false) {
@@ -1404,17 +1535,11 @@ test "v0.2 quick-read: dot toggles without selecting, U toggles selected, Shift+
   t.dispose()
 }
 
-test "P2-4: Demo MarkAllRead timer expires only its own uid and never advances global logical_now_ms to kill a newer batch" {
+test "Demo MarkAllRead timer expires only its own uid and never kills a newer batch" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
 
-  // Batch 1: select Gmail account and Shift+I (schedules 5000ms timer for uid1)
   state.emit(.SelectAccount(Some("acct-gmail")))
   step_frames(t)
   t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
@@ -1424,7 +1549,6 @@ test "P2-4: Demo MarkAllRead timer expires only its own uid and never advances g
     None => panic("expected uid1 after batch 1 MarkAllRead")
   }
 
-  // Advance 2000ms, then Batch 2: select Outlook account and Shift+I (schedules 5000ms timer for uid2)
   t.advance(2000.0)
   state.emit(.SelectAccount(Some("acct-outlook")))
   step_frames(t)
@@ -1438,14 +1562,12 @@ test "P2-4: Demo MarkAllRead timer expires only its own uid and never advances g
     panic("expected distinct uid2 for second MarkAllRead batch")
   }
 
-  // Advance 3500ms (total 5500ms): batch 1 timer fires, batch 2 timer has 1500ms left -> uid2 MUST remain alive!
   t.advance(3500.0)
   step_frames(t)
   if state.snapshot.untracked().pending_undo_id != Some(uid2) {
     panic("batch 1 timer prematurely expired batch 2 undo toast!")
   }
 
-  // Advance another 2000ms (total 7500ms): batch 2 timer fires -> pending_undo_id becomes None!
   t.advance(2000.0)
   step_frames(t)
   if state.snapshot.untracked().pending_undo_id != None {
@@ -1454,14 +1576,9 @@ test "P2-4: Demo MarkAllRead timer expires only its own uid and never advances g
   t.dispose()
 }
 
-test "R5 P2-2: Demo reply send timer firing at 5s never prematurely kills a newer MarkAllRead undo toast" {
+test "Demo reply send timer firing at 5s never prematurely kills a newer MarkAllRead undo toast" {
   let state = MailUiState::demo(theme_mode=ThemeMode::Light)
-  let t = ui::Tester::tree(
-    fn(root) { MailAppView(root, state, body_slot=demo_body_slot()) },
-    w=1440.0,
-    h=900.0,
-    words_over_held=false,
-  )
+  let t = make_tester(state, body_slot=demo_body_slot())
   step_frames(t)
 
   let initial_unread = unread_in_view(state.snapshot.untracked())
@@ -1469,14 +1586,12 @@ test "R5 P2-2: Demo reply send timer firing at 5s never prematurely kills a newe
     panic("expected initial unread messages in demo")
   }
 
-  // t=0: press R to open inline reply, type body, press Cmd+Enter to queue 5s delayed send
   t.key(ui::key_of_char('r'), mods=0)
   step_frames(t)
   state.reply_field.set("收到，稍后处理。")
   t.key(ui::key_code_enter, mods=ui::mod_cmd)
   step_frames(t)
 
-  // t=2000ms: press Shift+I to mark all read (5s undo window lasts until t=7000ms)
   t.advance(2000.0)
   t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
   step_frames(t)
@@ -1488,14 +1603,12 @@ test "R5 P2-2: Demo reply send timer firing at 5s never prematurely kills a newe
     panic("expected 0 unread after Shift+I")
   }
 
-  // t=5300ms (+3300ms): send timer fired at t=5000ms, MarkAllRead still has 1700ms left!
   t.advance(3300.0)
   step_frames(t)
   if state.snapshot.untracked().pending_undo_id != Some(mark_uid) {
     panic("send timer prematurely killed newer MarkAllRead undo toast!")
   }
 
-  // Cmd+Z MUST still undo the MarkAllRead batch and restore all unread threads!
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   step_frames(t)
   if unread_in_view(state.snapshot.untracked()) != initial_unread {
@@ -1513,26 +1626,27 @@ test "update banner is quiet, dismissible and actionable" {
       .Restart => state.update.set(.Hidden)
     }
   })
-  let t = ui::Tester::tree(fn(root){ MailAppView(root, state) },w=1440.0,h=900.0,words_over_held=false)
+  let t = make_tester(state)
   step_frames(t)
-  assert_not_contains_text(t,"新版本")
+  assert_not_contains_text(t, "新版本")
   state.update.set(.Available("0.3.0"))
   step_frames(t)
-  assert_contains_text(t,"新版本 v0.3.0")
-  desktop_audit::assert_desktop_native(t,label="available")
+  assert_contains_text(t, "新版本 v0.3.0")
+  assert_comma_clean(t, "available")
   t.tap_text("稍后")
   step_frames(t)
-  assert_not_contains_text(t,"新版本")
+  assert_not_contains_text(t, "新版本")
   state.update.set(.Available("0.3.0"))
   step_frames(t)
   t.tap_text("下载")
   step_frames(t)
-  assert_contains_text(t,"正在下载 v0.3.0")
+  assert_contains_text(t, "正在下载 v0.3.0")
   state.update.set(.Ready("0.3.0"))
   step_frames(t)
-  assert_contains_text(t,"v0.3.0 已就绪")
-  desktop_audit::assert_desktop_native(t,label="ready")
+  assert_contains_text(t, "v0.3.0 已就绪")
+  assert_comma_clean(t, "ready")
   t.tap_text("重启更新")
   step_frames(t)
-  assert_not_contains_text(t,"已就绪")
+  assert_not_contains_text(t, "已就绪")
+  t.dispose()
 }

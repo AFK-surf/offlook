@@ -1,7 +1,7 @@
-///| Reactive UI state, `AppCommand`/`AppEvent` bridge, and account-binding state machine for Offlook.
+///| Reactive UI state, `AppCommand`/`AppEvent` bridge, Comma dialog/toast hosts, and account-binding state machine.
 ///| Render-thread pure: zero network, zero disk IO, zero blocking calls.
 
-import "desktop_ui"
+import "comma_ui"
 import "mail_core"
 import "signals"
 import "ui"
@@ -77,8 +77,7 @@ pub struct PendingSendRecord {
   pub is_reply : Bool
 }
 
-///| Central reactive UI state for Offlook.
-///| Speaks solely `mail_core::AppCommand` out and `mail_core::AppEvent` in (via `apply_event` or `ui::Worker`).
+///| Update banner status driven by `cmd/mail_app/src/updates.pion`.
 #derive(Eq)
 pub enum UpdateBanner {
   Hidden
@@ -93,6 +92,72 @@ pub enum UpdateAction {
   Restart
 }
 
+///| Lightweight modal open-state handle backed by `signals::Signal[Bool]` for Comma `dialog_node`.
+pub struct DialogFlag {
+  pub open : signals::Signal[Bool]
+}
+
+pub fn DialogFlag::new() -> DialogFlag {
+  DialogFlag::{ open: signals::signal(false) }
+}
+
+pub fn DialogFlag::is_open(self : DialogFlag) -> Bool {
+  self.open.untracked()
+}
+
+pub fn DialogFlag::show(self : DialogFlag) -> Unit {
+  self.open.set(true)
+}
+
+pub fn DialogFlag::close(self : DialogFlag) -> Unit {
+  self.open.set(false)
+}
+
+///| Notification host backed by `comma_ui::Toaster` with concise Offlook ergonomics.
+pub struct NoticeHost {
+  pub toaster : comma_ui::Toaster
+}
+
+pub fn NoticeHost::new() -> NoticeHost {
+  NoticeHost::{ toaster: comma_ui::Toaster::new() }
+}
+
+pub fn NoticeHost::show(
+  self : NoticeHost,
+  text : () -> String,
+  intent~ : comma_ui::Intent = comma_ui::Intent::Info,
+  ms~ : Double = 4000.0,
+  id~ : String = "",
+  action_label~ : String = "",
+  on_action? : () -> Unit,
+) -> Unit {
+  let acts : Array[(String, () -> Unit)] = match on_action {
+    Some(f) if action_label != "" => [(action_label, f)]
+    _ => []
+  }
+  self.toaster.show(
+    text(),
+    intent~,
+    stays=ms,
+    actions=acts,
+    key=id,
+  )
+}
+
+pub fn NoticeHost::dismiss(self : NoticeHost, id : String) -> Unit {
+  self.toaster.dismiss_key(id)
+}
+
+pub fn NoticeHost::dismiss_all(self : NoticeHost) -> Unit {
+  self.toaster.dismiss_all()
+}
+
+pub fn NoticeHost::all(self : NoticeHost) -> Array[comma_ui::ToastSaid] {
+  self.toaster.shown.untracked()
+}
+
+///| Central reactive UI state for Offlook.
+///| Speaks solely `mail_core::AppCommand` out and `mail_core::AppEvent` in (via `apply_event` or `ui::Worker`).
 pub struct MailUiState {
   pub update : signals::Signal[UpdateBanner]
   pub on_update : signals::Ref[Option[(UpdateAction) -> Unit]]
@@ -104,6 +169,11 @@ pub struct MailUiState {
   ///| Host-injected current epoch ms and timezone offset (minutes east of UTC).
   pub now_ms : () -> Int64
   pub tz_offset_min : () -> Int
+  ///| Local list filter state: `全部 / 未读` segmented toggle & `已加星` sidebar filter.
+  pub filter_unread : signals::Signal[Bool]
+  pub filter_starred : signals::Signal[Bool]
+  ///| Narrow-window sidebar visibility toggle.
+  pub sidebar_drawer_open : signals::Signal[Bool]
   ///| Message IDs explicitly unfolded in a multi-message thread.
   pub expanded_messages : signals::Signal[Array[String]]
   ///| Message IDs whose quoted older messages are expanded.
@@ -112,7 +182,7 @@ pub struct MailUiState {
   pub allowed_images : signals::Signal[Array[String]]
   ///| Message IDs currently showing the RSVP choice buttons after clicking "更改".
   pub editing_rsvp_ids : signals::Signal[Array[String]]
-  ///| Thread ID currently showing the inline reply editor (`None` = collapsed).
+  ///| Thread ID currently active in the inline quick reply editor (`None` = idle).
   pub reply_open_for : signals::Signal[Option[String]]
   ///| Persisted reply draft text per thread ID.
   pub reply_drafts : Map[String, String]
@@ -142,30 +212,29 @@ pub struct MailUiState {
   pub add_attempt_seq : signals::Ref[Int]
   ///| Last search query emitted via `SetSearch` (protects live typing from stale async echoes).
   last_sent_search : signals::Ref[String]
-  ///| Scroll controllers & overlay hosts.
+  ///| Scroll controllers & Comma overlay hosts.
   pub list_scroll : view::Scroll
   pub read_scroll : view::Scroll
-  pub scope_menu : desktop_ui::MenuCard
-  pub compose_from_menu : desktop_ui::MenuCard
-  pub compose_dialog : desktop_ui::DialogHost
-  pub add_dialog : desktop_ui::DialogHost
-  pub agent_dialog:desktop_ui::DialogHost
-  pub cli_path:signals::Ref[String]
-  agent_fields:Map[String,ui::Field]
-  review_request:signals::Signal[String]
-  pub manage_dialog : desktop_ui::DialogHost
-  pub confirm_remove_dialog : desktop_ui::AlertDialogHost
-  pub notices : desktop_ui::SonnerHost
+  pub settings_menu_open : signals::Signal[Bool]
+  pub compose_from_menu_open : signals::Signal[Bool]
+  pub compose_dialog : DialogFlag
+  pub add_dialog : DialogFlag
+  pub agent_dialog : DialogFlag
+  pub agent_tab : signals::Signal[Int]
+  pub cli_path : signals::Ref[String]
+  agent_fields : Map[String, ui::Field]
+  review_request : signals::Signal[String]
+  pub manage_dialog : DialogFlag
+  pub confirm_remove_dialog : DialogFlag
+  pub confirm_remove_target : signals::Signal[Option[(String, String)]]
+  pub shortcuts_dialog : DialogFlag
+  pub notices : NoticeHost
   ///| Internal sequence counter for client-generated draft IDs.
   draft_seq : signals::Ref[Int]
   ///| Last undo id already surfaced to `notices` so identical snapshots do not duplicate toasts.
   last_undo_toast_id : signals::Ref[Option[Int64]]
   ///| Internal callback invoked once `MailAppView` mounts its timer scheduler.
   on_scheduler_ready : Option[((Double, () -> Unit) -> Unit) -> Unit]
-  ///| Optional compose/add modal open requests queued via state methods (rendered by `overlays.pion`).
-  pub compose_open_req : signals::Signal[Int]
-  pub add_open_req : signals::Signal[Int]
-  pub manage_open_req : signals::Signal[Int]
   ///| Inline account rename state inside "管理账号" modal.
   pub renaming_account_id : signals::Signal[Option[String]]
   pub rename_account_field : ui::Field
@@ -241,6 +310,8 @@ fn make_state_core(
   tz_offset_min : () -> Int,
   on_scheduler_ready : Option[((Double, () -> Unit) -> Unit) -> Unit],
 ) -> MailUiState {
+  snapshot.set_broadcast(true)
+  theme_mode.set_broadcast(true)
   let snap0 = snapshot.untracked()
   let default_acct = if snap0.accounts.length() > 0 { snap0.accounts[0].id } else { "" }
   MailUiState::{
@@ -253,6 +324,9 @@ fn make_state_core(
     callbacks,
     now_ms,
     tz_offset_min,
+    filter_unread: signals::signal(false),
+    filter_starred: signals::signal(false),
+    sidebar_drawer_open: signals::signal(false),
     expanded_messages: signals::signal([]),
     expanded_quotes: signals::signal([]),
     allowed_images: signals::signal([]),
@@ -282,23 +356,23 @@ fn make_state_core(
     last_sent_search: ui::ref_new(snap0.search_text),
     list_scroll: view::Scroll::list(),
     read_scroll: view::Scroll::new(),
-    scope_menu: desktop_ui::MenuCard::new(),
-    compose_from_menu: desktop_ui::MenuCard::new(),
-    compose_dialog: desktop_ui::DialogHost::new(),
-    add_dialog: desktop_ui::DialogHost::new(),
-    agent_dialog:desktop_ui::DialogHost::new(),
-    cli_path:ui::ref_new("offlook"),
-    agent_fields:Map::new(),
-    review_request:signals::signal(""),
-    manage_dialog: desktop_ui::DialogHost::new(),
-    confirm_remove_dialog: desktop_ui::AlertDialogHost::new(),
-    notices: desktop_ui::SonnerHost::new(key="offlook-notices"),
+    settings_menu_open: signals::signal(false),
+    compose_from_menu_open: signals::signal(false),
+    compose_dialog: DialogFlag::new(),
+    add_dialog: DialogFlag::new(),
+    agent_dialog: DialogFlag::new(),
+    agent_tab: signals::signal(0),
+    cli_path: ui::ref_new("offlook"),
+    agent_fields: Map::new(),
+    review_request: signals::signal(""),
+    manage_dialog: DialogFlag::new(),
+    confirm_remove_dialog: DialogFlag::new(),
+    confirm_remove_target: signals::signal(None),
+    shortcuts_dialog: DialogFlag::new(),
+    notices: NoticeHost::new(),
     draft_seq: ui::ref_new(0),
     last_undo_toast_id: ui::ref_new(None),
     on_scheduler_ready,
-    compose_open_req: signals::signal(0),
-    add_open_req: signals::signal(0),
-    manage_open_req: signals::signal(0),
     renaming_account_id: signals::signal(None),
     rename_account_field: ui::Field::new(),
     optimistic_read: Map::new(),
@@ -325,18 +399,66 @@ pub fn MailUiState::is_dark(self : MailUiState) -> Bool {
   }
 }
 
-///| Applies a backend `mail_core::AppEvent` onto UI state (the single official inbound contract for Wave 3).
+///| Toggles between light and dark theme immediately.
+pub fn MailUiState::toggle_theme(self : MailUiState) -> Unit {
+  let dark = match self.theme_mode.untracked() {
+    .System => ui::system_dark_now()
+    .Light => false
+    .Dark => true
+  }
+  self.theme_mode.set(if dark { ThemeMode::Light } else { ThemeMode::Dark })
+}
+
+///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters.
+pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::ThreadSummary] {
+  let snap = self.snapshot.get()
+  let only_unread = self.filter_unread.get()
+  let only_starred = self.filter_starred.get()
+  if !only_unread && !only_starred {
+    return snap.threads
+  }
+  let out : Array[mail_core::ThreadSummary] = []
+  for t in snap.threads {
+    if only_starred && !t.starred {
+      continue
+    }
+    if only_unread && t.unread_count <= 0 {
+      continue
+    }
+    out.push(t)
+  }
+  out
+}
+
+///| Untracked variant of `visible_threads` for event handlers and shortcuts.
+pub fn MailUiState::visible_threads_untracked(self : MailUiState) -> Array[mail_core::ThreadSummary] {
+  let snap = self.snapshot.untracked()
+  let only_unread = self.filter_unread.untracked()
+  let only_starred = self.filter_starred.untracked()
+  if !only_unread && !only_starred {
+    return snap.threads
+  }
+  let out : Array[mail_core::ThreadSummary] = []
+  for t in snap.threads {
+    if only_starred && !t.starred {
+      continue
+    }
+    if only_unread && t.unread_count <= 0 {
+      continue
+    }
+    out.push(t)
+  }
+  out
+}
+
+///| Applies a backend `mail_core::AppEvent` onto UI state (the single official inbound contract).
 pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) -> Unit {
   match ev {
     .SnapshotUpdated(next) => {
-      // Backflow external `search_text` into `search_field` ONLY when the field is not actively focused,
-      // preventing stale async echoes from clobbering characters the user is typing.
       if !self.search_field.focused() && self.search_field.text() != next.search_text {
         self.search_field.set(next.search_text)
         self.last_sent_search.v = next.search_text
       }
-      // If the last account was removed, reset a completed `Connected` step back to `PickProvider`
-      // so the 0-account onboarding card never lands in a buttonless dead end.
       if next.accounts.is_empty() {
         match self.add_step.untracked() {
           .Connected(_) => {
@@ -346,7 +468,6 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
           _ => ()
         }
       }
-      // Attach snapshot's `pending_undo_id` to the most recently queued pending send without an undo_id
       match next.pending_undo_id {
         Some(uid) => self.attach_undo_id_to_latest_send(uid)
         None => ()
@@ -362,9 +483,6 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
           self.agent_fields.remove(id)
         }
       }
-      // Only clear an optimistic_read entry once the snapshot actually confirms that target read
-      // state (or the thread left the view), so unrelated earlier SnapshotUpdated echoes never
-      // wipe an in-flight toggle.
       let to_clear : Array[String] = []
       for tid in self.optimistic_read.keys() {
         match self.optimistic_read.get(tid) {
@@ -429,19 +547,26 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
         None => ()
       }
       let msg = if err.trim() != "" { "发送失败：" + err } else { "发送失败，草稿已保留" }
-      let _ = self.notices.show(fn() { msg }, kind=desktop_ui::ToastKind::Danger, ms=5000.0, id="offlook-error")
+      self.notices.show(fn() { msg }, intent=comma_ui::Intent::Error, ms=5000.0, id="offlook-error")
     }
-    .DraftReady(msg)=>{
-      let _=self.notices.show(fn(){msg},action=desktop_ui::NoticeAction::new(fn(){"查看"},fn(){self.review_first()},kind=desktop_ui::NoticeActionKind::Primary),ms=5000.0,id="agent-ready")
+    .DraftReady(msg) => {
+      self.notices.show(
+        fn() { msg },
+        intent=comma_ui::Intent::Info,
+        ms=5000.0,
+        id="agent-ready",
+        action_label="查看",
+        on_action=fn() { self.review_first() },
+      )
     }
     .Toast(msg) => {
       if msg.trim() != "" {
-        let _ = self.notices.show(fn() { msg }, ms=3000.0, id="offlook-toast")
+        self.notices.show(fn() { msg }, ms=3000.0, id="offlook-toast")
       }
     }
     .ErrorRaised(err) => {
       if err.trim() != "" {
-        let _ = self.notices.show(fn() { err }, kind=desktop_ui::ToastKind::Danger, ms=5000.0, id="offlook-error")
+        self.notices.show(fn() { err }, intent=comma_ui::Intent::Error, ms=5000.0, id="offlook-error")
       }
     }
   }
@@ -554,15 +679,13 @@ fn MailUiState::sync_undo_toast(self : MailUiState, snap : mail_core::MailboxSna
     (Some(uid), Some(label)) if label.trim() != "" =>
     if self.last_undo_toast_id.v != Some(uid) {
       self.last_undo_toast_id.v = Some(uid)
-      let _ = self.notices.show(
+      self.notices.show(
         fn() { label },
-        action=desktop_ui::NoticeAction::new(
-          fn() { "撤销 ⌘Z" },
-          fn() { self.trigger_undo(Some(uid)) },
-          kind=desktop_ui::NoticeActionKind::Primary,
-        ),
+        intent=comma_ui::Intent::Info,
         ms=mail_core::undo_send_window_ms.to_double(),
         id="offlook-undo",
+        action_label="撤销 ⌘Z",
+        on_action=fn() { self.trigger_undo(Some(uid)) },
       )
     }
     _ => {
@@ -614,8 +737,6 @@ pub fn MailUiState::clear_add_account_secrets(self : MailUiState) -> Unit {
 }
 
 ///| Advances the account-binding flow from host async events (`Connecting` / `OAuthWaiting` -> `Connected` / `Failed`).
-///| Ignores stale late `Connected`/`Failed` callbacks if the user has already cancelled or returned to `PickProvider`,
-///| and clears sensitive IMAP credentials automatically upon entering `Connected`.
 pub fn MailUiState::set_add_account_step(
   self : MailUiState,
   step : AddAccountStep,
@@ -661,22 +782,87 @@ pub fn MailUiState::cancel_add_if_in_flight(self : MailUiState) -> Unit {
   }
 }
 
-///| Requests opening the compose email modal.
+///| Opens the compose email modal.
 pub fn MailUiState::open_compose(self : MailUiState) -> Unit {
-  self.compose_open_req.set(self.compose_open_req.untracked() + 1)
+  let snap = self.snapshot.untracked()
+  if snap.accounts.is_empty() {
+    return
+  }
+  if self.compose_account_id.untracked() == "" {
+    let preferred = match snap.active_account_id {
+      Some(aid) => aid
+      None => snap.accounts[0].id
+    }
+    self.compose_account_id.set(preferred)
+  }
+  self.compose_to_error.set(false)
+  self.compose_dialog.show()
 }
 
-///| Requests opening the add-account modal (always starts clean with credentials cleared).
+///| Expands the current quick reply (or active thread) into the full compose dialog.
+pub fn MailUiState::expand_reply_to_compose(self : MailUiState) -> Unit {
+  let snap = self.snapshot.untracked()
+  if snap.accounts.is_empty() {
+    return
+  }
+  let recips = reply_recipients(snap)
+  if !recips.is_empty() {
+    self.compose_to_field.set(join_email_list(recips))
+  }
+  if snap.active_messages.length() > 0 {
+    let last = snap.active_messages[snap.active_messages.length() - 1]
+    self.compose_account_id.set(last.account_id)
+    let subj = if ascii_lower(last.subject).starts_with("re:") {
+      last.subject
+    } else {
+      "Re: " + last.subject
+    }
+    self.compose_subject_field.set(subj)
+  }
+  let draft_txt = self.reply_field.text()
+  if draft_txt.trim() != "" {
+    self.compose_body_field.set(draft_txt)
+  }
+  self.open_compose()
+}
+
+///| Opens the compose modal pre-filled to forward the currently selected thread (`F`).
+pub fn MailUiState::open_forward(self : MailUiState) -> Unit {
+  let snap = self.snapshot.untracked()
+  if snap.accounts.is_empty() || snap.active_messages.is_empty() {
+    return
+  }
+  let last = snap.active_messages[snap.active_messages.length() - 1]
+  self.compose_account_id.set(last.account_id)
+  self.compose_to_field.set("")
+  let subj = if ascii_lower(last.subject).starts_with("fwd:") {
+    last.subject
+  } else {
+    "Fwd: " + last.subject
+  }
+  self.compose_subject_field.set(subj)
+  let (main_body, _, _) = split_quoted_body(last.body_text)
+  let fwd_body = "\n\n---------- 转发邮件 ----------\n发件人：\{last.from.display()} <\{last.from.email}>\n主题：\{last.subject}\n\n\{main_body}"
+  self.compose_body_field.set(fwd_body)
+  self.open_compose()
+}
+
+///| Opens the keyboard shortcuts help dialog (`?`).
+pub fn MailUiState::open_shortcuts_help(self : MailUiState) -> Unit {
+  self.shortcuts_dialog.show()
+}
+
+///| Opens the add-account modal (always starts clean with credentials cleared).
 pub fn MailUiState::open_add_account(self : MailUiState) -> Unit {
   self.add_attempt_seq.v = self.add_attempt_seq.v + 1
   self.clear_add_account_secrets()
   self.add_step.set(AddAccountStep::PickProvider)
-  self.add_open_req.set(self.add_open_req.untracked() + 1)
+  self.add_dialog.show()
 }
 
-///| Requests opening the account management modal.
+///| Opens the account management modal.
 pub fn MailUiState::open_manage_accounts(self : MailUiState) -> Unit {
-  self.manage_open_req.set(self.manage_open_req.untracked() + 1)
+  self.manage_dialog.show()
 }
 
 ///| Initiates OAuth binding for Google or Microsoft (transitions to `OAuthWaiting` and invokes `callbacks.on_add_account`).
@@ -698,7 +884,7 @@ pub fn MailUiState::start_oauth(self : MailUiState, kind : AddAccountKind) -> Un
   }
 }
 
-///| Retries the last account connection request (used from `OAuthWaiting` re-open or `Failed` retry).
+///| Retries the last account connection request.
 pub fn MailUiState::retry_add_account(self : MailUiState) -> Unit {
   match self.last_add_request.v {
     Some(req) => {
@@ -734,15 +920,16 @@ pub fn MailUiState::cancel_add_account(self : MailUiState) -> Unit {
 
 ///| Moves selection by `delta` (+1 next, -1 previous) across visible threads and keeps row in view.
 pub fn MailUiState::move_selection(self : MailUiState, delta : Int) -> Unit {
-  let snap = self.snapshot.untracked()
-  let n = snap.threads.length()
+  let threads = self.visible_threads_untracked()
+  let n = threads.length()
   if n == 0 {
     return
   }
+  let snap = self.snapshot.untracked()
   let mut idx = -1
   match snap.selected_thread_id {
     Some(sid) => {
-      for i, t in snap.threads {
+      for i, t in threads {
         if t.thread_id == sid {
           idx = i
           break
@@ -757,13 +944,12 @@ pub fn MailUiState::move_selection(self : MailUiState, delta : Int) -> Unit {
     let raw = idx + delta
     if raw < 0 { 0 } else if raw >= n { n - 1 } else { raw }
   }
-  let target_id = snap.threads[next].thread_id
+  let target_id = threads[next].thread_id
   self.select_thread(target_id)
   self.scroll_index_into_view(next)
 }
 
-///| Ensures thread row `index` is visible inside `list_scroll` using the shared fixed row geometry
-///| (`thread_row_height` / `thread_row_stride`, refined by `Tree::show_in_sight` on the mounted row).
+///| Ensures thread row `index` is visible inside `list_scroll` using the shared fixed row geometry.
 fn MailUiState::scroll_index_into_view(self : MailUiState, index : Int) -> Unit {
   let row_top = index.to_double() * thread_row_stride
   let row_bottom = row_top + thread_row_height
@@ -783,10 +969,21 @@ fn MailUiState::scroll_index_into_view(self : MailUiState, index : Int) -> Unit 
   }
 }
 
-///| Selects a thread, preserves any open reply draft, and resets read scroll to top.
+///| Selects a thread, preserves any open reply draft, restores saved draft for the new thread, and resets read scroll.
 pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Unit {
   let prev = self.snapshot.untracked().selected_thread_id
   if prev != Some(thread_id) {
+    match prev {
+      Some(prev_tid) => {
+        let cur_txt = self.reply_field.text()
+        if cur_txt != "" {
+          self.reply_drafts.set(prev_tid, cur_txt)
+        } else {
+          self.reply_drafts.remove(prev_tid)
+        }
+      }
+      None => ()
+    }
     match self.reply_open_for.untracked() {
       Some(open_tid) if open_tid != thread_id => {
         self.reply_drafts.set(open_tid, self.reply_field.text())
@@ -794,6 +991,8 @@ pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Uni
       }
       _ => ()
     }
+    let next_draft = self.reply_drafts.get(thread_id).unwrap_or("")
+    self.reply_field.set(next_draft)
     self.read_scroll.put(0.0)
   }
   self.emit(.SelectThread(thread_id))
@@ -803,8 +1002,9 @@ pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Uni
 pub fn MailUiState::archive_selected(self : MailUiState) -> Unit {
   match self.snapshot.untracked().selected_thread_id {
     Some(tid) => {
-      if self.reply_open_for.untracked() == Some(tid) {
-        self.reply_drafts.set(tid, self.reply_field.text())
+      let cur_txt = self.reply_field.text()
+      if cur_txt != "" || self.reply_open_for.untracked() == Some(tid) {
+        self.reply_drafts.set(tid, cur_txt)
         self.reply_open_for.set(None)
         self.reply_field.let_go()
       }
@@ -818,8 +1018,9 @@ pub fn MailUiState::archive_selected(self : MailUiState) -> Unit {
 pub fn MailUiState::trash_selected(self : MailUiState) -> Unit {
   match self.snapshot.untracked().selected_thread_id {
     Some(tid) => {
-      if self.reply_open_for.untracked() == Some(tid) {
-        self.reply_drafts.set(tid, self.reply_field.text())
+      let cur_txt = self.reply_field.text()
+      if cur_txt != "" || self.reply_open_for.untracked() == Some(tid) {
+        self.reply_drafts.set(tid, cur_txt)
         self.reply_open_for.set(None)
         self.reply_field.let_go()
       }
@@ -830,7 +1031,6 @@ pub fn MailUiState::trash_selected(self : MailUiState) -> Unit {
 }
 
 ///| Toggles read/unread on a specific thread without changing current selection.
-///| Tracks optimistic target state so rapid double-toggles before worker echo never emit duplicates.
 pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unread : Bool) -> Unit {
   let target_read = match self.optimistic_read.get(tid) {
     Some((prev_read, _)) => !prev_read
@@ -841,9 +1041,7 @@ pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unre
   self.emit(.SetRead([tid], target_read))
 }
 
-///| Marks all unread messages in the current visible view (`active_folder` x `active_account_id` x `search_text`)
-///| as read using the snapshot's watermark (never sender's `sent_at_ms`).
-///| Ignored when the search input has uncommitted typing (`search_field.text() != snap.search_text`).
+///| Marks all unread messages in the current visible view as read using the snapshot's watermark.
 pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   if self.search_field.text() != snap.search_text {
@@ -918,12 +1116,14 @@ pub fn MailUiState::toggle_star_selected(self : MailUiState) -> Unit {
   }
 }
 
-///| Opens the inline reply editor for the selected thread and focuses it.
+///| Opens/focuses the bottom quick reply editor for the selected thread.
 pub fn MailUiState::open_reply(self : MailUiState) -> Unit {
   match self.snapshot.untracked().selected_thread_id {
     Some(tid) => {
       let saved = self.reply_drafts.get(tid).unwrap_or("")
-      self.reply_field.set(saved)
+      if self.reply_field.text() != saved {
+        self.reply_field.set(saved)
+      }
       self.reply_open_for.set(Some(tid))
       self.reply_field.focus()
     }
@@ -931,7 +1131,7 @@ pub fn MailUiState::open_reply(self : MailUiState) -> Unit {
   }
 }
 
-///| Collapses the inline reply editor while preserving draft text.
+///| Unfocuses/closes active inline reply state while preserving draft text.
 pub fn MailUiState::close_reply(self : MailUiState) -> Unit {
   match self.reply_open_for.untracked() {
     Some(tid) => {
@@ -939,11 +1139,18 @@ pub fn MailUiState::close_reply(self : MailUiState) -> Unit {
       self.reply_open_for.set(None)
       self.reply_field.let_go()
     }
-    None => ()
+    None =>
+    if self.reply_field.focused() {
+      match self.snapshot.untracked().selected_thread_id {
+        Some(tid) => self.reply_drafts.set(tid, self.reply_field.text())
+        None => ()
+      }
+      self.reply_field.let_go()
+    }
   }
 }
 
-///| Queues sending the active inline reply via `AppCommand::QueueSend` (5-second undo window).
+///| Queues sending the active quick reply via `AppCommand::QueueSend` (5-second undo window).
 pub fn MailUiState::send_reply(self : MailUiState) -> Unit {
   let snap = self.snapshot.untracked()
   let tid = match snap.selected_thread_id {
@@ -989,7 +1196,7 @@ pub fn MailUiState::record_pending_send(
   self.pending_sends.set(next)
 }
 
-///| Finds the pending send record matching a message (by body/subject/in_reply_to) so inline undo uses its exact `undo_id`.
+///| Finds the pending send record matching a message so inline undo uses its exact `undo_id`.
 pub fn MailUiState::pending_send_for_message(
   self : MailUiState,
   msg : mail_core::Message,
@@ -1069,7 +1276,7 @@ pub fn MailUiState::toggle_remote_images(self : MailUiState, thread_id : String)
   self.allowed_images.set(next)
 }
 
-///| Sets local RSVP editing state for a message (clicking "更改" expands choices locally without emitting NeedsAction).
+///| Sets local RSVP editing state for a message.
 pub fn MailUiState::set_editing_rsvp(self : MailUiState, msg_id : String, editing : Bool) -> Unit {
   let cur = self.editing_rsvp_ids.untracked()
   let next : Array[String] = []
@@ -1084,7 +1291,7 @@ pub fn MailUiState::set_editing_rsvp(self : MailUiState, msg_id : String, editin
   self.editing_rsvp_ids.set(next)
 }
 
-///| Delegates attachment download to host callback (never fabricates "已保存" when `on_save_attachment` is `None`).
+///| Delegates attachment download to host callback.
 pub fn MailUiState::save_attachment(
   self : MailUiState,
   account_id : String,
@@ -1097,7 +1304,7 @@ pub fn MailUiState::save_attachment(
   }
 }
 
-///| Delegates external link opening to host callback (never fabricates a toast when `on_open_link` is `None`).
+///| Delegates external link opening to host callback.
 pub fn MailUiState::open_link(self : MailUiState, href : String) -> Unit {
   match self.callbacks.on_open_link {
     Some(f) => f(href)
@@ -1109,8 +1316,10 @@ pub fn MailUiState::open_link(self : MailUiState, href : String) -> Unit {
 pub fn MailUiState::has_modal_open(self : MailUiState) -> Bool {
   self.compose_dialog.is_open() ||
   self.add_dialog.is_open() ||
-  self.agent_dialog.is_open() || self.manage_dialog.is_open() ||
-  self.confirm_remove_dialog.is_open()
+  self.agent_dialog.is_open() ||
+  self.manage_dialog.is_open() ||
+  self.confirm_remove_dialog.is_open() ||
+  self.shortcuts_dialog.is_open()
 }
 
 ///| Focuses the search bar.

@@ -7,7 +7,7 @@ Minimal, local-first cross-platform email client for macOS (`Offlook.app`) and W
 - `packages/mail_store` — Persistent SQLite WAL store, versioned schema migrations, CJK/English BM25 FTS, outbox/undo log, and path-safe `AttachmentCache`.
 - `packages/mail_html` — Strict-CSP HTML email sanitizer, tracking-pixel stripper, quote folder, dark-mode theme builder, and RFC 5545 `.ics` invite/RSVP engine.
 - `packages/mail_proto` — Gmail REST v1, Microsoft Graph v1.0, IMAP4rev1 + SMTP (TLS 1.3 + WebPKI), OAuth2 PKCE, and OS Keyring credential store.
-- `packages/mail_ui` — Invar + `invar-ui` (`desktop_ui`) interface layer with 0-account onboarding, calm two-panel workspace, and headless `ui::Tester` + `desktop_audit` gates.
+- `packages/mail_ui` — Invar + `invar-comma` (Comma UI) interface layer with 0-account onboarding, Comma sidebar + rounded elevated workbench, O(1) windowed thread list, and headless `ui::Tester` gates.
 - `cmd/mail_app` — Production desktop application (`Offlook.app` / `offlook.exe`) with dual-thread `ui::Worker::pair`, `ui::NativeView::site` HTML sandbox, `hostapi::browser_login` OAuth, and native OS notifications (`surf.afk.offlook`).
 - `cmd/mail_shots` — Offscreen Metal PNG renderer for visual verification.
 - `cmd/offlook_cli` — Local JSON CLI and stdio MCP server. Both use the same five operations and SQLite database.

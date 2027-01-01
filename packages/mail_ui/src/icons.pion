@@ -1,14 +1,37 @@
-///| Crisp native vector icons for Offlook (`paint::Pen` + `ui::Canvas` & `invar_icons`).
-///| Zero raster fallbacks, zero bare-letter placeholders, optically balanced for 1x/2x/3x DPI
-///| across both light and dark modes.
+///| Crisp native vector icons and provider/file marks for Offlook built on `comma_icons` + `ui_svg` + `paint::Pen`.
+///| Central Icons 1.5px stroke harmony across both light and dark modes.
 
-import "desktop_tokens"
-import "desktop_ui"
-import "invar_icons"
+import "comma_icons"
+import "comma_ui"
 import "mail_core"
 import "paint"
 import "ui"
+import "ui_svg"
 import "view"
+
+///| Central-style 1.5px outlined star icon (24x24 viewBox, matches `comma_icons` stroke convention).
+pub let icon_star_outlined : comma_icons::Icon = comma_icons::Icon::{
+  view: 24.0,
+  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 3.2L14.68 8.63L20.68 9.5L16.34 13.73L17.36 19.7L12 16.88L6.64 19.7L7.66 13.73L3.32 9.5L9.32 8.63L12 3.2Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+}
+
+///| Filled star icon (24x24 viewBox) for starred email state.
+pub let icon_star_filled : comma_icons::Icon = comma_icons::Icon::{
+  view: 24.0,
+  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 2.9L14.79 8.55L21.03 9.46L16.51 13.86L17.58 20.07L12 17.14L6.42 20.07L7.49 13.86L2.97 9.46L9.21 8.55L12 2.9Z\" fill=\"currentColor\"/></svg>",
+}
+
+///| Central-style 1.5px outlined reply icon (corner down-left arrow).
+pub let icon_reply : comma_icons::Icon = comma_icons::Icon::{
+  view: 24.0,
+  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9 10L4 15L9 20\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M20 5V11C20 13.2091 18.2091 15 16 15H4\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+}
+
+///| Central-style 1.5px outlined open-envelope icon for marking read.
+pub let icon_mail_open : comma_icons::Icon = comma_icons::Icon::{
+  view: 24.0,
+  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3 9.5L12 4L21 9.5V18C21 19.1046 20.1046 20 19 20H5C3.89543 20 3 19.1046 3 18V9.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M3.5 9.8L12 15L20.5 9.8\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+}
 
 ///| Maps domain `ProviderKind` to `AddAccountKind` for shared provider iconography.
 pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind {
@@ -19,48 +42,56 @@ pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind 
   }
 }
 
-///| Crisp inline colored vector provider mark (`12pt` default) for list rows, account dropdown,
-///| scope trigger subtitle, and reading-pane source row.
-///| - Gmail: official 4-color Google "G"
-///| - Outlook: official 4-square Microsoft mark
-///| - IMAP: crisp envelope glyph
+///| Crisp inline colored vector provider mark (`14pt` default) for sidebar accounts, list rows,
+///| account menus, and reading-pane source badge.
+///| - Gmail: official Gmail brand logo from `comma_icons`
+///| - Outlook: official Outlook brand logo from `comma_icons`
+///| - IMAP / Studio / iCloud: crisp sky-blue cloud icon
 #render_thread
 pub fn provider_color_icon(
   parent : view::View,
   provider : mail_core::ProviderKind,
-  size~ : Double = 12.0,
+  size~ : Double = 14.0,
 ) -> Unit {
   match provider {
-    .Gmail => {
-      let _ = ui::Canvas(
-        parent,
-        width=view::Live::Is(view::Edge::Pt(size)),
-        height=view::Live::Is(view::Edge::Pt(size)),
-        shrink=0.0,
-        clip=false,
-        draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-          draw_google_g(pen, w, h)
-        },
-      )
+    .Gmail =>
+    match comma_ui::brand_logo_node(parent, "GmailProviderLogo", size) {
+      Some(_) => ()
+      None => {
+        let _ = ui::Canvas(
+          parent,
+          width=view::Live::Is(view::Edge::Pt(size)),
+          height=view::Live::Is(view::Edge::Pt(size)),
+          shrink=0.0,
+          clip=false,
+          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+            draw_google_g(pen, w, h)
+          },
+        )
+      }
     }
-    .Outlook => {
-      let _ = ui::Canvas(
-        parent,
-        width=view::Live::Is(view::Edge::Pt(size)),
-        height=view::Live::Is(view::Edge::Pt(size)),
-        shrink=0.0,
-        clip=false,
-        draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-          draw_microsoft_squares(pen, w, h)
-        },
-      )
+    .Outlook =>
+    match comma_ui::brand_logo_node(parent, "OutlookProviderLogo", size) {
+      Some(_) => ()
+      None => {
+        let _ = ui::Canvas(
+          parent,
+          width=view::Live::Is(view::Edge::Pt(size)),
+          height=view::Live::Is(view::Edge::Pt(size)),
+          shrink=0.0,
+          clip=false,
+          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+            draw_microsoft_squares(pen, w, h)
+          },
+        )
+      }
     }
     .Imap => {
-      let _ = desktop_ui::Glyph(
+      let _ = comma_ui::icon_node(
         parent,
-        name=invar_icons::mail(),
-        size=size,
-        ink=desktop_ui::Ink::Secondary,
+        comma_icons::outlined_cloud,
+        size,
+        fn() { 0x0EA5E9FFL },
       )
     }
   }
@@ -71,7 +102,7 @@ pub fn provider_color_icon(
 pub fn provider_color_icon_by(
   parent : view::View,
   provider_by : () -> mail_core::ProviderKind,
-  size~ : Double = 12.0,
+  size~ : Double = 14.0,
 ) -> Unit {
   parent.pick(
     provider_by,
@@ -83,14 +114,32 @@ pub fn provider_color_icon_by(
   )
 }
 
+///| Colored file-type artwork icon (PDF, DOCX, ZIP, etc.) from `comma_icons::file_type_icon_svg`.
+#render_thread
+pub fn file_type_icon_node(
+  parent : view::View,
+  filename : String,
+  mime : String,
+  size~ : Double = 28.0,
+) -> Unit {
+  let light_svg = comma_icons::file_type_icon_svg(filename, mime~)
+  let dark_svg = comma_icons::file_type_icon_svg(
+    filename,
+    mime~,
+    page="#26282B",
+    edge="#7E8185",
+  )
+  let b = ui_svg::svg_node(
+    parent,
+    view::Live::By(fn() { if comma_ui::is_dark() { dark_svg } else { light_svg } }),
+    size=size,
+  )
+  let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+}
+
 ///| Draws the Offlook F1 layered-stack app mark onto `pen` within `(w, h)`.
 ///| Shared geometry with `scripts/generate-app-icon.py` so the in-app mark and macOS/Windows
-///| app bundle icons come from the exact same visual source:
-///| - Warm alabaster squircle base (`#FAF9F5` -> `#ECEAE3`, r = 22.5%) with theme-aware 0.5pt rim
-///| - 3D charcoal inbox tray back rim & deep cavity (`#171A21`) with slanted side walls
-///| - Layered stationery stack: warm cream angled back card + pure white upright main card
-///| - Concentric International Orange (`#EB5A34`) top-right corner accent (< 3% area)
-///| - Matte deep charcoal front tray with smooth curved U-notch and machined bevel highlight
+///| app bundle icons come from the exact same visual source.
 pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) -> Unit {
   let s = if w < h { w } else { h }
   if s <= 0.0 {
@@ -108,7 +157,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.round_rect(0.0, 0.0, s, s, tile_r)
   pen.fill_linear(0.0, 0.0, 0.0, s, [(0.0, 0xFAF9F5FFL), (1.0, 0xECEAE3FFL)])
 
-  // Subtle 0.5pt hairline rim (clamped on tiny canvases so inset stays strictly in-bounds)
+  // Subtle 0.5pt hairline rim
   let hair_w = if s * 0.012 < 0.5 { s * 0.012 } else { 0.5 }
   let rim_inset = hair_w
   let rim_r = if tile_r > rim_inset { tile_r - rim_inset } else { 0.0 }
@@ -116,7 +165,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.round_rect(rim_inset, rim_inset, s - rim_inset * 2.0, s - rim_inset * 2.0, rim_r)
   pen.stroke(if dark { 0xFFFFFF28L } else { 0x00000018L }, width=hair_w)
 
-  // Shared tray dimensions
   let cx = s * 0.5
   let tray_x0 = s * 0.112
   let tray_x1 = s * 0.888
@@ -125,7 +173,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   let tray_y_bot = s * 0.888
   let tray_r_bot = s * 0.095
 
-  // 2. Soft contact shadow beneath the tray onto the alabaster base
+  // 2. Soft contact shadow beneath the tray
   pen.begin()
   pen.round_rect(tray_x0 + s * 0.010, tray_y_top + s * 0.022, tray_w - s * 0.020, tray_y_bot - tray_y_top + s * 0.008, tray_r_bot)
   pen.fill(0x12141A18L)
@@ -153,7 +201,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.close()
   pen.fill_linear(0.0, back_y0, 0.0, tray_y_top + s * 0.04, [(0.0, 0x454D5CFFL), (1.0, 0x2B313DFFL)])
 
-  // Inner dark cavity (inset slanted side walls)
   let wall = s * 0.034
   let cav_x0 = back_x0 + wall * 0.86
   let cav_x1 = back_x1 - wall * 0.86
@@ -170,8 +217,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.close()
   pen.fill_linear(0.0, cav_y0, 0.0, tray_y_top + s * 0.08, [(0.0, 0x161920FFL), (1.0, 0x222630FFL)])
 
-  // 4. Layered stationery cards seated inside the cavity
-  // 4a. Back cream card (rotated -6.4 deg counter-clockwise)
+  // 4. Layered stationery cards
   let bc_w = s * 0.592
   let bc_h = s * 0.524
   let bc_r = s * 0.036
@@ -186,7 +232,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.stroke(0x00000014L, width=hair_w)
   pen.restore()
 
-  // 4b. Subtle drop shadow from main card onto back card
   let mc_x0 = s * 0.208
   let mc_x1 = s * 0.804
   let mc_y0 = s * 0.172
@@ -198,7 +243,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.round_rect(mc_x0 - s * 0.006, mc_y0 + s * 0.004, mc_w, mc_h, mc_r)
   pen.fill(0x00000016L)
 
-  // 4c. Front pure warm-white main card
   pen.begin()
   pen.round_rect(mc_x0, mc_y0, mc_w, mc_h, mc_r)
   pen.fill_linear(0.0, mc_y0, 0.0, mc_y1, [(0.0, 0xFFFFFFFFL), (1.0, 0xF3F2EEFFL)])
@@ -206,7 +250,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.round_rect(mc_x0, mc_y0, mc_w, mc_h, mc_r)
   pen.stroke(0x00000012L, width=hair_w)
 
-  // 4d. Signature International Orange top-right corner accent (concentric with mc_r)
   let ora_leg = s * 0.074
   pen.begin()
   pen.move_to(mc_x1 - ora_leg, mc_y0)
@@ -226,7 +269,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   let nr_in = cx + nx_in
   let nr_out = cx + nx_out
 
-  // Subtle ambient occlusion shadow just above the U-notch onto the white card
   let max_stroke = s * 0.04
   let ao_raw = if s * 0.016 > 0.8 { s * 0.016 } else { 0.8 }
   let ao_w = if ao_raw < max_stroke { ao_raw } else { max_stroke }
@@ -239,7 +281,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.line_to(tray_x1 - s * 0.01, tray_y_top - s * 0.004)
   pen.stroke(0x00000018L, width=ao_w)
 
-  // Main front tray silhouette
   pen.begin()
   pen.move_to(tray_x0, tray_y_top)
   pen.line_to(nl_out, tray_y_top)
@@ -254,7 +295,6 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.close()
   pen.fill_linear(0.0, tray_y_top, 0.0, tray_y_bot, [(0.0, 0x373D47FFL), (0.55, 0x262B34FFL), (1.0, 0x1B1F27FFL)])
 
-  // Subtle machined bevel highlight along the top shoulders and U-notch curve
   let lip_raw = if s * 0.018 > 0.8 { s * 0.018 } else { 0.8 }
   let lip_w = if lip_raw < max_stroke { lip_raw } else { max_stroke }
   let lip_off = lip_w * 0.45
@@ -282,7 +322,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.restore()
 }
 
-///| Offlook minimalist app icon widget (`44x44` default for the 0-account onboarding card header).
+///| Offlook minimalist app icon widget (`44x44` onboarding, `24x24` sidebar header).
 #render_thread
 pub fn offlook_app_icon(parent : view::View, size~ : Double = 44.0) -> Unit {
   let _ = ui::Canvas(
@@ -292,8 +332,7 @@ pub fn offlook_app_icon(parent : view::View, size~ : Double = 44.0) -> Unit {
     shrink=0.0,
     clip=false,
     draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-      let dark = desktop_tokens::theme(parent).dark
-      draw_offlook_mark(pen, w, h, dark)
+      draw_offlook_mark(pen, w, h, comma_ui::is_dark())
     },
   )
 }
@@ -307,7 +346,6 @@ fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
   pen.translate(ox, oy)
   pen.scale(s, s)
 
-  // Blue (#4285F4): horizontal bar + lower-right arc
   pen.begin()
   pen.move_to(22.56, 12.25)
   pen.cubic_to(22.56, 11.47, 22.49, 10.72, 22.36, 10.0)
@@ -321,7 +359,6 @@ fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
   pen.close()
   pen.fill(0x4285F4FFL)
 
-  // Green (#34A853): bottom arc
   pen.begin()
   pen.move_to(12.0, 23.0)
   pen.cubic_to(14.97, 23.0, 17.46, 22.02, 19.28, 20.34)
@@ -334,7 +371,6 @@ fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
   pen.close()
   pen.fill(0x34A853FFL)
 
-  // Yellow (#FBBC05): left arc
   pen.begin()
   pen.move_to(5.84, 14.09)
   pen.cubic_to(5.62, 13.43, 5.49, 12.73, 5.49, 12.0)
@@ -348,7 +384,6 @@ fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
   pen.close()
   pen.fill(0xFBBC05FFL)
 
-  // Red (#EA4335): top arc
   pen.begin()
   pen.move_to(12.0, 5.38)
   pen.cubic_to(13.62, 5.38, 15.06, 5.94, 16.21, 7.02)
@@ -372,28 +407,23 @@ fn draw_microsoft_squares(pen : paint::Pen, w : Double, h : Double) -> Unit {
   pen.translate(ox, oy)
   pen.scale(s, s)
 
-  // Optical 19x19 square grid centered in 24x24 with crisp 1.6pt cross gap
   let pad = 2.5
   let gap = 1.6
   let cell = (24.0 - pad * 2.0 - gap) * 0.5
   let c2 = pad + cell + gap
 
-  // Top-left Red (#F25022)
   pen.begin()
   pen.rect(pad, pad, cell, cell)
   pen.fill(0xF25022FFL)
 
-  // Top-right Green (#7FBA00)
   pen.begin()
   pen.rect(c2, pad, cell, cell)
   pen.fill(0x7FBA00FFL)
 
-  // Bottom-left Blue (#00A4EF)
   pen.begin()
   pen.rect(pad, c2, cell, cell)
   pen.fill(0x00A4EFFFL)
 
-  // Bottom-right Yellow (#FFB900)
   pen.begin()
   pen.rect(c2, c2, cell, cell)
   pen.fill(0xFFB900FFL)
@@ -410,22 +440,17 @@ pub fn provider_icon_badge(
   size~ : Double = 36.0,
 ) -> Unit {
   let glyph_size = (size * 0.54).round()
-  let corner_step = if size >= 34.0 { desktop_tokens::r_m } else { desktop_tokens::r_s }
+  let corner = if size >= 34.0 { 8.0 } else { 6.0 }
   let _ = parent.box(fn(tray : view::View) -> Unit {
     let _ = tray
     .fixed(size, size)
     .shrink(view::Live::Is(0.0))
-    .radius(view::Live::By(fn() { desktop_tokens::theme(tray).corner(corner_step) }))
+    .radius(view::Live::Is(corner))
     .ground(view::Live::By(fn() {
-      let th = desktop_tokens::theme(tray)
-      if th.dark { th.pill } else { 0xFFFFFFFFL }
+      let c = comma_ui::colors()
+      if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_primary }
     }))
-    .edge(
-      view::Live::By(fn() {
-        let th = desktop_tokens::theme(tray)
-        (0.5, if th.dark { th.rim } else { th.hair })
-      }),
-    )
+    .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
     .center()
 
     match kind {
@@ -454,11 +479,11 @@ pub fn provider_icon_badge(
         )
       }
       .Imap => {
-        let _ = desktop_ui::Glyph(
+        let _ = comma_ui::icon_node(
           tray,
-          name=invar_icons::mail(),
-          size=glyph_size,
-          ink=desktop_ui::Ink::Primary,
+          comma_icons::outlined_cloud,
+          glyph_size,
+          fn() { 0x0EA5E9FFL },
         )
       }
     }
