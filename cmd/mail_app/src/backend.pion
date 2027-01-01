@@ -1766,6 +1766,35 @@ pub fn AppBackend::handle_command(
       }
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
+    .MarkAllStarredRead(folder, account_id, search_text, watermark_ms) => {
+      match
+      self.store.mark_all_read_in_scope(
+        folder,
+        account_id,
+        search_text,
+        watermark_ms,
+        now_ms=now_ms,
+        undo_ttl_ms=undo_remote_window_ms,
+        enqueue_remote_after_ms=Some(now_ms + undo_remote_window_ms),
+        starred_only=true,
+      ) {
+        Ok((uid, changed_pairs)) =>
+        if uid > 0L && !changed_pairs.is_empty() {
+          for pair in changed_pairs {
+            match self.store.get_message_thread_id(pair.0, pair.1) {
+              Ok(Some(tid)) => self.notifier.cancel_notice(tid)
+              _ => ()
+            }
+          }
+          match self.store.has_unsynced_non_inbox_imap(changed_pairs) {
+            Ok(true) => emit(.Toast("已更新本地已读状态（IMAP 非收件箱暂不同步远端）"))
+            _ => ()
+          }
+        }
+        Err(e) => emit(.ErrorRaised("全部标为已读失败：" + e.message()))
+      }
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    }
     .SetStarred(tid, starred) => {
       let _ = self.store.set_starred(tid, starred, now_ms=now_ms)
       // Local-first: emit SnapshotUpdated immediately before remote network calls (P1-7).

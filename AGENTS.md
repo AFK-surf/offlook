@@ -5,7 +5,7 @@
    - Data model (`types.pion`), RFC 5322 threading (`thread.pion`), search query parser (`search.pion`),
      logical-clock undo & 5s undo-send state machine (`undo.pion`), and the UI <-> Worker protocol (`command.pion`).
    - All clocks are logical `Int64` milliseconds; no wall-clock calls or `sleep`.
-2. `packages/mail_ui` — **Invar + `invar-ui` (`desktop_ui`) presentation layer**.
+2. `packages/mail_ui` — **Invar + `invar-comma` (Comma UI) presentation layer**.
    - Renders `MailboxSnapshot`, emits `AppCommand`, and is verified headlessly via `ui::Tester`.
    - Zero blocking IO on the render thread.
 3. `cmd/mail_app` — **Offlook desktop entry point** (macOS `Offlook.app` & Windows `offlook.exe`, bundle/app ID `surf.afk.offlook`).

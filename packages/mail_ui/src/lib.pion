@@ -1,38 +1,41 @@
-///| Offlook desktop mail workspace UI built on Invar + `AFK-surf/invar-ui` (`desktop_ui`).
-///| Render-thread pure: zero network/disk IO, 0-account onboarding + calm two-panel floating layout,
+///| Offlook desktop mail workspace UI built on Invar + `AFK-surf/invar-comma` (Comma UI).
+///| Render-thread pure: zero network/disk IO, 0-account onboarding + Comma left sidebar +
+///| 16pt rounded elevated workbench (list pane + 0.5pt divider + reading pane + quick reply),
 ///| `ui::Worker` + `AppEvent` contract, and focus-aware keyboard shortcuts.
 
-import "desktop_tokens"
-import "desktop_ui"
+import "comma_tokens"
+import "comma_ui"
 import "mail_core"
 import "signals"
 import "ui"
 import "view"
 
 ///| Renders the complete Offlook workspace driven by `state`.
-///| - Binds `state.worker` (if present) via `Worker::bind_in(root, ...)` and registers `ui::after` timer scheduler.
-///| - Shows the centered 0-account onboarding card when `snapshot.accounts.is_empty()`, transitioning
-///|   automatically to the two-panel workspace once the first account is connected.
-///| - Accepts an optional reactive `body_slot` (`MessageBodySlot`) for Wave 3 `NativeView::site` HTML sandboxing.
 #render_thread
 pub fn MailAppView(
   root : view::View,
   state : MailUiState,
   body_slot? : MessageBodySlot,
 ) -> Unit {
-  desktop_ui::provide_words(root, fn() { desktop_ui::Words::zh() })
-  desktop_tokens::provide_suite(root, fn() {
-    let is_dark = state.is_dark()
-    desktop_tokens::SuitePreset::default()
-    .with_dark(is_dark)
-    .with_canvas_tone(if is_dark {
-      desktop_tokens::CanvasTone::OledBlack
-    } else {
-      desktop_tokens::CanvasTone::RecessedLight
-    })
-  })
+  // Synchronize Offlook `ThemeMode` with `comma_ui::set_dark`
+  root.reacts(
+    fn() { state.theme_mode.get() },
+    fn(mode : ThemeMode) -> Unit {
+      match mode {
+        .System => comma_ui::set_dark(None)
+        .Light => comma_ui::set_dark(Some(false))
+        .Dark => comma_ui::set_dark(Some(true))
+      }
+    },
+    at_start=true,
+  )
 
-  // Bind worker event pump to `root` lifecycle (exact same path for inline demo and Wave 3 pair() worker)
+  let layer = comma_ui::Layer::new()
+  comma_ui::set_close_label(fn(l : String) { "关闭 " + l })
+  comma_ui::layer_node(root, layer)
+  comma_ui::edit_menus_in(layer, fn() { ["复制", "粘贴", "剪切", "全选", "编辑菜单"] })
+
+  // Bind worker event pump to `root` lifecycle (exact same path for inline demo and `pair()` worker)
   match state.worker {
     Some(w) => w.bind_in(root, fn(ev : mail_core::AppEvent) -> Unit { state.apply_event(ev) })
     None => ()
@@ -45,12 +48,21 @@ pub fn MailAppView(
     None => ()
   }
 
+  // Automatically collapse narrow drawer flag when resizing back to a wide window (>= 960pt)
+  root.reacts(
+    fn() { is_narrow_window() },
+    fn(narrow : Bool) -> Unit {
+      if !narrow && state.sidebar_drawer_open.untracked() {
+        state.sidebar_drawer_open.set(false)
+      }
+    },
+    at_start=false,
+  )
+
   let shell = root
   .fill()
-  .ground(view::Live::By(fn() { desktop_tokens::theme(root).canvas }))
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
   .row(view::Live::Is(true))
-  .padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
-  .gap(desktop_tokens::sp_8)
 
   shell.pick(
     fn() { state.snapshot.get().accounts.is_empty() },
@@ -58,20 +70,99 @@ pub fn MailAppView(
       if no_accounts {
         onboarding_view(slot, state)
       } else {
-        list_pane(slot, state)
-        read_pane(slot, state, body_slot?=body_slot)
+        // Left Comma sidebar inline on wide windows (>= 960pt); collapsed into floating drawer on narrow windows
+        slot.pick(
+          fn() { is_narrow_window() },
+          fn(side_slot : view::View, narrow : Bool) -> Unit {
+            if !narrow {
+              sidebar_pane(side_slot, layer, state)
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
+
+        // Right 16pt rounded elevated workbench (`list_pane` | 0.5pt hairline | `read_pane`)
+        let _ = slot.box(fn(stage : view::View) -> Unit {
+          let _ = stage
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .min_height(view::Live::Is(Some(0.0)))
+          .padding(view::Live::By(fn() {
+            if is_narrow_window() {
+              (6.0, 6.0, 6.0, 6.0)
+            } else {
+              (0.0, 10.0, 10.0, 10.0)
+            }
+          }))
+
+          let _ = comma_ui::surface_node(stage, fn(workbench : view::View) -> Unit {
+            let _ = workbench
+            .fill()
+            .row(view::Live::Is(true))
+            .clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              if comma_ui::is_dark() { c.main_panel_bg } else { c.bg_primary }
+            }))
+
+            list_pane(workbench, layer, state)
+            let _ = comma_ui::divider_node(workbench, vertical=true)
+            read_pane(workbench, layer, state, body_slot?=body_slot)
+          })
+        })
+
+        // Narrow-window floating sidebar drawer overlay (scrim tap or Esc closes cleanly)
+        slot.pick(
+          fn() { is_narrow_window() && state.sidebar_drawer_open.get() },
+          fn(drawer_slot : view::View, open : Bool) -> Unit {
+            if open {
+              let _ = drawer_slot.box(fn(backdrop : view::View) -> Unit {
+                let _ = backdrop
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+                .row(view::Live::Is(true))
+                .ground(view::Live::By(fn() {
+                  if comma_ui::is_dark() {
+                    comma_tokens::palette_alpha_black30
+                  } else {
+                    comma_tokens::palette_alpha_black10
+                  }
+                }))
+
+                let _ = backdrop.box(fn(drawer : view::View) -> Unit {
+                  let _ = drawer
+                  .fills_across(view::Live::Is(true))
+                  .shrink(view::Live::Is(0.0))
+                  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+                  .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+                  sidebar_pane(drawer, layer, state, in_drawer=true)
+                })
+
+                let _ = backdrop.box(fn(scrim : view::View) -> Unit {
+                  let _ = scrim
+                  .grow(view::Live::Is(1.0))
+                  .shrink(view::Live::Is(1.0))
+                  .fills_across(view::Live::Is(true))
+                  .says(view::Live::Is(Some(view::said(view::Role::Button, label="关闭导航栏"))))
+                  .on_press(fn() { state.sidebar_drawer_open.set(false) })
+                })
+              })
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
       }
     },
     at_once=true,
     contents=true,
   )
 
-  mount_overlays(root, state)
+  mount_overlays(root, layer, state)
 
-  // Invar Rule 1.10 focus-aware keyboard dispatch via `view::Keymap` + `on_action`:
-  // - Single-key shortcuts opt out of focused text inputs automatically via `Not(In("Field"))`
-  // - Platform command chords (`⌘` on macOS, `Ctrl` on Linux/Windows) never hijack `Ctrl+K`/`Ctrl+Z` on macOS
-  let _ = root.keymap(view::Live::By(fn() { offlook_keymap(root) }))
+  // Focus-aware keyboard dispatch via `view::Keymap` + `on_action` (`j/k/e/r/a/f/c/#/s/u/Shift+I///⌘K/⌘↵/⌘Z/?/Esc`)
+  let _ = root.keymap(view::Live::By(fn() { offlook_keymap() }))
   let _ = root.on_action("mail.next", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }
     state.move_selection(1)
@@ -87,6 +178,16 @@ pub fn MailAppView(
     state.archive_selected()
     true
   })
+  let _ = root.on_action("mail.trash", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.trash_selected()
+    true
+  })
+  let _ = root.on_action("mail.star", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.toggle_star_selected()
+    true
+  })
   let _ = root.on_action("mail.toggle_read", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }
     state.toggle_read_selected()
@@ -99,7 +200,17 @@ pub fn MailAppView(
   })
   let _ = root.on_action("mail.reply", fn(_a : view::ActionAt) -> Bool {
     if !can_run_main_shortcut(state) { return false }
-    state.open_reply()
+    state.open_reply(reply_all=false)
+    true
+  })
+  let _ = root.on_action("mail.reply_all", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.open_reply(reply_all=true)
+    true
+  })
+  let _ = root.on_action("mail.forward", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.open_forward()
     true
   })
   let _ = root.on_action("mail.compose", fn(_a : view::ActionAt) -> Bool {
@@ -112,24 +223,47 @@ pub fn MailAppView(
     state.focus_search()
     true
   })
+  let _ = root.on_action("mail.help", fn(_a : view::ActionAt) -> Bool {
+    if !can_run_main_shortcut(state) { return false }
+    state.open_shortcuts_help()
+    true
+  })
   let _ = root.on_action("mail.send", fn(_a : view::ActionAt) -> Bool {
     if state.compose_dialog.is_open() {
       submit_compose(state)
       return true
     }
     if !can_run_main_shortcut(state) { return false }
-    if state.reply_open_for.untracked() is Some(_) {
+    // Never send when focus is in the search field or not inside a composer field
+    if state.search_field.focused() {
+      return false
+    }
+    if state.reply_field.focused() {
       state.send_reply()
       return true
     }
-    let snap=state.snapshot.untracked()
-    match pending_for(snap,snap.selected_thread_id.unwrap_or("")){
-      Some(a)=>match state.agent_fields.get(a.draft.draft_id){
-        Some(field) if field.focused()=>{state.confirm_agent(a,field)
-          true}
-        _=>false
+    let snap = state.snapshot.untracked()
+    let active_tid = match state.visible_selected_thread_untracked() {
+      Some(t) => t.thread_id
+      None =>
+      match snap.selected_thread_id {
+        Some(tid) if tid.starts_with("agent-") => tid
+        _ => ""
       }
-      None=>false
+    }
+    if active_tid == "" {
+      return false
+    }
+    match pending_for(snap, active_tid) {
+      Some(a) =>
+      match state.agent_fields.get(a.draft.draft_id) {
+        Some(field) if field.focused() => {
+          state.confirm_agent(a, field)
+          true
+        }
+        _ => false
+      }
+      None => false
     }
   })
   let _ = root.on_action("mail.undo", fn(_a : view::ActionAt) -> Bool {
@@ -138,8 +272,21 @@ pub fn MailAppView(
     true
   })
   let _ = root.on_action("mail.escape", fn(_a : view::ActionAt) -> Bool {
+    // Always close the top-most popup menu / narrow drawer first before dialog or workspace escapes
+    if state.compose_from_menu_open.untracked() {
+      state.compose_from_menu_open.set(false)
+      return true
+    }
+    if state.settings_menu_open.untracked() {
+      state.settings_menu_open.set(false)
+      return true
+    }
+    if is_narrow_window() && state.sidebar_drawer_open.untracked() {
+      state.sidebar_drawer_open.set(false)
+      return true
+    }
     if !can_run_main_shortcut(state) { return false }
-    if state.reply_open_for.untracked() is Some(_) {
+    if state.reply_open_for.untracked() is Some(_) || state.reply_field.focused() {
       state.close_reply()
       return true
     }
@@ -175,7 +322,7 @@ pub fn mail_app_root(
   MailAppView(root, state, body_slot?=body_slot)
 }
 
-///| Entry point accepting a pre-constructed external `MailUiState` directly (Wave 3 `Worker::pair` wiring).
+///| Entry point accepting a pre-constructed external `MailUiState` directly.
 #render_thread
 pub fn mail_app_with_state(
   root : view::View,
@@ -192,26 +339,40 @@ pub fn app_root(root : view::View) -> Unit {
   MailAppView(root, state, body_slot=demo_body_slot())
 }
 
-///| Returns the platform primary command modifier (`⌘` on macOS, `Ctrl` elsewhere).
-fn platform_cmd_mod(root : view::View) -> Int {
-  if desktop_tokens::platform_now(root) == desktop_tokens::DesktopPlatform::Mac {
-    ui::mod_cmd
-  } else {
-    ui::mod_ctrl
-  }
+///| Comma UI theme provider for `ui::run(..., theme=mail_ui::comma_theme)`.
+pub fn comma_theme() -> ui::Theme {
+  comma_ui::ui_theme()
 }
 
-///| True when main workspace shortcuts are eligible (no open menu/modal and at least one account bound).
+///| True when running on an Apple keyboard system (0 = macOS, 1 = iOS; 3 = Windows, 5 = Linux).
+fn is_mac_platform() -> Bool {
+  let k = ui::keys_system()
+  k == 0 || k == 1
+}
+
+///| Returns the platform primary command modifier (`⌘` on macOS, `Ctrl` elsewhere).
+fn platform_cmd_mod() -> Int {
+  if is_mac_platform() { ui::mod_cmd } else { ui::mod_ctrl }
+}
+
+///| True when window width is below the narrow breakpoint (`< 960pt`), collapsing the inline sidebar into a drawer.
+fn is_narrow_window() -> Bool {
+  let ww = ui::window_size_now().0
+  ww > 0.0 && ww < 960.0
+}
+
+///| True when main workspace shortcuts are eligible (no open menu/visible narrow drawer/modal and at least one account bound).
 fn can_run_main_shortcut(state : MailUiState) -> Bool {
-  !state.scope_menu.is_up() &&
-  !state.compose_from_menu.is_up() &&
+  !state.settings_menu_open.untracked() &&
+  !state.compose_from_menu_open.untracked() &&
+  !(is_narrow_window() && state.sidebar_drawer_open.untracked()) &&
   !state.has_modal_open() &&
   !state.snapshot.untracked().accounts.is_empty()
 }
 
-///| Declarative focus-aware keymap for Offlook (Invar Rule 1.10).
-fn offlook_keymap(root : view::View) -> view::Keymap {
-  let cmd = platform_cmd_mod(root)
+///| Declarative focus-aware keymap for Offlook (`j/k/e/r/a/f/c/#/s/?` + `u/Shift+I///⌘K/⌘↵/⌘Z/Esc`).
+fn offlook_keymap() -> view::Keymap {
+  let cmd = platform_cmd_mod()
   let not_field = view::KeyWhen::Not(view::KeyWhen::In("Field"))
   let nav_when = view::KeyWhen::Any([not_field, view::KeyWhen::In("MailSearch")])
   view::Keymap::new([
@@ -220,11 +381,18 @@ fn offlook_keymap(root : view::View) -> view::Keymap {
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_down, mods: 0 }], action: "mail.next", when: nav_when },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_up, mods: 0 }], action: "mail.prev", when: nav_when },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('e'), mods: 0 }], action: "mail.archive", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('#'), mods: 0 }], action: "mail.trash", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('3'), mods: ui::mod_shift_key }], action: "mail.trash", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('s'), mods: 0 }], action: "mail.star", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('u'), mods: 0 }], action: "mail.toggle_read", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('i'), mods: ui::mod_shift_key }], action: "mail.mark_all_read", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('r'), mods: 0 }], action: "mail.reply", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('a'), mods: 0 }], action: "mail.reply_all", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('f'), mods: 0 }], action: "mail.forward", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('c'), mods: 0 }], action: "mail.compose", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('/'), mods: 0 }], action: "mail.search", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('?'), mods: 0 }], action: "mail.help", when: not_field },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('/'), mods: ui::mod_shift_key }], action: "mail.help", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('k'), mods: cmd }], action: "mail.search", when: view::KeyWhen::Always },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_enter, mods: cmd }], action: "mail.send", when: view::KeyWhen::Always },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('z'), mods: cmd }], action: "mail.undo", when: not_field },

@@ -1,9 +1,9 @@
 ///| Fictional demo dataset, demo `ui::Worker::inline` backend, and demo newsletter `MessageBodySlot`.
 ///| Strictly isolated from production rendering paths in `read_pane.pion` and `state.pion`.
 
-import "desktop_tokens"
-import "desktop_ui"
-import "invar_icons"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
 import "mail_core"
 import "signals"
 import "ui"
@@ -145,8 +145,25 @@ pub fn demo_mailbox() -> DemoMailbox {
       body_html: None,
       sent_at_ms: day_time(0L, 9L, 42L),
       unread: false,
-      starred: false,
-      attachments: [],
+      starred: true,
+      attachments: [
+        mail_core::Attachment::{
+          id: "att-nav-review",
+          filename: "导航改版评审稿-v2.pdf",
+          content_type: "application/pdf",
+          size_bytes: 2516582L,
+          inline: false,
+          content_id: None,
+        },
+        mail_core::Attachment::{
+          id: "att-review-brand",
+          filename: "brand-guidelines.pdf",
+          content_type: "application/pdf",
+          size_bytes: 1153433L,
+          inline: false,
+          content_id: None,
+        },
+      ],
       invite: None,
       ical_raw: None,
       is_bulk: false,
@@ -671,8 +688,8 @@ fn demo_newsletter_body(
     let _ = nl
     .fills_across(view::Live::Is(true))
     .max_width(view::Live::Is(Some(560.0)))
-    .gap(desktop_tokens::sp_16)
-    .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+    .gap(view::Live::Is(16.0))
+    .padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
 
     nl.pick(
       images_allowed,
@@ -688,22 +705,19 @@ fn demo_newsletter_body(
     )
 
     let _ = nl.box(fn(intro : view::View) -> Unit {
-      let _ = intro.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_8)
-      let _ = desktop_ui::Label(
+      let _ = intro.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+      let _ = comma_ui::text_node(
         intro,
-        text=fn() { "把桌面收拾干净的 5 个小习惯" },
-        style=desktop_tokens::TextStyle::Title2,
-        weight=desktop_tokens::w_semibold,
-        ink=desktop_ui::Ink::Primary,
-        lines=desktop_ui::Lines::Wrap,
+        fn() { "把桌面收拾干净的 5 个小习惯" },
+        role=comma_tokens::type_title2,
+        weight=comma_tokens::weight_semibold,
+        ink=fn() { comma_ui::colors().text_primary },
       )
-      let _ = desktop_ui::Label(
+      let _ = comma_ui::text_node(
         intro,
-        text=fn() { "新年第一期，我们请六位读者拍了自己的书桌。看下来差别不在买了什么收纳，而在每天收工前的两分钟。" },
-        style=desktop_tokens::TextStyle::Subheadline,
-        line=24.0,
-        ink=desktop_ui::Ink::Primary,
-        lines=desktop_ui::Lines::Wrap,
+        fn() { "新年第一期，我们请六位读者拍了自己的书桌。看下来差别不在买了什么收纳，而在每天收工前的两分钟。" },
+        role=comma_tokens::type_regular,
+        ink=fn() { comma_ui::colors().text_primary },
       )
     })
 
@@ -728,13 +742,13 @@ fn demo_newsletter_body(
     )
 
     let _ = nl.box(fn(foot : view::View) -> Unit {
-      let _ = foot.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0))).gap(desktop_tokens::sp_12)
-      let _ = desktop_ui::Separator(foot, tone=desktop_ui::SeparatorTone::RuleHair)
-      let _ = desktop_ui::Label(
+      let _ = foot.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 8.0, 0.0, 0.0))).gap(view::Live::Is(12.0))
+      let _ = comma_ui::divider_node(foot)
+      let _ = comma_ui::text_node(
         foot,
-        text=fn() { "你收到这封邮件，是因为订阅了 Fieldnotes 月刊。" },
-        style=desktop_tokens::TextStyle::Footnote,
-        ink=desktop_ui::Ink::Tertiary,
+        fn() { "你收到这封邮件，是因为订阅了 Fieldnotes 月刊。" },
+        role=comma_tokens::type_mini,
+        ink=fn() { comma_ui::colors().text_tertiary },
       )
     })
   })
@@ -746,16 +760,16 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
     let _ = art
     .fills_across(view::Live::Is(true))
     .height(view::Live::Is(Some(220.0)))
-    .radius(view::Live::Is(desktop_tokens::r_m))
+    .radius(view::Live::Is(comma_tokens::radius_md))
     .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() { if desktop_tokens::is_dark(art) { 0xC4BFB6FFL } else { 0xE7E2D8FFL } }))
-    .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(art).hair) }))
+    .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0xC4BFB6FFL } else { 0xE7E2D8FFL } }))
+    .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
     let _ = art.box(fn(desk : view::View) -> Unit {
       let _ = desk
       .over(view::Live::Is(true))
       .over_at(view::Live::Is((Some(0.0), Some(150.0), Some(0.0), Some(0.0))))
-      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(desk) { 0xAA9E89FFL } else { 0xC9BBA3FFL } }))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0xAA9E89FFL } else { 0xC9BBA3FFL } }))
     })
     let _ = art.box(fn(lamp_post : view::View) -> Unit {
       let _ = lamp_post.over(view::Live::Is(true)).over_xy(58.0, 68.0).fixed(4.0, 86.0).radius(view::Live::Is(2.0)).ground(view::Live::Is(0x55595FFFL))
@@ -772,7 +786,7 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
       .over_xy(92.0, 128.0)
       .fixed(38.0, 26.0)
       .radius(view::Live::Is(4.0))
-      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(mug) { 0xD2CFC9FFL } else { 0xF4F1EAFFL } }))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0xD2CFC9FFL } else { 0xF4F1EAFFL } }))
     })
     let _ = art.box(fn(laptop : view::View) -> Unit {
       let _ = laptop
@@ -786,7 +800,7 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
         let _ = screen
         .fill()
         .radius(view::Live::Is(2.0))
-        .ground(view::Live::By(fn() { if desktop_tokens::is_dark(screen) { 0xB8BCC2FFL } else { 0xD7DBE0FFL } }))
+        .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0xB8BCC2FFL } else { 0xD7DBE0FFL } }))
       })
     })
     let _ = art.box(fn(base : view::View) -> Unit {
@@ -798,7 +812,7 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
       .over_xy(434.0, 62.0)
       .fixed(12.0, 48.0)
       .radius(view::Live::Is(6.0))
-      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(leaf1) { 0x62735EFFL } else { 0x74876FFFL } }))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0x62735EFFL } else { 0x74876FFFL } }))
     })
     let _ = art.box(fn(leaf2 : view::View) -> Unit {
       let _ = leaf2
@@ -806,7 +820,7 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
       .over_xy(452.0, 76.0)
       .fixed(22.0, 14.0)
       .radius(view::Live::Is(7.0))
-      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(leaf2) { 0x62735EFFL } else { 0x74876FFFL } }))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0x62735EFFL } else { 0x74876FFFL } }))
     })
     let _ = art.box(fn(pot : view::View) -> Unit {
       let _ = pot
@@ -814,7 +828,7 @@ fn demo_newsletter_hero_art(parent : view::View) -> Unit {
       .over_xy(428.0, 108.0)
       .fixed(34.0, 46.0)
       .radius(view::Live::Is(5.0))
-      .ground(view::Live::By(fn() { if desktop_tokens::is_dark(pot) { 0x995941FFL } else { 0xB4694DFFL } }))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0x995941FFL } else { 0xB4694DFFL } }))
     })
   })
 }
@@ -826,20 +840,15 @@ fn demo_blocked_image_box(parent : view::View, w : Double, h : Double, alt : Str
     .width(view::Live::Is(Some(w)))
     .height(view::Live::Is(Some(h)))
     .shrink(view::Live::Is(0.0))
-    .radius(view::Live::Is(desktop_tokens::r_m))
-    .ground(view::Live::By(fn() { desktop_tokens::theme(ph).well }))
-    .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(ph).hair) }))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
     .center()
-    .gap(desktop_tokens::sp_4)
+    .gap(view::Live::Is(6.0))
 
-    let _ = desktop_ui::Glyph(ph, name=invar_icons::image(), size=18.0, ink=desktop_ui::Ink::Tertiary)
+    let _ = comma_ui::icon_node(ph, comma_icons::outlined_images_1, 18.0, fn() { comma_ui::colors().fg_quaternary })
     if show_text {
-      let _ = desktop_ui::Label(
-        ph,
-        text=fn() { alt },
-        style=desktop_tokens::TextStyle::Footnote,
-        ink=desktop_ui::Ink::Tertiary,
-      )
+      let _ = comma_ui::text_node(ph, fn() { alt }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
     }
   })
 }
@@ -855,7 +864,7 @@ fn demo_newsletter_item(
   on_open_link : (String) -> Unit,
 ) -> Unit {
   let _ = parent.box(fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(desktop_tokens::sp_16)
+    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(16.0))
 
     row.pick(
       images_allowed,
@@ -865,18 +874,18 @@ fn demo_newsletter_item(
             let _ = thumb
             .fixed(120.0, 90.0)
             .shrink(view::Live::Is(0.0))
-            .radius(view::Live::Is(desktop_tokens::r_m))
+            .radius(view::Live::Is(comma_tokens::radius_md))
             .clips(view::Live::Is(true))
             .ground(view::Live::By(fn() {
               if is_notebook {
-                if desktop_tokens::is_dark(thumb) { 0xBEC2C0FFL } else { 0xDFE3E1FFL }
-              } else if desktop_tokens::is_dark(thumb) {
+                if comma_ui::is_dark() { 0xBEC2C0FFL } else { 0xDFE3E1FFL }
+              } else if comma_ui::is_dark() {
                 0xC4BFB6FFL
               } else {
                 0xE7E2D8FFL
               }
             }))
-            .edge(view::Live::By(fn() { (desktop_tokens::hair_w, desktop_tokens::theme(thumb).hair) }))
+            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
             if is_notebook {
               let _ = thumb.box(fn(book : view::View) -> Unit {
@@ -912,32 +921,18 @@ fn demo_newsletter_item(
     )
 
     let _ = row.box(fn(copy : view::View) -> Unit {
-      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_4)
-      let _ = desktop_ui::Label(
-        copy,
-        text=fn() { title },
-        style=desktop_tokens::TextStyle::Subheadline,
-        weight=desktop_tokens::w_medium,
-        ink=desktop_ui::Ink::Primary,
-        lines=desktop_ui::Lines::Wrap,
-      )
-      let _ = desktop_ui::Label(
-        copy,
-        text=fn() { desc },
-        style=desktop_tokens::TextStyle::Body,
-        ink=desktop_ui::Ink::Secondary,
-        lines=desktop_ui::Lines::Wrap,
-      )
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(4.0))
+      let _ = comma_ui::text_node(copy, fn() { title }, role=comma_tokens::type_regular, weight=comma_tokens::weight_medium, ink=fn() { comma_ui::colors().text_primary })
+      let _ = comma_ui::text_node(copy, fn() { desc }, role=comma_tokens::type_small, ink=fn() { comma_ui::colors().text_secondary })
       let _ = copy.box(fn(link_row : view::View) -> Unit {
         let _ = link_row.row(view::Live::Is(true))
-        let _ = desktop_ui::Button(
+        let _ = comma_ui::button_node(
           link_row,
-          label=fn() { "阅读全文" },
-          kind=desktop_ui::ButtonKind::Link,
-          size=desktop_ui::ButtonSize::Xs,
-          flush=desktop_ui::ControlFlush::Start,
-          link=true,
-          on_press=fn() { on_open_link(href) },
+          fn() { "阅读全文" },
+          fn() { on_open_link(href) },
+          hierarchy=comma_ui::Hierarchy::LinkColor,
+          size=comma_ui::Size::Xs,
+          words=comma_tokens::type_mini,
         )
       })
     })
@@ -1193,7 +1188,12 @@ pub fn build_demo_state(
         messages_ref.v = updated
         emit(.SnapshotUpdated(make_snap()))
       }
-      .MarkAllRead(folder, acct_opt, q_raw, _watermark_ms) => {
+      .MarkAllRead(folder, acct_opt, q_raw, watermark_ms) |
+      .MarkAllStarredRead(folder, acct_opt, q_raw, watermark_ms) => {
+        let starred_only = match cmd {
+          .MarkAllStarredRead(_, _, _, _) => true
+          _ => false
+        }
         let q_trimmed = q_raw.trim().to_string()
         let searching = q_trimmed != ""
         let query = mail_core::parse_query(q_trimmed)
@@ -1201,9 +1201,12 @@ pub fn build_demo_state(
           emit(.SnapshotUpdated(make_snap()))
           return
         }
-        let changed_keys : Array[String] = []
-        let updated : Array[mail_core::Message] = []
+        // Compute the exact same matched message set as `build_snapshot` (respecting watermark_ms)
+        let matched : Array[mail_core::Message] = []
         for m in messages_ref.v {
+          if watermark_ms > 0L && m.sent_at_ms > watermark_ms {
+            continue
+          }
           let acct_ok = if !query.accounts.is_empty() {
             true
           } else {
@@ -1217,8 +1220,31 @@ pub fn build_demo_state(
           } else {
             m.folder == folder
           }
-          if m.unread && acct_ok && scope_ok {
-            changed_keys.push("\{m.account_id}\n\{m.id}")
+          if acct_ok && scope_ok {
+            matched.push(m)
+          }
+        }
+        let target_keys : Map[String, Bool] = Map::new()
+        if starred_only {
+          let built = mail_core::build_threads(matched)
+          for th in built {
+            if th.starred {
+              for mid in th.message_ids {
+                target_keys.set("\{th.account_id}\n\{mid}", true)
+              }
+            }
+          }
+        } else {
+          for m in matched {
+            target_keys.set("\{m.account_id}\n\{m.id}", true)
+          }
+        }
+        let changed_keys : Array[String] = []
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          let key = "\{m.account_id}\n\{m.id}"
+          if m.unread && target_keys.contains(key) {
+            changed_keys.push(key)
             updated.push(mail_core::Message::{ ..m, unread: false })
           } else {
             updated.push(m)

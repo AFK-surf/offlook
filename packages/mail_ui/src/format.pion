@@ -266,8 +266,9 @@ pub fn format_invite_display(inv : mail_core::CalendarInvite, tz_offset_min : In
 
 ///| Computes the reply recipients for the active thread by filtering out the user's own accounts
 ///| (matched case-insensitively against `snap.accounts`).
-pub fn reply_recipients(snap : mail_core::MailboxSnapshot) -> Array[mail_core::Address] {
-  match mail_core::reply_draft(snap.active_messages, snap.accounts, "", "") {
+///| When `reply_all=false`, returns only the primary sender; when `reply_all=true`, includes all To/Cc.
+pub fn reply_recipients(snap : mail_core::MailboxSnapshot, reply_all~ : Bool = true) -> Array[mail_core::Address] {
+  match mail_core::reply_draft(snap.active_messages, snap.accounts, "", "", reply_all~) {
     Some(draft) => {
       let out = draft.to
       for addr in draft.cc {

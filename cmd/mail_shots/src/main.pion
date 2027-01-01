@@ -30,6 +30,7 @@ pub fn main(world : World) -> Int {
     h=900.0,
     scale=2.0,
     dark=false,
+    theme=mail_ui::comma_theme,
   )
   if !ok_light {
     io_println(world, "FAIL: failed to render \{light_path}")
@@ -41,9 +42,10 @@ pub fn main(world : World) -> Int {
     let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
     state.update.set(.Ready("0.3.0"))
     mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
-  }, path="\{out_dir}/offlook-update-ready.png", w=1440.0, h=900.0, scale=2.0, dark=false) {
+  }, path="\{out_dir}/offlook-update-ready.png", w=1440.0, h=900.0, scale=2.0, dark=false, theme=mail_ui::comma_theme) {
     return 1
   }
+  io_println(world, "OK: \{out_dir}/offlook-update-ready.png")
 
   // 2. Dark mode: Mixed Inbox perspective in dark theme
   let dark_path = "\{out_dir}/offlook-desktop-dark.png"
@@ -57,6 +59,7 @@ pub fn main(world : World) -> Int {
     h=900.0,
     scale=2.0,
     dark=true,
+    theme=mail_ui::comma_theme,
   )
   if !ok_dark {
     io_println(world, "FAIL: failed to render \{dark_path}")
@@ -76,6 +79,7 @@ pub fn main(world : World) -> Int {
     h=900.0,
     scale=2.0,
     dark=false,
+    theme=mail_ui::comma_theme,
   )
   if !ok_onboard {
     io_println(world, "FAIL: failed to render \{onboard_path}")
@@ -95,6 +99,7 @@ pub fn main(world : World) -> Int {
     h=900.0,
     scale=2.0,
     dark=true,
+    theme=mail_ui::comma_theme,
   )
   if !ok_onboard_dark {
     io_println(world, "FAIL: failed to render \{onboard_dark_path}")
@@ -116,13 +121,14 @@ pub fn main(world : World) -> Int {
     scale=2.0,
     dark=false,
     at=500.0,
+    theme=mail_ui::comma_theme,
   )
   if !ok_manage {
     io_println(world, "FAIL: failed to render \{manage_path}")
     return 1
   }
   io_println(world, "OK: \{manage_path}")
-  // 6. After triggering "全部已读": blue dots & unread hint row gone, 5s undo toast visible at bottom
+  // 6. After triggering "全部标为已读": blue dots & unread badge gone, 5s undo toast visible at bottom
   let after_read_path = "\{out_dir}/offlook-after-mark-all-read.png"
   let ok_after_read = film::picture(
     fn(root : view::View) {
@@ -137,6 +143,7 @@ pub fn main(world : World) -> Int {
     scale=2.0,
     dark=false,
     at=500.0,
+    theme=mail_ui::comma_theme,
   )
   if !ok_after_read {
     io_println(world, "FAIL: failed to render \{after_read_path}")
@@ -180,11 +187,57 @@ pub fn main(world : World) -> Int {
       scale=2.0,
       dark=false,
       at=500.0,
+      theme=mail_ui::comma_theme,
     ) {
       io_println(world, "FAIL: failed to render \{out_path}")
       return 1
     }
     io_println(world, "OK: \{out_path}")
   }
+
+  // 9. Compose modal with visible Cc field (expanded Reply All, light mode)
+  let compose_cc_path = "\{out_dir}/offlook-compose-cc-light.png"
+  if !film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.open_reply(reply_all=true)
+      state.expand_reply_to_compose()
+      state.compose_cc_field.set("design-review@example.org")
+      state.compose_show_cc.set(true)
+    },
+    path=compose_cc_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+    theme=mail_ui::comma_theme,
+  ) {
+    io_println(world, "FAIL: failed to render \{compose_cc_path}")
+    return 1
+  }
+  io_println(world, "OK: \{compose_cc_path}")
+
+  // 10. Narrow window (800x600) with sidebar drawer open (zero squeeze)
+  let narrow_drawer_path = "\{out_dir}/offlook-narrow-drawer-light.png"
+  if !film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+      state.sidebar_drawer_open.set(true)
+    },
+    path=narrow_drawer_path,
+    w=800.0,
+    h=600.0,
+    scale=2.0,
+    dark=false,
+    at=500.0,
+    theme=mail_ui::comma_theme,
+  ) {
+    io_println(world, "FAIL: failed to render \{narrow_drawer_path}")
+    return 1
+  }
+  io_println(world, "OK: \{narrow_drawer_path}")
   0
 }

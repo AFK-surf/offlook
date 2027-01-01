@@ -3265,6 +3265,7 @@ pub fn MailStore::mark_all_read_in_scope(
   now_ms~ : Int64 = 0L,
   undo_ttl_ms~ : Int64 = default_undo_ttl_ms,
   enqueue_remote_after_ms~ : Option[Int64] = None,
+  starred_only~ : Bool = false,
 ) -> Result[(Int64, Array[(String, String)]), StoreError] {
   let query = mail_core::parse_query(search_text)
   // Explicit `is:read` search must never be overridden to unread.
@@ -3298,20 +3299,22 @@ pub fn MailStore::mark_all_read_in_scope(
   }
   self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[(Int64, Array[(String, String)]), StoreError] {
-      let candidates : Array[(String, String)] = []
+      // Match the exact same visible message set as `matching_threads`:
+      // - empty query: strictly `folder` (never pulls archived/sent parents into Inbox)
+      // - non-empty query: message-level search (keeps read messages when `starred_only` so
+      //   starred read parents inside the matched scope mark their visible unread replies!)
+      let matched_rows : Array[(mail_core::Message, String)] = []
       if query.is_empty() {
         let rows = match load_folder_list_rows(tx, account_id, folder) {
           Ok(xs) => xs
           Err(e) => return Err(e)
         }
         for pair in rows {
-          let m = pair.0
-          if m.unread {
-            candidates.push((m.account_id, m.id))
-          }
+          matched_rows.push(pair)
         }
       } else {
-        let rows = match load_search_candidate_rows(tx, scoped_account, folder, Some(true), "") {
+        let load_unread = if starred_only { query.is_unread } else { Some(true) }
+        let rows = match load_search_candidate_rows(tx, scoped_account, folder, load_unread, "") {
           Ok(xs) => xs
           Err(e) => return Err(e)
         }
@@ -3320,21 +3323,91 @@ pub fn MailStore::mark_all_read_in_scope(
           to: query.to,
           accounts: query.accounts,
           has_attachment: query.has_attachment,
-          is_unread: Some(true),
+          is_unread: load_unread,
+          is_starred: query.is_starred,
+          folder: query.folder,
           terms: [],
         }
         for pair in rows {
           let m = pair.0
-          if !m.unread {
-            continue
-          }
           if has_terms && !score_by_msg_key.contains(msg_composite_key(m.account_id, m.id)) {
             continue
           }
           if !mail_core::matches_message(filter_query, m) {
             continue
           }
-          candidates.push((m.account_id, m.id))
+          matched_rows.push(pair)
+        }
+      }
+      let candidates : Array[(String, String)] = []
+      if starred_only {
+        let starred_tids : Map[String, Bool] = Map::new()
+        let wm_chk = if watermark_ms > 0L {
+          match tx.prepare("SELECT 1 FROM messages WHERE account_id = ? AND id = ? AND updated_at_ms <= ?;") {
+            Ok(s) => Some(s)
+            Err(e) => return Err(map_sql_err(e))
+          }
+        } else {
+          None
+        }
+        for pair in matched_rows {
+          if pair.0.starred {
+            let within_wm = match wm_chk {
+              Some(stmt) => {
+                let _ = stmt.reset()
+                let _ = stmt.clear_bindings()
+                match stmt.bind_text(1, pair.0.account_id) {
+                  Ok(_) => match stmt.bind_text(2, pair.0.id) {
+                    Ok(_) => match stmt.bind_int64(3, watermark_ms) {
+                      Ok(_) => match stmt.step() {
+                        Ok(sqlite::StepResult::Row) => true
+                        Ok(sqlite::StepResult::Done) => false
+                        Err(e) => {
+                          let _ = stmt.finalize()
+                          return Err(map_sql_err(e))
+                        }
+                      }
+                      Err(e) => {
+                        let _ = stmt.finalize()
+                        return Err(map_sql_err(e))
+                      }
+                    }
+                    Err(e) => {
+                      let _ = stmt.finalize()
+                      return Err(map_sql_err(e))
+                    }
+                  }
+                  Err(e) => {
+                    let _ = stmt.finalize()
+                    return Err(map_sql_err(e))
+                  }
+                }
+              }
+              None => true
+            }
+            if within_wm {
+              starred_tids.set(pair.1, true)
+            }
+          }
+        }
+        match wm_chk {
+          Some(stmt) => {
+            let _ = stmt.finalize()
+          }
+          None => ()
+        }
+        for pair in matched_rows {
+          let m = pair.0
+          if m.unread && starred_tids.contains(pair.1) {
+            candidates.push((m.account_id, m.id))
+          }
+        }
+      } else {
+        for pair in matched_rows {
+          let m = pair.0
+          if m.unread {
+            candidates.push((m.account_id, m.id))
+          }
         }
       }
       if candidates.is_empty() {
@@ -4680,6 +4753,8 @@ pub fn MailStore::query_snapshot(
           accounts: query.accounts,
           has_attachment: None,
           is_unread: None,
+          is_starred: None,
+          folder: None,
           terms: [],
         }
         let filtered : Array[mail_core::Message] = []
@@ -6256,6 +6331,8 @@ fn MailStore::matching_threads(self:MailStore,active_account_id:Option[String],a
       accounts: query.accounts,
       has_attachment: query.has_attachment,
       is_unread: query.is_unread,
+      is_starred: query.is_starred,
+      folder: query.folder,
       terms: [],
     }
     for pair in candidates {

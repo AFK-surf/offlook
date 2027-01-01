@@ -1,108 +1,328 @@
-import "desktop_ui"
-import "desktop_tokens"
+///| Agent pending draft review banner, inline draft approval card, and MCP setup dialog built on Comma UI.
+
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
 import "json"
 import "mail_core"
-import "signals"
-import "view"
 import "ui"
+import "view"
 
-fn pending_for(s:mail_core::MailboxSnapshot,tid:String)->Option[mail_core::AgentDraft]{
-  for a in s.pending_drafts{
-    if (tid!="" && a.thread_id==tid) || (a.thread_id=="" && a.draft.draft_id==tid){return Some(a)}
+fn pending_for(s : mail_core::MailboxSnapshot, tid : String) -> Option[mail_core::AgentDraft] {
+  for a in s.pending_drafts {
+    if (tid != "" && a.thread_id == tid) || (a.thread_id == "" && a.draft.draft_id == tid) {
+      return Some(a)
+    }
   }
   None
 }
 
-fn MailUiState::review_first(self:MailUiState)->Unit{
-  let drafts=self.snapshot.untracked().pending_drafts
-  if !drafts.is_empty(){
+fn MailUiState::review_first(self : MailUiState) -> Unit {
+  let drafts = self.snapshot.untracked().pending_drafts
+  if !drafts.is_empty() {
     self.close_reply()
     self.review_request.set(drafts[0].draft.draft_id)
     self.emit(.ReviewAgentDraft(drafts[0].draft.draft_id))
   }
 }
 
-fn MailUiState::confirm_agent(self:MailUiState,a:mail_core::AgentDraft,field:ui::Field)->Unit{
-  if field.text().trim()!=""{self.emit(.ConfirmAgentDraft(a.draft.draft_id,field.text()))}
+fn MailUiState::confirm_agent(self : MailUiState, a : mail_core::AgentDraft, field : ui::Field) -> Unit {
+  if field.text().trim() != "" {
+    self.emit(.ConfirmAgentDraft(a.draft.draft_id, field.text()))
+  }
 }
 
+///| Quiet banner above the email list when an external Agent drafted replies awaiting human approval.
 #render_thread
-fn agent_banner(parent:view::View,state:MailUiState)->Unit{
-  parent.pick(fn(){!state.snapshot.get().pending_drafts.is_empty()},fn(slot,show){
-    if show{
-      let _=slot.box(fn(row){
-        let _=row.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).padding(.Is((desktop_tokens::sp_20,0.0,desktop_tokens::sp_12,desktop_tokens::sp_4)))
-        let _=desktop_ui::Label(row,text=fn(){state.snapshot.get().pending_drafts.length().to_string()+" 封草稿等你确认"},style=.Footnote,ink=.Secondary)
-        let _=row.box(fn(sp){let _=sp.grow(.Is(1.0))})
-        let _=desktop_ui::Button(row,label=fn(){"查看"},kind=.Ghost,size=.S,on_press=fn(){state.review_first()})
-      })
-    }
-  },at_once=true,contents=true)
+fn agent_banner(parent : view::View, state : MailUiState) -> Unit {
+  parent.pick(
+    fn() { !state.snapshot.get().pending_drafts.is_empty() },
+    fn(slot : view::View, show : Bool) -> Unit {
+      if show {
+        let _ = slot.box(fn(wrap : view::View) -> Unit {
+          let _ = wrap
+          .fills_across(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((14.0, 0.0, 14.0, 8.0)))
+
+          let _ = wrap.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .fills_across(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((10.0, 6.0, 8.0, 6.0)))
+            .gap(view::Live::Is(8.0))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              if comma_ui::is_dark() { c.utility_brand_100 } else { 0xF0F5FFFFL }
+            }))
+            .edge(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              (0.5, if comma_ui::is_dark() { c.utility_brand_300 } else { 0xC7DBFFFFL })
+            }))
+
+            let _ = comma_ui::icon_node(
+              row,
+              comma_icons::outlined_sparkles_two,
+              14.0,
+              fn() { comma_ui::colors().button_primary_bg },
+            )
+
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .grow(view::Live::Is(1.0))
+              .shrink(view::Live::Is(1.0))
+              .min_width(view::Live::Is(Some(0.0)))
+              .words(
+                view::Live::By(fn() {
+                  "\{state.snapshot.get().pending_drafts.length()} 封草稿等你确认"
+                }),
+                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
+              )
+              .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+            })
+
+            let _ = comma_ui::button_node(
+              row,
+              fn() { "查看" },
+              fn() { state.review_first() },
+              hierarchy=comma_ui::Hierarchy::SecondaryColor,
+              size=comma_ui::Size::Xs,
+              height=26.0,
+              words=comma_tokens::type_mini,
+            )
+          })
+        })
+      }
+    },
+    at_once=true,
+    contents=true,
+  )
 }
 
+///| Inline Agent draft review card inside the reading pane: edit, approve & send, or discard.
 #render_thread
-fn agent_card(parent:view::View,state:MailUiState,a:mail_core::AgentDraft)->Unit{
-  let d=a.draft
-  let field=match state.agent_fields.get(d.draft_id){
-    Some(existing)=>existing
-    None=>{
-      let f=ui::Field::new()
+fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraft) -> Unit {
+  let d = a.draft
+  let field = match state.agent_fields.get(d.draft_id) {
+    Some(existing) => existing
+    None => {
+      let f = ui::Field::new()
       f.set(d.body_text)
-      state.agent_fields.set(d.draft_id,f)
+      state.agent_fields.set(d.draft_id, f)
       f
     }
   }
-  let _=desktop_ui::Surface(parent,kind=.Field,radius=.Step(.Ml),children=fn(box){
-    let _=box.fills_across(.Is(true)).padding(.Is((desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12,desktop_tokens::sp_12))).gap(desktop_tokens::sp_8).edge(.By(fn(){(desktop_tokens::hair_w,desktop_tokens::theme(box).hair)}))
-    box.reacts(fn() { state.review_request.get() }, fn(target) {
-      if target == d.draft_id {
-        box.tree.show_in_sight(box.id())
-        state.review_request.set("")
-      }
-    }, at_start=true)
-    let _=desktop_ui::Label(box,text=fn(){"✎ "+a.actor+" 起草，等你确认"},style=.Footnote,ink=.Secondary)
-    let _=desktop_ui::Label(box,text=fn(){"收件人  "+join_email_list(d.to)+if d.cc.is_empty(){""}else{"  抄送  "+join_email_list(d.cc)}},style=.Footnote,ink=.Secondary,lines=.Wrap)
-    let _=desktop_ui::Textarea(box,field~,placeholder=fn(){"写邮件"},label=fn(){"草稿正文"},rows=4,max_rows=12,size=.M,on_submit=fn(_){state.confirm_agent(a,field)})
-    let _=box.box(fn(foot){
-      let _=foot.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).gap(desktop_tokens::sp_8)
-      let _=desktop_ui::Button(foot,label=fn(){if desktop_tokens::platform_now(foot)==.Mac{"发送 ⌘↩"}else{"发送 Ctrl ↩"}},kind=.Ink,size=.S,disabled=fn(){field.text().trim()==""},on_press=fn(){state.confirm_agent(a,field)})
-      let _=desktop_ui::Button(foot,label=fn(){"丢弃"},kind=.Ghost,size=.S,on_press=fn(){state.emit(.DiscardAgentDraft(d.draft_id))})
-      let _=foot.box(fn(sp){let _=sp.grow(.Is(1.0))})
-      let _=desktop_ui::Label(foot,text=fn(){match find_account(state.snapshot.get(),d.account_id){Some(acc)=>"从 "+acc.email+" 发出" None=>""}},style=.Footnote,ink=.Secondary,lines=.One)
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((16.0, 14.0, 16.0, 14.0)))
+    .gap(view::Live::Is(10.0))
+    comma_ui::face(
+      box,
+      fn() { comma_tokens::radius_xl },
+      fn() { comma_ui::colors().bg_secondary },
+      edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_brand) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    box.reacts(
+      fn() { state.review_request.get() },
+      fn(target : String) -> Unit {
+        if target == d.draft_id {
+          box.tree.show_in_sight(box.id())
+          state.review_request.set("")
+        }
+      },
+      at_start=true,
+    )
+
+    let _ = box.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+      let _ = comma_ui::icon_node(
+        head,
+        comma_icons::outlined_sparkles_two,
+        14.0,
+        fn() { comma_ui::colors().button_primary_bg },
+      )
+      let _ = comma_ui::text_node(
+        head,
+        fn() { a.actor + " 起草，等你确认" },
+        role=comma_tokens::type_mini,
+        weight=comma_tokens::weight_semibold,
+        ink=fn() { comma_ui::colors().text_primary },
+      )
+    })
+
+    let _ = comma_ui::text_node(
+      box,
+      fn() {
+        "收件人  " + join_email_list(d.to) + if d.cc.is_empty() { "" } else { "  抄送  " + join_email_list(d.cc) }
+      },
+      role=comma_tokens::type_mini,
+      ink=fn() { comma_ui::colors().text_tertiary },
+    )
+
+    let _ = comma_ui::input_node(
+      box,
+      field,
+      placeholder="写邮件",
+      label="草稿正文",
+      lines=4,
+    )
+
+    let _ = box.box(fn(foot : view::View) -> Unit {
+      let _ = foot
+      .row(view::Live::Is(true))
+      .fills_across(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(8.0))
+
+      let _ = comma_ui::button_node(
+        foot,
+        fn() { if is_mac_platform() { "发送 ⌘↵" } else { "发送 Ctrl ↵" } },
+        fn() { state.confirm_agent(a, field) },
+        hierarchy=comma_ui::Hierarchy::Primary,
+        size=comma_ui::Size::Xs,
+        disabled=fn() { field.text().trim() == "" },
+      )
+
+      let _ = comma_ui::button_node(
+        foot,
+        fn() { "丢弃" },
+        fn() { state.emit(.DiscardAgentDraft(d.draft_id)) },
+        hierarchy=comma_ui::Hierarchy::TertiaryGray,
+        size=comma_ui::Size::Xs,
+      )
+
+      let _ = foot.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+
+      let _ = comma_ui::text_node(
+        foot,
+        fn() {
+          match find_account(state.snapshot.get(), d.account_id) {
+            Some(acc) => "从 " + acc.email + " 发出"
+            None => ""
+          }
+        },
+        role=comma_tokens::type_mini,
+        ink=fn() { comma_ui::colors().text_tertiary },
+        one_line=true,
+      )
     })
   })
 }
 
-fn agent_command(path:String,index:Int)->String{
+fn agent_command(path : String, index : Int) -> String {
   let exe = if path.contains("\\") || path.ends_with(".exe") {
     "\"" + path.replace("\"", "\\\"") + "\""
   } else {
     "'" + path.replace("'", "'\\''") + "'"
   }
-  match index{
-    0=>"claude mcp add offlook -- "+exe+" mcp --actor Claude"
-    1=>"codex mcp add offlook -- "+exe+" mcp --actor Codex"
-    _=>json::stringify(.JObj([json::field("mcpServers",.JObj([json::field("offlook",.JObj([json::field("command",.JStr(path)),json::field("args",.JArr([.JStr("mcp")]))]))]))]))
+  match index {
+    0 => "claude mcp add offlook -- " + exe + " mcp --actor Claude"
+    1 => "codex mcp add offlook -- " + exe + " mcp --actor Codex"
+    _ =>
+    json::stringify(
+      .JObj([
+        json::field(
+          "mcpServers",
+          .JObj([
+            json::field(
+              "offlook",
+              .JObj([
+                json::field("command", .JStr(path)),
+                json::field("args", .JArr([.JStr("mcp")])),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    )
   }
 }
 
+///| Opens the "接入 Agent" MCP setup dialog.
 #render_thread
-pub fn show_agent_dialog(state:MailUiState)->Unit{
-  let tab=signals::signal(0)
-  let command=fn(){agent_command(state.cli_path.v,tab.get())}
-  state.agent_dialog.show(title=fn(){"接入 Agent"},size=.Wide,actions=[],body=fn(body){
-    let _=body.fills_across(.Is(true)).gap(desktop_tokens::sp_12)
-    let _=desktop_ui::Segmented(body,labels=fn(){["Claude","Codex","其他 MCP"]},selected=fn(){tab.get()},on_select=fn(i){tab.set(i)},label=fn(){"选择 Agent"},fill=true)
-    let _=desktop_ui::Surface(body,kind=.Well,radius=.Step(.Md),children=fn(row){
-      let _=row.row(.Is(true)).fills_across(.Is(true)).lines_up(.Is(Some(.Middle))).gap(desktop_tokens::sp_12).padding(.Is((desktop_tokens::sp_12,desktop_tokens::sp_8,desktop_tokens::sp_8,desktop_tokens::sp_8)))
-      let _=row.box(fn(slot){
-        let _=slot.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
-        let _=desktop_ui::Label(slot,text=command,style=.Footnote,lines=.Wrap)
+pub fn show_agent_dialog(state : MailUiState) -> Unit {
+  state.agent_tab.set(0)
+  state.agent_dialog.show()
+}
+
+///| Mounts the "接入 Agent" dialog inside `layer`.
+#render_thread
+fn mount_agent_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
+  let command = fn() { agent_command(state.cli_path.v, state.agent_tab.get()) }
+  comma_ui::dialog_node(
+    layer,
+    state.agent_dialog.open,
+    fn() { "接入 Agent" },
+    width=520.0,
+    close_button=true,
+    body=fn(body : view::View) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let _ = comma_ui::text_node(
+        body,
+        fn() { "让 Claude Code、Codex 或任意 MCP 客户端安全地检索邮件和起草回复。" },
+        role=comma_tokens::type_small,
+        ink=fn() { comma_ui::colors().text_secondary },
+      )
+      let _ = comma_ui::segmented_button_group_node(
+        body,
+        ["Claude", "Codex", "其他 MCP"],
+        state.agent_tab,
+        label="选择 Agent",
+        stretch=true,
+      )
+      let _ = body.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(12.0))
+        .padding(view::Live::Is((12.0, 10.0, 10.0, 10.0)))
+        .radius(view::Live::Is(comma_tokens::radius_md))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+        let _ = row.box(fn(slot : view::View) -> Unit {
+          let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = comma_ui::text_node(
+            slot,
+            command,
+            role=comma_tokens::type_mini,
+            ink=fn() { comma_ui::colors().text_primary },
+          )
+        })
+
+        let _ = comma_ui::button_node(
+          row,
+          fn() { "复制" },
+          fn() {
+            ui::clipboard_set_then(command(), fn(ok : Bool) {
+              state.notices.show(fn() { if ok { "已复制" } else { "复制失败" } }, id="agent-copy")
+            })
+          },
+          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          size=comma_ui::Size::Xs,
+        )
       })
-      let _=desktop_ui::Button(row,label=fn(){"复制"},kind=.Ghost,size=.S,on_press=fn(){
-        ui::clipboard_set_then(command(),fn(ok){let _=state.notices.show(fn(){if ok{"已复制"}else{"复制失败"}},id="agent-copy")})
-      })
-    })
-    let _=desktop_ui::Label(body,text=fn(){"没有开关要配。也可以直接在终端里敲 offlook 命令。"},style=.Footnote,ink=.Secondary,lines=.Wrap)
-  })
+
+      let _ = comma_ui::text_node(
+        body,
+        fn() { "没有开关要配。也可以直接在终端里敲 offlook 命令。" },
+        role=comma_tokens::type_mini,
+        ink=fn() { comma_ui::colors().text_tertiary },
+      )
+    },
+    actions=fn(f : view::View) -> Unit {
+      let _ = comma_ui::dialog_action_node(
+        f,
+        fn() { "完成" },
+        fn() { state.agent_dialog.close() },
+        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        shortcut=None,
+      )
+    },
+  )
 }

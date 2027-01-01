@@ -173,7 +173,7 @@ pub fn main(world : World) -> Int {
   hostapi::window_setup(120.0, 80.0, 1280.0, 800.0, inset=false)
 
   if has_demo_flag(args) {
-    ui::run("Offlook", mail_ui::app_root)
+    ui::run("Offlook", mail_ui::app_root, theme=mail_ui::comma_theme)
     return 0
   }
 
@@ -521,7 +521,7 @@ pub fn main(world : World) -> Int {
     )
 
     mail_ui::mail_app_with_state(root, state, body_slot=body_slot)
-  })
+  }, theme=mail_ui::comma_theme)
   0
 }
 
