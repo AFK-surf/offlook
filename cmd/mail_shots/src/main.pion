@@ -37,6 +37,14 @@ pub fn main(world : World) -> Int {
   }
   io_println(world, "OK: \{light_path}")
 
+  if !film::picture(fn(root : view::View) {
+    let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Light)
+    state.update.set(.Ready("0.3.0"))
+    mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+  }, path="\{out_dir}/offlook-update-ready.png", w=1440.0, h=900.0, scale=2.0, dark=false) {
+    return 1
+  }
+
   // 2. Dark mode: Mixed Inbox perspective in dark theme
   let dark_path = "\{out_dir}/offlook-desktop-dark.png"
   let ok_dark = film::picture(

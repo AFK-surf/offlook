@@ -135,6 +135,12 @@ if ($LASTEXITCODE -ne 0) { throw "failed to build CC wrapper" }
 & $ClangBin -O2 -DIS_CXX $wrapSrc -o $cxxWrap
 if ($LASTEXITCODE -ne 0) { throw "failed to build CXX wrapper" }
 
+$updaterOut = Join-Path $outDir "offlook-updater.exe"
+$resources = Join-Path $outDir "resources"
+$infoPath = Join-Path $resources "build.json"
+node (Join-Path $root "scripts\release\build-info.mjs") $infoPath
+if ($LASTEXITCODE -ne 0) { throw "Invalid build metadata" }
+$info = Get-Content -Raw $infoPath | ConvertFrom-Json
 $cliOut = Join-Path $outDir "offlook-cli.exe"
 $exeOut = Join-Path $outDir "offlook.exe"
 $buildDir = Join-Path $root "out\build"
@@ -164,6 +170,8 @@ $qbeLine
 @"$Pionc" build $relFlag cmd\mail_app -o "$exeOut" > "$buildLog" 2>&1
 @if errorlevel 1 exit /b %ERRORLEVEL%
 @"$Pionc" build $relFlag cmd\offlook_cli -o "$cliOut" >> "$buildLog" 2>&1
+@if errorlevel 1 exit /b %ERRORLEVEL%
+@"$Pionc" build $relFlag cmd\offlook_updater -o "$updaterOut" >> "$buildLog" 2>&1
 @if errorlevel 1 exit /b %ERRORLEVEL%
 @set "OFFLOOK_TEST_CLI=$cliOut"
 $testLine
@@ -205,7 +213,7 @@ public static class OfflookPeRes {
     public static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
 }
 "@
-$envBytes = [System.Text.Encoding]::UTF8.GetBytes("INVAR_APP_ID=surf.afk.offlook`nINVAR_APP_NAME=Offlook`n")
+$envBytes = [System.Text.Encoding]::UTF8.GetBytes("INVAR_APP_ID=surf.afk.offlook`nINVAR_APP_NAME=Offlook`nINVAR_APP_VERSION=$($info.version)`nINVAR_BUILD=$($info.build)`n")
 $icoBytes = [System.IO.File]::ReadAllBytes($icoOut)
 $icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
 if ($icoCount -lt 1) { throw "invalid .ico file (0 images): $icoOut" }
@@ -258,7 +266,8 @@ try {
 }
 
 if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
-Compress-Archive -Path $exeOut,$cliOut -DestinationPath $zipOut -Force
+& $pyCmd.Source (Join-Path $root "scripts\release\zip-win.py") $outDir $zipOut
+if ($LASTEXITCODE -ne 0) { throw "Windows ZIP creation failed" }
 $size = (Get-Item $exeOut).Length
 $zipSize = (Get-Item $zipOut).Length
 Write-Host "build.ps1: $exeOut ($size bytes), $zipOut ($zipSize bytes)"

@@ -177,7 +177,9 @@ pub fn main(world : World) -> Int {
     return 0
   }
 
-  let cli_path=companion_path(os::current_exe(world).unwrap_or(""),os::os_name()=="windows")
+  let exe = os::current_exe(world).unwrap_or("")
+  let updates = installed_updates(exe)
+  let cli_path=companion_path(exe,os::os_name()=="windows")
   let data_dir = resolve_data_dir()
   let downloads_dir = resolve_downloads_dir()
   let kr_dir = hostapi::env("OFFLOOK_KEYRING_DIR").trim()
@@ -390,6 +392,11 @@ pub fn main(world : World) -> Int {
       },
       callbacks=cbs,
     )
+    ui::after_drawn_frame(fn(){ hostapi::update_mark_ready() })
+    match updates {
+      Some(cfg) => start_updates(app_world,cfg,root,state)
+      None => ()
+    }
     state.cli_path.v=cli_path
     state_ref.v = Some(state)
 

@@ -15,6 +15,7 @@ mail_proto = { path = "../../packages/mail_proto" }
 mail_store = { path = "../../packages/mail_store" }
 mail_ui = { path = "../../packages/mail_ui" }
 host = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/host" }
+updater = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/updater" }
 hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/hostapi" }
 signals = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/signals" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "04d1d823c800a49b6dc95b742e73762a448621b4", subdir = "packages/ui" }
@@ -35,3 +36,7 @@ flags = ["-Wl,-objc_stubs_small"]
 
 [native]
 allow_deps = ["crypto_accel", "fs_ops", "halt", "host", "hostapi", "keyring", "sqlite", "tcp", "udp"]
+
+# Link a single native crypto_accel across the mail stack and Invar's updater.
+[workspace.overrides]
+"https://github.com/AFK-surf/pion-packages.git" = { rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d" }

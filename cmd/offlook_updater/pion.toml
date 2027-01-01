@@ -1,0 +1,11 @@
+[package]
+name = "offlook_updater"
+version = "0.2.0"
+license = "MIT"
+
+[dependencies]
+updater_cli = { git = "https://github.com/AFK-surf/pion-native.git", tag = "updater_cli-v0.1.2", subdir = "packages/updater_cli" }
+updater_sys = { git = "https://github.com/AFK-surf/pion-native.git", tag = "updater_cli-v0.1.2", subdir = "packages/updater_sys" }
+
+[native]
+allow_deps = ["crypto_accel", "halt", "host", "hostapi", "updater_sys"]

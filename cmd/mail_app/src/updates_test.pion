@@ -1,0 +1,41 @@
+import "json"
+import "proc"
+import "updater"
+
+test "Node desktop manifests verify with Invar and malformed or unpinned builds stay offline"(w:World) {
+  let out = match proc::output(w,["node","scripts/release/interop.mjs"],proc::spawn_options(),proc::output_options()) {
+    Ok(v) => v
+    Err(_) => panic("cannot start Node")
+  }
+  assert(out.status.success(),out.stderr.to_string())
+  let doc = match json::parse(out.stdout.to_string()) { Ok(v)=>v; Err(_)=>panic("bad fixture") }
+  let key = j_str(doc,"key")
+  let config = fn(base:String,active:String,next:String) {
+    "{\"build\":200,\"channel\":\"stable\",\"feedBase\":\"\{base}\",\"updateKeys\":{\"active\":\"\{active}\",\"next\":\"\{next}\"}}"
+  }
+  let base = "https://example.com"
+  for platform in ["macos-arm64","windows-x64"] {
+    let meta = config(base+"/",key,"")
+    let cfg = match update_config(meta,platform,200) { Some(v)=>v; None=>panic("config") }
+    assert(cfg.feed_url == base+"/latest-"+platform+".json")
+    assert(update_config(meta,platform,0) is None)
+    assert(update_config(meta,platform,201) is None)
+    for raw in ["{}",config("",key,""),config(base,"",key),config(base,"invalid",key),config(base,key,"invalid")] {
+      assert(update_config(raw,platform,200) is None)
+    }
+    let feed = j_str(doc,platform)
+    let verified = match updater::verify_release_feed(feed,[key],expected_kind="desktop",expected_channel="stable") {
+      Ok(v)=>v
+      Err(e)=>panic(e)
+    }
+    assert(verified.feed.version_code == 300)
+    assert(verified.feed.file.starts_with("releases/0.3.0/Offlook-0.3.0-"+platform))
+    if platform == "windows-x64" { assert(verified.feed.file.ends_with("-build300.zip")) }
+    assert(updater::verify_release_feed(feed,[]) is Err(_))
+    assert(updater::verify_release_feed(j_str(doc,platform+"-changed"),[key]) is Err(_))
+    match updater::answer_update_command(.Check(cfg),fn(_){ Ok(feed) }) {
+      .Checked(Ok(Some(offer))) => assert(offer.build == 300)
+      _ => panic("not offered")
+    }
+  }
+}
