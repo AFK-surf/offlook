@@ -6,6 +6,7 @@ Run **Release Offlook** (`workflow_dispatch`) from `main`. Enter a three-part ve
 
 Restrict the GitHub environment `release` to `main`.
 
+- Set release environment variables `OFFLOOK_GOOGLE_CLIENT_ID` and `OFFLOOK_MICROSOFT_CLIENT_ID`, and the matching Google **Desktop app** secret `OFFLOOK_GOOGLE_CLIENT_SECRET`. Only production jobs populate the desktop defaults in their disposable checkout. The installed application contains these public-client values. Never use server credentials. Keep the committed defaults empty. The callback is `http://127.0.0.1:<dynamic-port>/callback`. Configure Microsoft as a public desktop client with the loopback redirect `http://127.0.0.1/callback`. Google requires verification of the restricted Gmail scope before general availability.
 - Set `OFFLOOK_UPDATE_PUBLIC_KEY` to the base64 Ed25519 public key and secret `OFFLOOK_UPDATE_SIGNING_KEY` to its base64 32-byte seed. For rotation, ship `OFFLOOK_UPDATE_NEXT_PUBLIC_KEY` first and allow clients to adopt it before changing signers.
 - The feed defaults to `https://github.com/AFK-surf/offlook/releases/latest/download`. Only override `OFFLOOK_PUBLIC_RELEASE_BASE_URL` for an HTTPS endpoint serving the same flat asset names.
 - Set `CERTUM_SIMPLYSIGN_USER` and `CERTUM_SIMPLYSIGN_TOTP_SECRET` for Authenticode. An optional `OFFLOOK_WIN_SIGN_PUBLISHER` overrides the expected certificate common name.

@@ -33,8 +33,6 @@ pub fn OAuthFlow::new() -> OAuthFlow {
   OAuthFlow::{ active: None }
 }
 
-///| Resolves the OAuth client_id from form override or environment (`OFFLOOK_GOOGLE_CLIENT_ID` /
-///| `OFFLOOK_MICROSOFT_CLIENT_ID`), returning a clear Chinese guidance error when both are missing.
 pub fn resolve_oauth_client_id(
   kind : mail_ui::AddAccountKind,
   custom_client_id : String,
@@ -44,18 +42,26 @@ pub fn resolve_oauth_client_id(
   if custom != "" {
     return Ok(custom)
   }
-  let (env_key, label) = match kind {
-    .Google => ("OFFLOOK_GOOGLE_CLIENT_ID", "Google")
-    .Microsoft => ("OFFLOOK_MICROSOFT_CLIENT_ID", "Microsoft")
+  let (env_key, label, bundled) = match kind {
+    .Google => ("OFFLOOK_GOOGLE_CLIENT_ID", "Google", GOOGLE_DESKTOP_ID)
+    .Microsoft => ("OFFLOOK_MICROSOFT_CLIENT_ID", "Microsoft", MICROSOFT_DESKTOP_ID)
     .Imap => return Err("IMAP 账号无需 OAuth Client ID")
   }
   let from_env = env_get(env_key).trim()
   if from_env != "" {
     return Ok(from_env)
   }
-  Err(
-    "未配置 \{label} OAuth Client ID：请展开「自定义 Client ID」填写，或设置环境变量 \{env_key}，也可以改用「应用专用密码 (IMAP)」登录。",
-  )
+  if bundled != "" {
+    return Ok(bundled)
+  }
+  Err("此版本暂不支持直接登录 \{label}，请安装最新官方版或使用「自定义 Client ID」。")
+}
+
+fn google_secret_for(client_id : String, custom : String) -> Option[String] {
+  if client_id == GOOGLE_DESKTOP_ID && GOOGLE_DESKTOP_SECRET != "" {
+    return Some(GOOGLE_DESKTOP_SECRET)
+  }
+  if custom != "" { Some(custom) } else { None }
 }
 
 ///| Starts an OAuth2 PKCE browser sign-in using `hostapi::browser_login(path="/callback")`.
