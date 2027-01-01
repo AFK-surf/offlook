@@ -87,38 +87,42 @@ pub fn onboarding_view(parent : view::View, state : MailUiState) -> Unit {
         .padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24)))
         .gap(desktop_tokens::sp_16)
 
-        // Header
+        // Header: minimalist Offlook app mark + title & subtitle
         let _ = card.box(fn(head : view::View) -> Unit {
-          let _ = head.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_4)
-          let _ = desktop_ui::Label(
-            head,
-            text=fn() {
-              let effective = match state.add_step.get() {
-                .Connected(_) if state.snapshot.get().accounts.is_empty() => AddAccountStep::PickProvider
-                other => other
-              }
-              match effective {
-                .PickProvider => "连接你的邮箱"
-                .OAuthWaiting(.Google) => "用 Google 登录"
-                .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
-                .OAuthWaiting(.Imap) => "连接邮箱"
-                .ImapForm => "其他邮箱"
-                .Connecting(_) => "正在连接"
-                .Failed(_) => "连接未成功"
-                .Connected(_) => "已连接"
-              }
-            },
-            style=desktop_tokens::TextStyle::Title2,
-            weight=desktop_tokens::w_semibold,
-            ink=desktop_ui::Ink::Primary,
-          )
-          let _ = desktop_ui::Label(
-            head,
-            text=fn() { "Offlook 直接从你的邮箱服务同步到本地，无中转服务器。" },
-            style=desktop_tokens::TextStyle::Body,
-            ink=desktop_ui::Ink::Secondary,
-            lines=desktop_ui::Lines::Wrap,
-          )
+          let _ = head.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
+          offlook_app_icon(head, size=44.0)
+          let _ = head.box(fn(copy : view::View) -> Unit {
+            let _ = copy.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_4)
+            let _ = desktop_ui::Label(
+              copy,
+              text=fn() {
+                let effective = match state.add_step.get() {
+                  .Connected(_) if state.snapshot.get().accounts.is_empty() => AddAccountStep::PickProvider
+                  other => other
+                }
+                match effective {
+                  .PickProvider => "连接你的邮箱"
+                  .OAuthWaiting(.Google) => "用 Google 登录"
+                  .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
+                  .OAuthWaiting(.Imap) => "连接邮箱"
+                  .ImapForm => "其他邮箱"
+                  .Connecting(_) => "正在连接"
+                  .Failed(_) => "连接未成功"
+                  .Connected(_) => "已连接"
+                }
+              },
+              style=desktop_tokens::TextStyle::Title2,
+              weight=desktop_tokens::w_semibold,
+              ink=desktop_ui::Ink::Primary,
+            )
+            let _ = desktop_ui::Label(
+              copy,
+              text=fn() { "Offlook 直接从你的邮箱服务同步到本地，无中转服务器。" },
+              style=desktop_tokens::TextStyle::Body,
+              ink=desktop_ui::Ink::Secondary,
+              lines=desktop_ui::Lines::Wrap,
+            )
+          })
         })
 
         account_binding_flow(card, state, embedded=true)
@@ -455,13 +459,13 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_6)
 
-    provider_option_row(col, "G", "Google", "Gmail、Google Workspace", fn() {
+    provider_option_row(col, AddAccountKind::Google, "Google", "Gmail、Google Workspace", fn() {
       state.start_oauth(AddAccountKind::Google)
     })
-    provider_option_row(col, "M", "Microsoft", "Outlook、Microsoft 365", fn() {
+    provider_option_row(col, AddAccountKind::Microsoft, "Microsoft", "Outlook、Microsoft 365", fn() {
       state.start_oauth(AddAccountKind::Microsoft)
     })
-    provider_option_row(col, "@", "其他邮箱", "iCloud、Fastmail、QQ、163、自建邮局", fn() {
+    provider_option_row(col, AddAccountKind::Imap, "其他邮箱", "iCloud、Fastmail、QQ、163、自建邮局", fn() {
       state.add_step.set(AddAccountStep::ImapForm)
     })
 
@@ -486,7 +490,7 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
 #render_thread
 fn provider_option_row(
   parent : view::View,
-  mark : String,
+  kind : AddAccountKind,
   title : String,
   desc : String,
   on_press : () -> Unit,
@@ -510,22 +514,7 @@ fn provider_option_row(
         if row.pointed_in() { desktop_tokens::over(th.sheet, th.hover) } else { 0L }
       }))
 
-      let _ = row.box(fn(badge : view::View) -> Unit {
-        let _ = badge
-        .fixed(36.0, 36.0)
-        .shrink(view::Live::Is(0.0))
-        .radius(view::Live::By(fn() { desktop_tokens::theme(badge).corner(desktop_tokens::r_m) }))
-        .ground(view::Live::By(fn() { desktop_tokens::theme(badge).well }))
-        .center()
-        let _ = desktop_ui::Label(
-          badge,
-          text=fn() { mark },
-          style=desktop_tokens::TextStyle::Subheadline,
-          weight=desktop_tokens::w_semibold,
-          ink=desktop_ui::Ink::Primary,
-          centered=true,
-        )
-      })
+      provider_icon_badge(row, kind, size=36.0)
 
       let _ = row.box(fn(copy : view::View) -> Unit {
         let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)
@@ -553,7 +542,8 @@ fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAc
     let _ = col.fills_across(view::Live::Is(true)).gap(desktop_tokens::sp_12)
 
     let _ = col.box(fn(status_row : view::View) -> Unit {
-      let _ = status_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_8)
+      let _ = status_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(desktop_tokens::sp_10)
+      provider_icon_badge(status_row, kind, size=28.0)
       let _ = desktop_ui::Spinner(status_row, label=fn() { "等待浏览器授权" })
       let _ = desktop_ui::Label(
         status_row,
@@ -949,8 +939,10 @@ fn show_manage_accounts_modal(state : MailUiState) -> Unit {
               .fills_across(view::Live::Is(true))
               .row(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10)))
-              .gap(desktop_tokens::sp_8)
+              .padding(view::Live::Is((desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10)))
+              .gap(desktop_tokens::sp_10)
+
+              provider_icon_badge(row, provider_icon_kind(a0.provider), size=28.0)
 
               let _ = row.box(fn(info : view::View) -> Unit {
                 let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(desktop_tokens::sp_2)

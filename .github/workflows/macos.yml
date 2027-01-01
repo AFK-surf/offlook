@@ -150,6 +150,8 @@ jobs:
         timeout-minutes: 3
         run: |
           bash mail/scripts/build-mac.sh
+          test -s mail/out/build/Offlook.app/Contents/Resources/AppIcon.icns
+          grep -q "<string>AppIcon</string>" mail/out/build/Offlook.app/Contents/Info.plist
           codesign --verify --deep --strict -vv mail/out/build/Offlook.app
 
       - name: Pack pionc CAS before save

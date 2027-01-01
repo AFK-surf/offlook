@@ -1,0 +1,256 @@
+///| Crisp native vector icons for Offlook (`paint::Pen` + `ui::Canvas` & `invar_icons`).
+///| Zero raster fallbacks, zero bare-letter placeholders, optically balanced for 1x/2x/3x DPI
+///| across both light and dark modes.
+
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "mail_core"
+import "paint"
+import "ui"
+import "view"
+
+///| Maps domain `ProviderKind` to `AddAccountKind` for shared provider iconography.
+pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind {
+  match provider {
+    .Gmail => AddAccountKind::Google
+    .Outlook => AddAccountKind::Microsoft
+    .Imap => AddAccountKind::Imap
+  }
+}
+
+///| Draws the Offlook geometric app mark onto `pen` within `(w, h)`.
+///| Shared geometry with `scripts/generate-app-icon.py` so the in-app mark and macOS/Windows
+///| app bundle icons come from the exact same visual source:
+///| - Quiet deep cool-slate squircle tile (`#1E2229` -> `#111318`, r = 22.5%)
+///| - Subtle 0.5pt rim (`#FFFFFF2E` dark / `#FFFFFF1A` light) so the tile stays crisp on dark surfaces
+///| - High-contrast pure white (`#F8FAFC`) geometric envelope with a clean folded-flap incision
+pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) -> Unit {
+  let s = if w < h { w } else { h }
+  let ox = (w - s) * 0.5
+  let oy = (h - s) * 0.5
+  pen.save()
+  pen.translate(ox, oy)
+
+  // 1. Base tile: deep cool-slate architectural gradient
+  let tile_r = s * 0.225
+  pen.begin()
+  pen.round_rect(0.0, 0.0, s, s, tile_r)
+  pen.fill_linear(0.0, 0.0, 0.0, s, [(0.0, 0x1E2229FFL), (1.0, 0x111318FFL)])
+
+  // Subtle inset rim (stronger in dark mode so the dark tile never melts into OLED black)
+  let rim_inset = 0.5
+  pen.begin()
+  pen.round_rect(rim_inset, rim_inset, s - rim_inset * 2.0, s - rim_inset * 2.0, tile_r - rim_inset)
+  pen.stroke(if dark { 0xFFFFFF28L } else { 0xFFFFFF14L }, width=0.5)
+
+  // 2. Centered geometric white envelope (optically centered at 56% x 40%)
+  let ew = s * 0.56
+  let eh = s * 0.40
+  let ex = (s - ew) * 0.5
+  let ey = (s - eh) * 0.5
+  let er = s * 0.065
+
+  pen.begin()
+  pen.round_rect(ex, ey, ew, eh, er)
+  pen.fill(0xF8FAFCFFL)
+
+  // 3. Precision dark V-fold incision cleanly exiting the upper corners
+  let fold_stroke = s * 0.056
+  let fold_y0 = ey + eh * 0.06
+  let fold_tip_y = ey + eh * 0.54
+  let fold_x0 = ex - fold_stroke * 0.25
+  let fold_x1 = ex + ew + fold_stroke * 0.25
+  let fold_cx = s * 0.5
+
+  pen.begin()
+  pen.move_to(fold_x0, fold_y0)
+  pen.line_to(fold_cx, fold_tip_y)
+  pen.line_to(fold_x1, fold_y0)
+  pen.stroke(0x161920FFL, width=fold_stroke)
+
+  pen.restore()
+}
+
+///| Offlook minimalist app icon widget (`44x44` default for the 0-account onboarding card header).
+#render_thread
+pub fn offlook_app_icon(parent : view::View, size~ : Double = 44.0) -> Unit {
+  let _ = ui::Canvas(
+    parent,
+    width=view::Live::Is(view::Edge::Pt(size)),
+    height=view::Live::Is(view::Edge::Pt(size)),
+    shrink=0.0,
+    clip=false,
+    draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+      let dark = desktop_tokens::theme(parent).dark
+      draw_offlook_mark(pen, w, h, dark)
+    },
+  )
+}
+
+///| Draws the official 4-color Google "G" vector mark scaled cleanly inside `(w, h)`.
+fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
+  let s = (if w < h { w } else { h }) / 24.0
+  let ox = (w - 24.0 * s) * 0.5
+  let oy = (h - 24.0 * s) * 0.5
+  pen.save()
+  pen.translate(ox, oy)
+  pen.scale(s, s)
+
+  // Blue (#4285F4): horizontal bar + lower-right arc
+  pen.begin()
+  pen.move_to(22.56, 12.25)
+  pen.cubic_to(22.56, 11.47, 22.49, 10.72, 22.36, 10.0)
+  pen.line_to(12.0, 10.0)
+  pen.line_to(12.0, 14.26)
+  pen.line_to(17.92, 14.26)
+  pen.cubic_to(17.66, 15.63, 16.88, 16.79, 15.71, 17.57)
+  pen.line_to(15.71, 20.34)
+  pen.line_to(19.28, 20.34)
+  pen.cubic_to(21.36, 18.42, 22.56, 15.60, 22.56, 12.25)
+  pen.close()
+  pen.fill(0x4285F4FFL)
+
+  // Green (#34A853): bottom arc
+  pen.begin()
+  pen.move_to(12.0, 23.0)
+  pen.cubic_to(14.97, 23.0, 17.46, 22.02, 19.28, 20.34)
+  pen.line_to(15.71, 17.57)
+  pen.cubic_to(14.73, 18.23, 13.48, 18.63, 12.0, 18.63)
+  pen.cubic_to(9.14, 18.63, 6.71, 16.70, 5.84, 14.10)
+  pen.line_to(2.18, 14.10)
+  pen.line_to(2.18, 16.94)
+  pen.cubic_to(3.99, 20.53, 7.7, 23.0, 12.0, 23.0)
+  pen.close()
+  pen.fill(0x34A853FFL)
+
+  // Yellow (#FBBC05): left arc
+  pen.begin()
+  pen.move_to(5.84, 14.09)
+  pen.cubic_to(5.62, 13.43, 5.49, 12.73, 5.49, 12.0)
+  pen.cubic_to(5.49, 11.27, 5.62, 10.57, 5.84, 9.91)
+  pen.line_to(5.84, 7.07)
+  pen.line_to(2.18, 7.07)
+  pen.cubic_to(1.43, 8.55, 1.0, 10.22, 1.0, 12.0)
+  pen.cubic_to(1.0, 13.78, 1.43, 15.45, 2.18, 16.93)
+  pen.line_to(5.03, 14.71)
+  pen.line_to(5.84, 14.09)
+  pen.close()
+  pen.fill(0xFBBC05FFL)
+
+  // Red (#EA4335): top arc
+  pen.begin()
+  pen.move_to(12.0, 5.38)
+  pen.cubic_to(13.62, 5.38, 15.06, 5.94, 16.21, 7.02)
+  pen.line_to(19.36, 3.87)
+  pen.cubic_to(17.45, 2.09, 14.97, 1.0, 12.0, 1.0)
+  pen.cubic_to(7.7, 1.0, 3.99, 3.47, 2.18, 7.07)
+  pen.line_to(5.84, 9.91)
+  pen.cubic_to(6.71, 7.31, 9.14, 5.38, 12.0, 5.38)
+  pen.close()
+  pen.fill(0xEA4335FFL)
+
+  pen.restore()
+}
+
+///| Draws the official 4-square Microsoft vector mark scaled cleanly inside `(w, h)`.
+fn draw_microsoft_squares(pen : paint::Pen, w : Double, h : Double) -> Unit {
+  let s = (if w < h { w } else { h }) / 24.0
+  let ox = (w - 24.0 * s) * 0.5
+  let oy = (h - 24.0 * s) * 0.5
+  pen.save()
+  pen.translate(ox, oy)
+  pen.scale(s, s)
+
+  // Optical 19x19 square grid centered in 24x24 with crisp 1.6pt cross gap
+  let pad = 2.5
+  let gap = 1.6
+  let cell = (24.0 - pad * 2.0 - gap) * 0.5
+  let c2 = pad + cell + gap
+
+  // Top-left Red (#F25022)
+  pen.begin()
+  pen.rect(pad, pad, cell, cell)
+  pen.fill(0xF25022FFL)
+
+  // Top-right Green (#7FBA00)
+  pen.begin()
+  pen.rect(c2, pad, cell, cell)
+  pen.fill(0x7FBA00FFL)
+
+  // Bottom-left Blue (#00A4EF)
+  pen.begin()
+  pen.rect(pad, c2, cell, cell)
+  pen.fill(0x00A4EFFFL)
+
+  // Bottom-right Yellow (#FFB900)
+  pen.begin()
+  pen.rect(c2, c2, cell, cell)
+  pen.fill(0xFFB900FFL)
+
+  pen.restore()
+}
+
+///| Provider vector icon inside a clean, theme-aware rounded tray (`36x36` in pickers, `28x28` in
+///| Manage Accounts & OAuth waiting state).
+#render_thread
+pub fn provider_icon_badge(
+  parent : view::View,
+  kind : AddAccountKind,
+  size~ : Double = 36.0,
+) -> Unit {
+  let glyph_size = (size * 0.54).round()
+  let corner_step = if size >= 34.0 { desktop_tokens::r_m } else { desktop_tokens::r_s }
+  let _ = parent.box(fn(tray : view::View) -> Unit {
+    let _ = tray
+    .fixed(size, size)
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::By(fn() { desktop_tokens::theme(tray).corner(corner_step) }))
+    .ground(view::Live::By(fn() {
+      let th = desktop_tokens::theme(tray)
+      if th.dark { th.pill } else { 0xFFFFFFFFL }
+    }))
+    .edge(
+      view::Live::By(fn() {
+        let th = desktop_tokens::theme(tray)
+        (0.5, if th.dark { th.rim } else { th.hair })
+      }),
+    )
+    .center()
+
+    match kind {
+      .Google => {
+        let _ = ui::Canvas(
+          tray,
+          width=view::Live::Is(view::Edge::Pt(glyph_size)),
+          height=view::Live::Is(view::Edge::Pt(glyph_size)),
+          shrink=0.0,
+          clip=false,
+          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+            draw_google_g(pen, w, h)
+          },
+        )
+      }
+      .Microsoft => {
+        let _ = ui::Canvas(
+          tray,
+          width=view::Live::Is(view::Edge::Pt(glyph_size)),
+          height=view::Live::Is(view::Edge::Pt(glyph_size)),
+          shrink=0.0,
+          clip=false,
+          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
+            draw_microsoft_squares(pen, w, h)
+          },
+        )
+      }
+      .Imap => {
+        let _ = desktop_ui::Glyph(
+          tray,
+          name=invar_icons::mail(),
+          size=glyph_size,
+          ink=desktop_ui::Ink::Primary,
+        )
+      }
+    }
+  })
+}

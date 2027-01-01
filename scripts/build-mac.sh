@@ -18,6 +18,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/out/Release/Offlook" "$app/Contents/MacOS/Offlook"
 chmod 755 "$app/Contents/MacOS/Offlook"
 
+python3 "$root/scripts/generate-app-icon.py" --icns "$app/Contents/Resources/AppIcon.icns"
+if [ ! -s "$app/Contents/Resources/AppIcon.icns" ]; then
+  echo "build-mac.sh: AppIcon.icns missing or empty" >&2
+  exit 1
+fi
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,6 +32,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>Offlook</string>
   <key>CFBundleExecutable</key><string>Offlook</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>surf.afk.offlook</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Offlook</string>
@@ -39,6 +46,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "$app"
+codesign --verify --deep --strict "$app"
 rm -f "$root/out/build/Offlook-mac.zip"
 python3 - "$app" "$root/out/build/Offlook-mac.zip" <<'PY'
 import os

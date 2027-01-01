@@ -154,6 +154,8 @@ jobs:
             public static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             public static extern IntPtr FindResourceW(IntPtr hModule, string lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "FindResourceW", SetLastError = true)]
+            public static extern IntPtr FindResourceByIdW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
             [DllImport("kernel32.dll", SetLastError = true)]
             public static extern bool FreeLibrary(IntPtr hLibModule);
           }
@@ -163,7 +165,9 @@ jobs:
           try {
             $hRes = [PeResCheck]::FindResourceW($hMod, "INVAR_ENV", [IntPtr]10)
             if ($hRes -eq [IntPtr]::Zero) { throw "Missing RT_RCDATA INVAR_ENV resource in $($exe.FullName)" }
-            "Verified RT_RCDATA INVAR_ENV resource in offlook.exe"
+            $hGrp = [PeResCheck]::FindResourceByIdW($hMod, [IntPtr]1, [IntPtr]14)
+            if ($hGrp -eq [IntPtr]::Zero) { throw "Missing RT_GROUP_ICON #1 resource in $($exe.FullName)" }
+            "Verified RT_RCDATA INVAR_ENV and RT_GROUP_ICON #1 resources in offlook.exe"
           } finally {
             [void][PeResCheck]::FreeLibrary($hMod)
           }

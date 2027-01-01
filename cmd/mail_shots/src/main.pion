@@ -81,7 +81,26 @@ pub fn main(world : World) -> Int {
   }
   io_println(world, "OK: \{onboard_path}")
 
-  // 4. Manage accounts modal with per-account mute switch (light mode)
+  // 4. Onboarding view: 0-account first-launch account binding card (dark mode)
+  let onboard_dark_path = "\{out_dir}/offlook-onboarding-dark.png"
+  let ok_onboard_dark = film::picture(
+    fn(root : view::View) {
+      let state = mail_ui::MailUiState::demo(theme_mode=mail_ui::ThemeMode::Dark, empty_accounts=true)
+      mail_ui::MailAppView(root, state, body_slot=mail_ui::demo_body_slot())
+    },
+    path=onboard_dark_path,
+    w=1440.0,
+    h=900.0,
+    scale=2.0,
+    dark=true,
+  )
+  if !ok_onboard_dark {
+    io_println(world, "FAIL: failed to render \{onboard_dark_path}")
+    return 1
+  }
+  io_println(world, "OK: \{onboard_dark_path}")
+
+  // 5. Manage accounts modal with per-account mute switch (light mode)
   let manage_path = "\{out_dir}/offlook-manage-accounts-light.png"
   let ok_manage = film::picture(
     fn(root : view::View) {
