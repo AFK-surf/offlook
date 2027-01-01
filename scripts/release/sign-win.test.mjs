@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {execFileSync} from 'node:child_process'
@@ -61,6 +61,67 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   const notZip = join(dir,'corrupt.msix')
   writeFileSync(notZip,'not-a-zip')
   assert.throws(()=>validateMsix(notZip),/Invalid MSIX/)
+
+  // Construct a ZIP64 MSIX matching makeappx.exe (0xFFFFFFFF / 0xFFFF sentinels in 32-bit EOCD + ZIP64 EOCD & Locator).
+  function makeZip64Msix(srcPath, dstPath) {
+    const src = readFileSync(srcPath)
+    const eocd = src.length - 22
+    assert.equal(src.readUInt32LE(eocd), 0x06054b50)
+    const count = src.readUInt16LE(eocd + 10)
+    const cdSize = src.readUInt32LE(eocd + 12)
+    const cdOffset = src.readUInt32LE(eocd + 16)
+    const prefix = src.subarray(0, eocd)
+    const z64Eocd = Buffer.alloc(56)
+    z64Eocd.writeUInt32LE(0x06064b50, 0)
+    z64Eocd.writeBigUInt64LE(44n, 4)
+    z64Eocd.writeUInt16LE(45, 12)
+    z64Eocd.writeUInt16LE(45, 14)
+    z64Eocd.writeBigUInt64LE(BigInt(count), 24)
+    z64Eocd.writeBigUInt64LE(BigInt(count), 32)
+    z64Eocd.writeBigUInt64LE(BigInt(cdSize), 40)
+    z64Eocd.writeBigUInt64LE(BigInt(cdOffset), 48)
+    const z64Loc = Buffer.alloc(20)
+    z64Loc.writeUInt32LE(0x07064b50, 0)
+    z64Loc.writeBigUInt64LE(BigInt(prefix.length), 8)
+    z64Loc.writeUInt32LE(1, 16)
+    const eocd32 = Buffer.alloc(22)
+    eocd32.writeUInt32LE(0x06054b50, 0)
+    eocd32.writeUInt16LE(0xffff, 8)
+    eocd32.writeUInt16LE(0xffff, 10)
+    eocd32.writeUInt32LE(0xffffffff, 12)
+    eocd32.writeUInt32LE(0xffffffff, 16)
+    const out = Buffer.concat([prefix, z64Eocd, z64Loc, eocd32])
+    writeFileSync(dstPath, out)
+    return out
+  }
+
+  const msix64 = join(dir,'windows-x64-zip64.msix')
+  const msix64Buf = makeZip64Msix(msix, msix64)
+  assert.equal(validateMsix(msix64), msix64)
+  assert.deepEqual(resolveTargets(['--files',setup,msix64]),[setup,msix64].sort())
+
+  // CLI --validate mode exits 0 on valid PE + ZIP64 MSIX batch and fails on invalid targets.
+  execFileSync(process.execPath, ['scripts/release/sign-win.mjs', '--validate', '--files', setup, msix64], {stdio: 'pipe'})
+  assert.throws(() => execFileSync(process.execPath, ['scripts/release/sign-win.mjs', '--validate', '--files', bad], {stdio: 'pipe'}))
+
+  // ZIP64 without AppxManifest.xml is rejected.
+  const badZip64 = join(dir,'no-manifest-zip64.msix')
+  makeZip64Msix(badZip, badZip64)
+  assert.throws(()=>validateMsix(badZip64),/Invalid MSIX/)
+
+  // Tampered ZIP64 Locator signature is rejected.
+  const badLoc = join(dir,'bad-loc-zip64.msix')
+  const badLocBuf = Buffer.from(msix64Buf)
+  badLocBuf.writeUInt32LE(0xdeadbeef, badLocBuf.length - 42)
+  writeFileSync(badLoc, badLocBuf)
+  assert.throws(()=>validateMsix(badLoc),/Invalid MSIX/)
+
+  // Tampered ZIP64 EOCD signature is rejected.
+  const badZ64 = join(dir,'bad-z64-zip64.msix')
+  const badZ64Buf = Buffer.from(msix64Buf)
+  badZ64Buf.writeUInt32LE(0xdeadbeef, badZ64Buf.length - 98)
+  writeFileSync(badZ64, badZ64Buf)
+  assert.throws(()=>validateMsix(badZ64),/Invalid MSIX/)
 })
 
 const env = {CERTUM_SIMPLYSIGN_USER:'demo@example.com',CERTUM_SIMPLYSIGN_TOTP_SECRET:'otpauth://totp/test?secret=ab-cd',

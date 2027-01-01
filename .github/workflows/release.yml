@@ -318,6 +318,8 @@ jobs:
         timeout-minutes: 3
         shell: pwsh
         run: |
+          node scripts/release/sign-win.mjs --validate --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe out/windows-x64-setup.exe out/windows-x64.msix
+          if ($LASTEXITCODE -ne 0) { throw "Target validation failed" }
           if ($env:SIGN_WIN -eq 'true') {
             node scripts/release/sign-win.mjs --verify --files out/Release/offlook.exe out/Release/offlook-cli.exe out/Release/offlook-updater.exe out/installer-stage/Uninstall.exe out/windows-x64-setup.exe out/windows-x64.msix
             if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed" }
