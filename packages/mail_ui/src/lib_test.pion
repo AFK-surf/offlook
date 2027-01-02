@@ -3675,19 +3675,28 @@ test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0
     assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
   }
 
-  // Multi-select perimeter guard: with th0+th1 checked, clicking right-below Trash emits SelectThread, ZERO TrashThreads
+  // Multi-select perimeter guard: wait for batch toolbar animation to settle, re-query shifted row1 & Trash,
+  // verify Trash is visible (`alpha > 0.99`), then tap right-below Trash -> exactly 1 SelectThread, ZERO TrashThreads.
   state.click_thread_row(th0.thread_id, 0)
   state.click_thread_row(th1.thread_id, ui::mod_shift_key)
+  t.advance(400.0)
   step_frames(t)
   assert(state.selected_thread_ids.untracked().length() >= 2)
+  let row1_multi = must_drawn(t, row1_label, role=view::Role::Button)
+  t.move_to(row1_multi.x + 80.0, row1_multi.y + 18.0)
+  t.advance(200.0)
+  step_frames(t)
+  let trash_multi = must_drawn_in(t, tree, row1_multi.id, "移至回收站", role=view::Role::Button)
+  if trash_multi.alpha <= 0.99 {
+    panic("expected Trash quick action visible in multi-select mode, got alpha=\{trash_multi.alpha}")
+  }
   let trash_before = trash_cmds.v
   let select_before = select_cmds.v
-  t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
-  step_frames(t)
-  t.tap(trash_d.x + trash_d.w + 5.0, subj_d.y + 5.0)
+  t.tap(trash_multi.x + trash_multi.w + 1.0, trash_multi.y + trash_multi.h + 6.0)
+  t.advance(400.0)
   step_frames(t)
   assert(trash_cmds.v == trash_before)
-  assert(select_cmds.v > select_before)
+  assert(select_cmds.v == select_before + 1)
   assert(state.visible_threads_untracked().length() == orig_count)
   assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
 
