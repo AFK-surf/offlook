@@ -35,17 +35,17 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
     comma_ui::menu_item(
       "添加邮箱…",
       fn() { state.open_add_account() },
-      icon=iv_comma_icon(invar_icons::plus()),
+      leading=iv_menu_lead(invar_icons::plus()),
     ),
     comma_ui::menu_item(
       "管理账号…",
       fn() { state.open_manage_accounts() },
-      icon=iv_comma_icon(invar_icons::key()),
+      leading=iv_menu_lead(invar_icons::key()),
     ),
     comma_ui::menu_item(
       "接入 Agent…",
       fn() { show_agent_dialog(state) },
-      icon=iv_comma_icon(invar_icons::sparkles()),
+      leading=iv_menu_lead(invar_icons::sparkles()),
       divided=true,
     ),
     comma_ui::menu_item(
@@ -73,7 +73,7 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
         ),
       ],
       divided=true,
-      icon=iv_comma_icon(if state.is_dark() { invar_icons::moon() } else { invar_icons::sun() }),
+      leading=iv_menu_lead(invar_icons::sun(), active=fn() { state.is_dark() }),
     ),
   ]
   match state.on_update.v {
@@ -82,7 +82,7 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
       comma_ui::menu_item(
         "检查更新",
         fn() { send(.Check) },
-        icon=iv_comma_icon(invar_icons::refresh()),
+        leading=iv_menu_lead(invar_icons::refresh()),
         divided=true,
       ),
     )
@@ -191,8 +191,10 @@ pub fn sidebar_pane(
               15.0,
               fn() {
                 let c = comma_ui::colors()
-                if syncing { c.button_primary_bg } else { c.sidebar_icon_secondary }
+                if syncing { c.button_primary_bg } else if b.pointed() || btn.pressed() { c.text_primary } else { c.sidebar_icon_secondary }
               },
+              hover=fn() { !syncing && (b.pointed() || b.focus_shown()) },
+              press=fn() { !syncing && btn.pressed() },
             )
             if syncing {
               ui::cycle_spin(ic, 950.0)
@@ -208,14 +210,14 @@ pub fn sidebar_pane(
       )
     })
 
-    // Primary electric-blue Compose button (`#205BFF`)
-    let _ = comma_ui::button_node(
+    // Primary electric-blue Compose button (`#205BFF`) with animated writing pen
+    let _ = iv_button_node(
       side,
       fn() { "写邮件" },
       fn() { state.open_compose() },
+      invar_icons::compose(),
       hierarchy=comma_ui::Hierarchy::Primary,
       size=comma_ui::Size::Sm,
-      leading=iv_comma_icon(invar_icons::compose()),
       full_width=true,
       height=38.0,
       icon_side=16.0,
@@ -384,8 +386,13 @@ pub fn sidebar_pane(
             .gap(view::Live::Is(6.0))
 
             if mode == 1 {
-              let sp = iv_icon_node(strip, invar_icons::loader(), 12.0, fn() { comma_ui::colors().button_primary_bg })
-              ui::cycle_spin(sp, 1000.0)
+              let _ = iv_icon_node(
+                strip,
+                invar_icons::progress_ring(),
+                12.0,
+                fn() { comma_ui::colors().button_primary_bg },
+                active=fn() { true },
+              )
             }
 
             let _ = strip.box(fn(lbl : view::View) -> Unit {
@@ -423,13 +430,13 @@ pub fn sidebar_pane(
       .padding(view::Live::Is((2.0, 2.0, 2.0, 0.0)))
       .gap(view::Live::Is(4.0))
 
-      let manage_btn = comma_ui::button_node(
+      let manage_btn = iv_button_node(
         foot,
         fn() { "管理账号" },
         fn() { state.open_manage_accounts() },
+        invar_icons::key(),
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=iv_comma_icon(invar_icons::key()),
         height=30.0,
         icon_side=15.0,
         words=comma_tokens::type_mini,
@@ -439,14 +446,13 @@ pub fn sidebar_pane(
 
       let _ = foot.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
 
-      // Theme toggle button (light / dark)
-      let theme_btn = comma_ui::shell_icon_button_node_toggle(
+      // Theme toggle button (live `sun <-> moon` solar-eclipse morph)
+      let theme_btn = iv_shell_icon_button_node(
         foot,
-        iv_comma_icon(invar_icons::moon()),
-        iv_comma_icon(invar_icons::sun()),
-        fn() { state.is_dark() },
+        invar_icons::sun(),
         fn() { if state.is_dark() { "切换浅色" } else { "切换深色" } },
         fn() { state.toggle_theme() },
+        active=fn() { state.is_dark() },
       )
       comma_ui::tooltip_node(
         layer,
@@ -455,10 +461,10 @@ pub fn sidebar_pane(
         side=view::Side::Top,
       )
 
-      // More / Settings menu (Add account, Manage accounts, Agent MCP, Shortcuts, Appearance, Check updates)
-      let more_btn = comma_ui::shell_icon_button_node(
+      // More / Settings menu (live rotating gear on hover/press)
+      let more_btn = iv_shell_icon_button_node(
         foot,
-        iv_comma_icon(invar_icons::settings()),
+        invar_icons::settings(),
         fn() { "更多选项" },
         fn() { state.settings_menu_open.set(!state.settings_menu_open.untracked()) },
       )
@@ -517,17 +523,32 @@ fn sidebar_folder_row(
         }
       }))
 
-      row.switch_by(active, fn(ic_slot : view::View, is_on : Bool) -> Unit {
+      if icon == invar_icons::star() {
         let _ = iv_icon_node(
-          ic_slot,
-          if is_on { solid_icon } else { icon },
+          row,
+          invar_icons::star(),
           16.0,
           fn() {
             let c = comma_ui::colors()
-            if is_on { c.text_primary } else { c.sidebar_icon_secondary }
+            if active() || row.pointed() { c.text_primary } else { c.sidebar_icon_secondary }
           },
+          active=active,
         )
-      })
+      } else {
+        row.switch_by(active, fn(ic_slot : view::View, is_on : Bool) -> Unit {
+          let _ = iv_icon_node(
+            ic_slot,
+            if is_on { solid_icon } else { icon },
+            16.0,
+            fn() {
+              let c = comma_ui::colors()
+              if is_on || row.pointed() { c.text_primary } else { c.sidebar_icon_secondary }
+            },
+            hover=fn() { row.pointed() || row.focus_shown() },
+            press=fn() { b.pressed() },
+          )
+        })
+      }
 
       let _ = row.box(fn(lbl : view::View) -> Unit {
         let _ = lbl
@@ -635,7 +656,7 @@ fn sidebar_account_row(
       // Colored provider icon
       let _ = row.box(fn(ic : view::View) -> Unit {
         let _ = ic.fixed(18.0, 18.0).shrink(view::Live::Is(0.0)).center()
-        provider_color_icon_by(ic, fn() { acct_sig.get().provider }, size=15.0)
+        provider_color_icon_by(ic, fn() { acct_sig.get().provider }, size=15.0, hover=fn() { row.pointed() })
       })
 
       // Short label + email address

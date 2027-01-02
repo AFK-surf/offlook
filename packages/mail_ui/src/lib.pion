@@ -5,6 +5,7 @@
 
 import "comma_tokens"
 import "comma_ui"
+import "desktop_tokens"
 import "mail_core"
 import "signals"
 import "ui"
@@ -17,7 +18,7 @@ pub fn MailAppView(
   state : MailUiState,
   body_slot? : MessageBodySlot,
 ) -> Unit {
-  // Synchronize Offlook `ThemeMode` with `comma_ui::set_dark`
+  // Synchronize Offlook `ThemeMode` with `comma_ui::set_dark` and provide `invar-ui` dynamic icon motion context
   root.reacts(
     fn() { state.theme_mode.get() },
     fn(mode : ThemeMode) -> Unit {
@@ -29,6 +30,17 @@ pub fn MailAppView(
     },
     at_start=true,
   )
+  desktop_tokens::provide_suite(
+    root,
+    fn() {
+      desktop_tokens::SuitePreset::{
+        ..desktop_tokens::SuitePreset::default(),
+        icons: desktop_tokens::IconStyle::Invar,
+        dark: state.is_dark(),
+      }
+    },
+  )
+  desktop_tokens::provide_icon_motion(root)
 
   let layer = comma_ui::Layer::new()
   comma_ui::set_close_label(fn(l : String) { "关闭 " + l })

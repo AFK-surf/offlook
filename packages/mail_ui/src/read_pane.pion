@@ -275,13 +275,13 @@ fn read_top_bar(
       },
       fn(slot : view::View, tight : Bool) -> Unit {
         let _ = comma_ui::toolbar_group_node(slot, height=32.0, pad=2.0, gap=2.0, fn(grp : view::View) -> Unit {
-          let reply_btn = comma_ui::button_node(
+          let reply_btn = iv_button_node(
             grp,
             fn() { if !tight && has_collapsed_draft() { "继续回复" } else { "回复" } },
             fn() { state.open_reply(reply_all=false) },
+            invar_icons::reply(),
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
-            leading=iv_comma_icon(invar_icons::reply()),
             icon_only=tight,
             height=26.0,
             icon_side=14.0,
@@ -310,13 +310,13 @@ fn read_top_bar(
             rest_ink=fn() { comma_ui::colors().text_primary },
             hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
           )
-          let fwd_btn = comma_ui::button_node(
+          let fwd_btn = iv_button_node(
             grp,
             fn() { "转发" },
             fn() { state.open_forward() },
+            invar_icons::forward(),
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
-            leading=iv_comma_icon(invar_icons::forward()),
             icon_only=tight,
             height=26.0,
             icon_side=14.0,
@@ -373,27 +373,30 @@ fn read_top_bar(
         radius=comma_ui::toolbar_item_radius,
         disabled=fn() { !has_sel() },
         ground=fn() { 0L },
-        fn(b : view::View, _btn : headless::Button) -> Unit {
+        fn(b : view::View, btn : headless::Button) -> Unit {
           let _ = b.ground(view::Live::By(fn() {
             if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
           }))
-          b.switch_by(sel_is_starred, fn(slot : view::View, on : Bool) -> Unit {
-            let _ = iv_icon_node(
-              slot,
-              if on { invar_icons::star_filled() } else { invar_icons::star() },
-              15.0,
-              fn() {
-                let c = comma_ui::colors()
-                if !has_sel() {
-                  c.fg_disabled
-                } else if on {
-                  starred_amber_ink()
-                } else {
-                  c.fg_tertiary
-                }
-              },
-            )
-          })
+          let _ = iv_icon_node(
+            b,
+            invar_icons::star(),
+            15.0,
+            fn() {
+              let c = comma_ui::colors()
+              if !has_sel() {
+                c.fg_disabled
+              } else if sel_is_starred() {
+                starred_amber_ink()
+              } else if b.pointed() {
+                c.text_primary
+              } else {
+                c.fg_tertiary
+              }
+            },
+            hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
+            press=fn() { has_sel() && btn.pressed() },
+            active=sel_is_starred,
+          )
         },
       )
       comma_ui::tooltip_node(
@@ -405,13 +408,13 @@ fn read_top_bar(
       )
 
       // Archive / Unarchive (E)
-      let arch_btn = comma_ui::button_node(
+      let arch_btn = iv_button_node(
         grp,
         fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
         fn() { state.archive_selected() },
+        invar_icons::archive(),
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=iv_comma_icon(invar_icons::archive()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -428,13 +431,13 @@ fn read_top_bar(
       )
 
       // Spam / Not Spam (!)
-      let spam_btn = comma_ui::button_node(
+      let spam_btn = iv_button_node(
         grp,
         fn() { if sel_is_spam() { "非垃圾邮件" } else { "标为垃圾邮件" } },
         fn() { state.spam_selected() },
+        invar_icons::alert_triangle(),
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=iv_comma_icon(invar_icons::alert_triangle()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -459,7 +462,7 @@ fn read_top_bar(
         height=26.0,
         radius=comma_ui::toolbar_item_radius,
         disabled=fn() { !has_sel() },
-        fn(b : view::View, _btn : headless::Button) -> Unit {
+        fn(b : view::View, btn : headless::Button) -> Unit {
           let _ = b.ground(view::Live::By(fn() {
             if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
           }))
@@ -470,8 +473,10 @@ fn read_top_bar(
               15.0,
               fn() {
                 let c = comma_ui::colors()
-                if !has_sel() { c.fg_disabled } else { c.fg_tertiary }
+                if !has_sel() { c.fg_disabled } else if b.pointed() { c.text_primary } else { c.fg_tertiary }
               },
+              hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
+              press=fn() { has_sel() && btn.pressed() },
             )
           })
         },
@@ -485,13 +490,13 @@ fn read_top_bar(
       )
 
       // Move to Trash (#)
-      let trash_btn = comma_ui::button_node(
+      let trash_btn = iv_button_node(
         grp,
         fn() { "移至回收站" },
         fn() { state.trash_selected() },
+        invar_icons::trash(),
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=iv_comma_icon(invar_icons::trash()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -1269,7 +1274,13 @@ fn message_attachments_section(
             let _ = comma_ui::attachment_pill_node(
               btn,
               icon=fn(icon_slot : view::View) -> Unit {
-                file_type_icon_node(icon_slot, a.filename, a.content_type, size=28.0)
+                file_type_icon_node(
+                  icon_slot,
+                  a.filename,
+                  a.content_type,
+                  size=28.0,
+                  hover=fn() { btn.pointed() || btn.focus_shown() },
+                )
               },
               icon_ground=fn() { 0L },
               icon_side=32.0,
@@ -1430,7 +1441,9 @@ fn expanded_message(
                 fn() { state.toggle_quote(mid) },
                 hierarchy=comma_ui::Hierarchy::SecondaryGray,
                 size=comma_ui::Size::Xs,
-                trailing=iv_comma_icon(invar_icons::chevron_down()),
+                adornment=fn(v : view::View) -> Unit {
+                  let _ = iv_unfold_icon_node(v, is_open, 14.0, fn() { comma_ui::colors().text_secondary })
+                },
                 height=28.0,
                 icon_side=14.0,
                 words=comma_tokens::type_mini,
@@ -1544,6 +1557,7 @@ fn remote_image_banner(
       invar_icons::shield_check(),
       16.0,
       fn() { comma_ui::colors().fg_tertiary },
+      hover=fn() { bar.pointed() },
     )
 
     let _ = bar.box(fn(msg_slot : view::View) -> Unit {
@@ -1829,7 +1843,7 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
                   .Declined => "已婉拒"
                   .NeedsAction => ""
                 }
-                let _ = iv_icon_node(row, invar_icons::check(), 15.0, fn() { comma_ui::colors().fg_success_primary })
+                let _ = iv_icon_node(row, invar_icons::check(), 15.0, fn() { comma_ui::colors().fg_success_primary }, hover=fn() { row.pointed() })
                 let _ = comma_ui::text_node(
                   row,
                   fn() { text },
@@ -2026,13 +2040,13 @@ fn pinned_quick_reply_bar(
         .height(view::Live::Is(Some(28.0)))
         .gap(view::Live::Is(8.0))
 
-        let expand_btn = comma_ui::button_node(
+        let expand_btn = iv_button_node(
           bar,
           fn() { "展开写信" },
           fn() { state.expand_reply_to_compose() },
+          invar_icons::expand(),
           hierarchy=comma_ui::Hierarchy::TertiaryGray,
           size=comma_ui::Size::Xs,
-          leading=iv_comma_icon(invar_icons::expand()),
           height=26.0,
           icon_side=13.0,
           words=comma_tokens::type_micro,
@@ -2091,6 +2105,8 @@ fn pinned_quick_reply_bar(
                 let c = comma_ui::colors()
                 if can_send() { c.ai_input_panel_icon_fg } else { c.ai_input_panel_icon_disabled }
               },
+              hover=fn() { can_send() && (btn.pointed() || btn.focus_shown()) },
+              press=fn() { can_send() && _b.pressed() },
             )
             comma_ui::ring_node(btn, ink=comma_ui::focus_ink_brand())
           },
