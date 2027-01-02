@@ -14,6 +14,7 @@ pub enum WorkerReq {
   RemoveAccount(String)
   Tick(Int64)
   PeriodicSync(Int64)
+  Downloaded(SyncPage)
   NoticeOpened(String)
   FetchCid(String, String, String)
   FetchRemoteImg(String, String)
@@ -23,6 +24,7 @@ pub enum WorkerReq {
 ///| Send-clean responses from background worker thread -> render thread.
 pub enum WorkerResp {
   Event(String)
+  Downloaded(SyncPage)
   AddConnecting(Int, String)
   AddConnected(Int, String)
   AddFailed(Int, String)
@@ -410,45 +412,9 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
   }
 }
 
-fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
-  let drafts:Array[json::JsonValue]=[]
-  for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
-  let accts : Array[json::JsonValue] = []
-  for a in s.accounts {
-    accts.push(
-      json::JsonValue::JObj([
-        json::field("id", json::JsonValue::JStr(a.id)),
-        json::field("display_name", json::JsonValue::JStr(a.display_name)),
-        json::field("local_label", json::JsonValue::JStr(a.local_label)),
-        json::field("email", json::JsonValue::JStr(a.email)),
-        json::field("provider", json::JsonValue::JStr(provider_str(a.provider))),
-        json::field("status", enc_sync_status(a.status)),
-        json::field("muted", json::JsonValue::JBool(a.muted)),
-      ]),
-    )
-  }
-  let threads : Array[json::JsonValue] = []
-  for th in s.threads {
-    threads.push(
-      json::JsonValue::JObj([
-        json::field("thread_id", json::JsonValue::JStr(th.thread_id)),
-        json::field("account_id", json::JsonValue::JStr(th.account_id)),
-        json::field("folder", json::JsonValue::JStr(folder_str(th.folder))),
-        json::field("subject", json::JsonValue::JStr(th.subject)),
-        json::field("snippet", json::JsonValue::JStr(th.snippet)),
-        json::field("participants", enc_addrs(th.participants)),
-        json::field("message_ids", enc_strs(th.message_ids)),
-        json::field("message_count", json::JsonValue::JInt(th.message_count.to_int64())),
-        json::field("unread_count", json::JsonValue::JInt(th.unread_count.to_int64())),
-        json::field("has_attachment", json::JsonValue::JBool(th.has_attachment)),
-        json::field("has_invite", json::JsonValue::JBool(th.has_invite)),
-        json::field("starred", json::JsonValue::JBool(th.starred)),
-        json::field("latest_at_ms", json::JsonValue::JInt(th.latest_at_ms)),
-      ]),
-    )
-  }
+fn enc_messages(messages : Array[mail_core::Message]) -> json::JsonValue {
   let msgs : Array[json::JsonValue] = []
-  for m in s.active_messages {
+  for m in messages {
     let atts : Array[json::JsonValue] = []
     for att in m.attachments {
       atts.push(
@@ -499,99 +465,10 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
       ]),
     )
   }
-  let unread_arr : Array[json::JsonValue] = []
-  for pair in s.unread_by_folder {
-    unread_arr.push(
-      json::JsonValue::JObj([
-        json::field("f", json::JsonValue::JStr(folder_str(pair.0))),
-        json::field("n", json::JsonValue::JInt(pair.1.to_int64())),
-      ]),
-    )
-  }
-  let unread_acct_arr : Array[json::JsonValue] = []
-  for pair in s.unread_by_account {
-    unread_acct_arr.push(
-      json::JsonValue::JObj([
-        json::field("id", json::JsonValue::JStr(pair.0)),
-        json::field("n", json::JsonValue::JInt(pair.1.to_int64())),
-      ]),
-    )
-  }
-  let undo_id_v = match s.pending_undo_id {
-    Some(n) => json::JsonValue::JInt(n)
-    None => json::JsonValue::JNull
-  }
-  json::JsonValue::JObj([
-    json::field("drafts",.JArr(drafts)),
-    json::field("accounts", json::JsonValue::JArr(accts)),
-    json::field("active_account_id", enc_opt_str(s.active_account_id)),
-    json::field("active_folder", json::JsonValue::JStr(folder_str(s.active_folder))),
-    json::field("search_text", json::JsonValue::JStr(s.search_text)),
-    json::field("threads", json::JsonValue::JArr(threads)),
-    json::field("selected_thread_id", enc_opt_str(s.selected_thread_id)),
-    json::field("active_messages", json::JsonValue::JArr(msgs)),
-    json::field("pending_undo_id", undo_id_v),
-    json::field("pending_undo_label", enc_opt_str(s.pending_undo_label)),
-    json::field("unread_by_folder", json::JsonValue::JArr(unread_arr)),
-    json::field("unread_by_account", json::JsonValue::JArr(unread_acct_arr)),
-    json::field("snapshot_watermark_ms", json::JsonValue::JInt(s.snapshot_watermark_ms)),
-  ])
+  json::JsonValue::JArr(msgs)
 }
 
-fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
-  let accounts : Array[mail_core::Account] = []
-  match json::obj_get(v, "accounts") {
-    Some(x) =>
-    match json::as_arr(x) {
-      Some(xs) => {
-        for item in xs {
-          let st = match json::obj_get(item, "status") {
-            Some(sv) => dec_sync_status(sv)
-            None => .Idle
-          }
-          accounts.push(mail_core::Account::{
-            id: j_str(item, "id"),
-            display_name: j_str(item, "display_name"),
-            local_label: j_str(item, "local_label"),
-            email: j_str(item, "email"),
-            provider: str_provider(j_str(item, "provider")),
-            cursor: None,
-            status: st,
-            muted: j_bool(item, "muted"),
-          })
-        }
-      }
-      None => ()
-    }
-    None => ()
-  }
-  let threads : Array[mail_core::ThreadSummary] = []
-  match json::obj_get(v, "threads") {
-    Some(x) =>
-    match json::as_arr(x) {
-      Some(xs) => {
-        for item in xs {
-          threads.push(mail_core::ThreadSummary::{
-            thread_id: j_str(item, "thread_id"),
-            account_id: j_str(item, "account_id"),
-            folder: str_folder(j_str(item, "folder")),
-            subject: j_str(item, "subject"),
-            snippet: j_str(item, "snippet"),
-            participants: dec_addrs(item, "participants"),
-            message_ids: j_strs(item, "message_ids"),
-            message_count: j_i64(item, "message_count").to_int(),
-            unread_count: j_i64(item, "unread_count").to_int(),
-            has_attachment: j_bool(item, "has_attachment"),
-            has_invite: j_bool(item, "has_invite"),
-            starred: j_bool(item, "starred"),
-            latest_at_ms: j_i64(item, "latest_at_ms"),
-          })
-        }
-      }
-      None => ()
-    }
-    None => ()
-  }
+fn dec_messages(v : json::JsonValue) -> Array[mail_core::Message] {
   let active_messages : Array[mail_core::Message] = []
   match json::obj_get(v, "active_messages") {
     Some(x) =>
@@ -671,6 +548,140 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     }
     None => ()
   }
+  active_messages
+}
+
+fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
+  let drafts:Array[json::JsonValue]=[]
+  for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
+  let accts : Array[json::JsonValue] = []
+  for a in s.accounts {
+    accts.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(a.id)),
+        json::field("display_name", json::JsonValue::JStr(a.display_name)),
+        json::field("local_label", json::JsonValue::JStr(a.local_label)),
+        json::field("email", json::JsonValue::JStr(a.email)),
+        json::field("provider", json::JsonValue::JStr(provider_str(a.provider))),
+        json::field("status", enc_sync_status(a.status)),
+        json::field("muted", json::JsonValue::JBool(a.muted)),
+      ]),
+    )
+  }
+  let threads : Array[json::JsonValue] = []
+  for th in s.threads {
+    threads.push(
+      json::JsonValue::JObj([
+        json::field("thread_id", json::JsonValue::JStr(th.thread_id)),
+        json::field("account_id", json::JsonValue::JStr(th.account_id)),
+        json::field("folder", json::JsonValue::JStr(folder_str(th.folder))),
+        json::field("subject", json::JsonValue::JStr(th.subject)),
+        json::field("snippet", json::JsonValue::JStr(th.snippet)),
+        json::field("participants", enc_addrs(th.participants)),
+        json::field("message_ids", enc_strs(th.message_ids)),
+        json::field("message_count", json::JsonValue::JInt(th.message_count.to_int64())),
+        json::field("unread_count", json::JsonValue::JInt(th.unread_count.to_int64())),
+        json::field("has_attachment", json::JsonValue::JBool(th.has_attachment)),
+        json::field("has_invite", json::JsonValue::JBool(th.has_invite)),
+        json::field("starred", json::JsonValue::JBool(th.starred)),
+        json::field("latest_at_ms", json::JsonValue::JInt(th.latest_at_ms)),
+      ]),
+    )
+  }
+  let unread_arr : Array[json::JsonValue] = []
+  for pair in s.unread_by_folder {
+    unread_arr.push(
+      json::JsonValue::JObj([
+        json::field("f", json::JsonValue::JStr(folder_str(pair.0))),
+        json::field("n", json::JsonValue::JInt(pair.1.to_int64())),
+      ]),
+    )
+  }
+  let unread_acct_arr : Array[json::JsonValue] = []
+  for pair in s.unread_by_account {
+    unread_acct_arr.push(
+      json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(pair.0)),
+        json::field("n", json::JsonValue::JInt(pair.1.to_int64())),
+      ]),
+    )
+  }
+  let undo_id_v = match s.pending_undo_id {
+    Some(n) => json::JsonValue::JInt(n)
+    None => json::JsonValue::JNull
+  }
+  json::JsonValue::JObj([
+    json::field("drafts",.JArr(drafts)),
+    json::field("accounts", json::JsonValue::JArr(accts)),
+    json::field("active_account_id", enc_opt_str(s.active_account_id)),
+    json::field("active_folder", json::JsonValue::JStr(folder_str(s.active_folder))),
+    json::field("search_text", json::JsonValue::JStr(s.search_text)),
+    json::field("threads", json::JsonValue::JArr(threads)),
+    json::field("selected_thread_id", enc_opt_str(s.selected_thread_id)),
+    json::field("active_messages", enc_messages(s.active_messages)),
+    json::field("pending_undo_id", undo_id_v),
+    json::field("pending_undo_label", enc_opt_str(s.pending_undo_label)),
+    json::field("unread_by_folder", json::JsonValue::JArr(unread_arr)),
+    json::field("unread_by_account", json::JsonValue::JArr(unread_acct_arr)),
+    json::field("snapshot_watermark_ms", json::JsonValue::JInt(s.snapshot_watermark_ms)),
+  ])
+}
+
+fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
+  let accounts : Array[mail_core::Account] = []
+  match json::obj_get(v, "accounts") {
+    Some(x) =>
+    match json::as_arr(x) {
+      Some(xs) => {
+        for item in xs {
+          let st = match json::obj_get(item, "status") {
+            Some(sv) => dec_sync_status(sv)
+            None => .Idle
+          }
+          accounts.push(mail_core::Account::{
+            id: j_str(item, "id"),
+            display_name: j_str(item, "display_name"),
+            local_label: j_str(item, "local_label"),
+            email: j_str(item, "email"),
+            provider: str_provider(j_str(item, "provider")),
+            cursor: None,
+            status: st,
+            muted: j_bool(item, "muted"),
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let threads : Array[mail_core::ThreadSummary] = []
+  match json::obj_get(v, "threads") {
+    Some(x) =>
+    match json::as_arr(x) {
+      Some(xs) => {
+        for item in xs {
+          threads.push(mail_core::ThreadSummary::{
+            thread_id: j_str(item, "thread_id"),
+            account_id: j_str(item, "account_id"),
+            folder: str_folder(j_str(item, "folder")),
+            subject: j_str(item, "subject"),
+            snippet: j_str(item, "snippet"),
+            participants: dec_addrs(item, "participants"),
+            message_ids: j_strs(item, "message_ids"),
+            message_count: j_i64(item, "message_count").to_int(),
+            unread_count: j_i64(item, "unread_count").to_int(),
+            has_attachment: j_bool(item, "has_attachment"),
+            has_invite: j_bool(item, "has_invite"),
+            starred: j_bool(item, "starred"),
+            latest_at_ms: j_i64(item, "latest_at_ms"),
+          })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let active_messages = dec_messages(v)
   let unread_by_folder : Array[(mail_core::FolderKind, Int)] = []
   match json::obj_get(v, "unread_by_folder") {
     Some(x) =>

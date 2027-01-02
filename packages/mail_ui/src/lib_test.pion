@@ -1303,6 +1303,7 @@ test "OAuth sync failure exposes custom Client ID retry and IMAP fallback cleanl
     _ => panic("expected retry with custom Client ID to enter OAuthWaiting(Google)")
   }
 
+  state.oauth_show_custom.set(true)
   state.set_add_account_step(.Failed("仍然无法连接"))
   step_frames(t)
   t.tap_text("改用应用专用密码 (IMAP)")

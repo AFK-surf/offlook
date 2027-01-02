@@ -1027,7 +1027,7 @@ fn add_failed_step(parent : view::View, state : MailUiState, err : String) -> Un
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
     let _ = comma_ui::text_node(col, fn() { err }, role=comma_tokens::type_small, ink=fn() { comma_ui::colors().text_error_primary })
-    if is_oauth {
+    if is_oauth && (state.oauth_show_custom.untracked() || err.contains("Client ID")) {
       let _ = col.box(fn(g : view::View) -> Unit {
         let _ = g.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
         let _ = comma_ui::text_node(g, fn() { "自定义 OAuth Client ID" }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_secondary })

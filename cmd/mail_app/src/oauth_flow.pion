@@ -98,9 +98,28 @@ pub fn OAuthFlow::start(
     }
   }
   let auth_url = cfg.authorization_url(pkce)
-  let _ = bl.open(auth_url)
+  if !bl.open(auth_url) {
+    bl.end()
+    return Err("无法打开系统浏览器，请检查默认浏览器设置后重试。")
+  }
   self.active = Some(ActiveBrowserLogin::{ bl, kind, pkce, client_id, attempt_seq })
   Ok(())
+}
+
+fn oauth_callback_error(kind : mail_ui::AddAccountKind, err : mail_proto::ProtoError) -> String {
+  let provider = match kind {
+    .Microsoft => "Microsoft"
+    .Google => "Google"
+    .Imap => "IMAP"
+  }
+  match err {
+    .Auth(msg) if msg.starts_with("OAuth authorization failed: server_error") ||
+      msg.starts_with("OAuth authorization failed: temporarily_unavailable") =>
+      provider + " 暂时未能完成授权。请稍后重试，在浏览器中重新选择账号。"
+    .Auth(msg) if msg.starts_with("OAuth authorization failed: access_denied") =>
+      provider + " 未授予访问权限。请重试并确认所需权限，或联系账号管理员。"
+    _ => "授权回调校验失败：" + err.to_string()
+  }
 }
 
 ///| Polls the active `BrowserLogin::back()` callback; validates `state` in constant time on return.
@@ -131,7 +150,7 @@ pub fn OAuthFlow::poll(self : OAuthFlow) -> Result[Option[OAuthCodeReady], (Int,
             },
           ),
         )
-        Err(e) => Err((act.attempt_seq, "授权回调校验失败：" + e.to_string()))
+        Err(e) => Err((act.attempt_seq, oauth_callback_error(act.kind, e)))
       }
     }
   }

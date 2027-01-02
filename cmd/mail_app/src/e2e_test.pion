@@ -10,6 +10,8 @@ import "mail_core"
 import "mail_proto"
 import "mail_ui"
 import "strs"
+import "signals"
+import "ui"
 
 fn e2e_hex(b : Bytes) -> String {
   let digits = "0123456789abcdef"
@@ -777,6 +779,19 @@ test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS R
   }
 }
 
+test "Microsoft server_error offers a retry without implying a local credential error" {
+  let err = mail_proto::parse_authorization_response(
+    "http://127.0.0.1:55555/callback?error=server_error&state=test-state", "test-state",
+  )
+  match err {
+    Err(e) => {
+      let msg = oauth_callback_error(.Microsoft, e)
+      assert(msg.contains("Microsoft") && msg.contains("重试") && !msg.contains("Client ID"))
+    }
+    Ok(_) => panic("accepted failed consent")
+  }
+}
+
 test "oauth client_id resolution and wire command/event round-trip" {
   let google = resolve_oauth_client_id(.Google, "", fn(_) { "" })
   if GOOGLE_DESKTOP_ID == "" {
@@ -879,16 +894,17 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
         } else if method == "GET" && path == "/oauth2/v2/userinfo" {
           e2e_http_reply(w, fd, 200, "{\"email\":\"lin@example.com\",\"name\":\"Lin Chen\"}")
         } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages?") {
-          if path.contains("pageToken=p2") {
-            e2e_http_reply(w, fd, 200, "{\"messages\":[" + r2_id_list(51, 60) + "],\"historyId\":\"100\"}")
+          let (lo, hi, next) = if path.contains("pageToken=p4") {
+            (46, 60, "")
+          } else if path.contains("pageToken=p3") {
+            (26, 45, "p4")
+          } else if path.contains("pageToken=p2") {
+            (6, 25, "p3")
           } else {
-            e2e_http_reply(
-              w,
-              fd,
-              200,
-              "{\"messages\":[" + r2_id_list(1, 50) + "],\"nextPageToken\":\"p2\",\"historyId\":\"100\"}",
-            )
+            (1, 5, "p2")
           }
+          let token = if next == "" { "" } else { ",\"nextPageToken\":\"" + next + "\"" }
+          e2e_http_reply(w, fd, 200, "{\"messages\":[" + r2_id_list(lo, hi) + "],\"historyId\":\"100\"" + token + "}")
         } else if method == "GET" && path.starts_with("/gmail/v1/users/me/history?") {
           if history_phase.load() == 0 {
             e2e_http_reply(w, fd, 200, "{\"historyId\":\"100\",\"history\":[]}")
@@ -947,7 +963,8 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
       let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
       let http_base = "http://127.0.0.1:" + http_port.to_string()
 
-      // ---- A. Paginated initial sync (60 msgs across 2 pages): 0 notifications, full backfill ----
+      let jobs : Array[SyncDownload] = []
+      backend.download = Some(fn(job) { jobs.push(job); true })
       let acc = backend.bind_oauth_account(
         .Gmail,
         "test-client-id",
@@ -960,6 +977,64 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
         profile_base_override=http_base,
         api_base_override=http_base,
       )?
+      if jobs.length() != 1 || !backend.snapshot(1301L).threads.is_empty() {
+        return Err("binding waited for network sync")
+      }
+      backend.sync_all(None, 1302L, emit)
+      if jobs.length() != 1 { return Err("overlapping download for the same account") }
+      let first_page = jobs[0].fetch(tls)
+      let _ = backend.finish_download(first_page, 1303L, emit)?
+      if jobs.length() != 2 || backend.snapshot(1304L).threads.length() != 5 {
+        return Err("first page unavailable while sync is in progress")
+      }
+      let _ = backend.finish_download(first_page, 1305L, emit)?
+      if jobs.length() != 2 { return Err("duplicate result was accepted") }
+      let first_snap = backend.snapshot(1306L)
+      let clicked = first_snap.threads[1]
+      let commands : Array[String] = []
+      let state = mail_ui::MailUiState::new(
+        snapshot=signals::signal(first_snap),
+        on_command=fn(cmd) { commands.push(encode_command(cmd)) },
+      )
+      let t = ui::Tester::tree(
+        fn(root) { mail_ui::MailAppView(root, state) },
+        w=1280.0, h=800.0, platform=3, theme=mail_ui::comma_theme,
+      )
+      t.frame()
+      t.frame()
+      t.tap_text(clicked.subject)
+      t.frame()
+      for raw in commands {
+        match decode_command(raw) {
+          Some(cmd) => backend.handle_command(cmd, 1307L, fn(ev) {
+            match decode_event(encode_event(ev)) {
+              Some(item) => state.apply_event(item)
+              None => panic("invalid event")
+            }
+          })
+          None => panic("invalid command")
+        }
+      }
+      t.frame()
+      t.frame()
+      let selected = state.snapshot.untracked()
+      t.dispose()
+      if selected.selected_thread_id != Some(clicked.thread_id) || selected.active_messages.is_empty() {
+        return Err("clicking the subject did not open its message during sync")
+      }
+      let visible = backend.snapshot(1308L)
+      if visible.active_messages.is_empty() || !visible.active_messages[0].body_text.contains("historic unread mail") {
+        return Err("local selection blocked by pending second page")
+      }
+      let mut job_idx = 1
+      while job_idx < jobs.length() && job_idx < 5 {
+        let _ = backend.finish_download(jobs[job_idx].fetch(tls), 1350L, emit)?
+        job_idx = job_idx + 1
+      }
+      if jobs.length() != 4 || backend.snapshot(1360L).active_messages.is_empty() {
+        return Err("loading more pages lost selection")
+      }
+      backend.download = None
       let n_local = backend.snapshot(1400L).threads.length()
       if n_local != 60 {
         return Err("A: expected 60 threads from paginated initial sync, got " + n_local.to_string())

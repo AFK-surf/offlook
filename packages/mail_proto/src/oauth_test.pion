@@ -98,6 +98,7 @@ test "pkce_from_entropy matches RFC 7636 Appendix B S256 vector and presets buil
     m_url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"),
     "microsoft auth endpoint",
   )
+  expect_test(m_url.contains("prompt=select_account"), "Microsoft opens account chooser")
   expect_test(m_url.contains("Mail.ReadWrite"), "microsoft Mail.ReadWrite scope")
   expect_test(m_url.contains("offline_access"), "microsoft offline_access scope")
 }

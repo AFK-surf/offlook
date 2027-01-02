@@ -221,6 +221,18 @@ pub fn main(world : World) -> Int {
         return
       }
     }
+    backend.download = Some(fn(job : SyncDownload) -> Bool {
+      let out = ctx
+      let net_world = bg_world
+      let fetch = fn() -> Unit {
+        let page = job.fetch(mail_proto::TlsOptions::from_world(net_world))
+        out.emit(.Downloaded(page))
+      }
+      match thread::start(move fetch) {
+        Ok(t) => { t.detach(); true }
+        Err(_) => false
+      }
+    })
     // Local-first startup: emit initial SQLite snapshot immediately before any network sync (P1-7).
     let init_now = clock_now_ms(bg_world)
     backend.poll_external(init_now,fn(ev){ctx.emit(.Event(encode_event(ev)))})
@@ -270,7 +282,7 @@ pub fn main(world : World) -> Int {
           if cancelled_add_seqs.contains(seq) {
             return
           }
-          reply(.AddConnecting(seq, kind_str))
+          reply(.AddConnecting(seq, if kind_str == "google" { "Google" } else { "Microsoft" }))
           let prov = wire_to_provider(kind_str)
           match backend.bind_oauth_account(prov, client_id, redirect_uri, code, verifier, now_ms, emit_ev) {
             Ok(acc) => reply(.AddConnected(seq, acc.email))
@@ -284,6 +296,7 @@ pub fn main(world : World) -> Int {
           }
         }
         .Tick(t_ms) => backend.tick(t_ms, emit_ev)
+        .Downloaded(page) => { let _ = backend.finish_download(page, now_ms, emit_ev) }
         .PeriodicSync(t_ms) => {
           backend.sync_all(None, t_ms, emit_ev)
           reply(.SyncDone)
@@ -447,6 +460,7 @@ pub fn main(world : World) -> Int {
     let marked_ready = signals::ref_new(false)
     worker.bind_in(root, fn(resp : WorkerResp) -> Unit {
       match resp {
+        .Downloaded(page) => { let _ = worker.send(.Downloaded(page)) }
         .Event(raw) =>
         match decode_event(raw) {
           Some(ev) => {
