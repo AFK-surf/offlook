@@ -18,7 +18,8 @@ import "thread"
 import "ui"
 import "view"
 
-let max_ram_media_entries : Int = 64
+let max_ram_media_entries : Int = 256
+let max_concurrent_rimg_fetches : Int = 6
 let boot_snapshot_file : String = "boot_snapshot.json"
 let ui_prefs_file : String = "ui_prefs.json"
 
@@ -410,12 +411,27 @@ pub fn main(world : World) -> Int {
         .FetchCid(aid, mid, cid) =>
         match backend.load_inline_cid(aid, mid, cid, now_ms) {
           Some((ct, bytes)) => reply(.CidReady(aid, mid, cid, ct, bytes.to_imm()))
-          None => ()
+          None => reply(.CidFailed(aid, mid, cid))
         }
-        .FetchRemoteImg(token, img_url) =>
-        match fetch_remote_image(img_url, tls) {
-          Ok((ct, bytes)) => reply(.RemoteImgReady(token, ct, bytes.to_imm()))
-          Err(_) => reply(.RemoteImgFailed(token))
+        .FetchRemoteImg(token, img_url) => {
+          let out = ctx
+          let net_world = bg_world
+          let tok = token
+          let u = img_url
+          let fetch = fn() -> Unit {
+            match fetch_remote_image(u, mail_proto::TlsOptions::from_world(net_world)) {
+              Ok((ct, bytes)) => out.emit(.RemoteImgReady(tok, ct, bytes.to_imm()))
+              Err(_) => out.emit(.RemoteImgFailed(tok))
+            }
+          }
+          match thread::start(move fetch) {
+            Ok(t) => t.detach()
+            Err(_) =>
+            match fetch_remote_image(img_url, tls) {
+              Ok((ct, bytes)) => reply(.RemoteImgReady(token, ct, bytes.to_imm()))
+              Err(_) => reply(.RemoteImgFailed(token))
+            }
+          }
         }
         .SaveAttachment(aid, mid, att_id, fname) => {
           match backend.save_attachment(aid, mid, att_id, fname, bg_downloads_dir, now_ms, emit_ev) {
@@ -447,11 +463,96 @@ pub fn main(world : World) -> Int {
     let oauth_flow = OAuthFlow::new()
     let cid_ram : Map[String, (String, Bytes)] = Map::new()
     let cid_order : Array[String] = []
+    let cid_waiters : Map[String, Array[ui::SiteReply]] = Map::new()
+    let cid_inflight : Array[String] = []
     let rimg_ram : Map[String, (String, Bytes)] = Map::new()
     let rimg_order : Array[String] = []
     let rimg_urls : Map[String, String] = Map::new()
+    let rimg_waiters : Map[String, Array[ui::SiteReply]] = Map::new()
     let rimg_inflight : Array[String] = []
-    let media_rev = signals::signal(0)
+    let rimg_queue : Array[(String, String)] = []
+    let rimg_failed : Array[String] = []
+
+    let add_site_waiter = fn(waiters : Map[String, Array[ui::SiteReply]], key : String, reply : ui::SiteReply) -> Unit {
+      match waiters.get(key) {
+        Some(list) => {
+          let live : Array[ui::SiteReply] = []
+          for r in list {
+            if !r.gone() {
+              live.push(r)
+            }
+          }
+          live.push(reply)
+          waiters.set(key, live)
+        }
+        None => waiters.set(key, [reply])
+      }
+    }
+
+    let drain_site_waiters = fn(waiters : Map[String, Array[ui::SiteReply]], key : String, resp : SiteResponse) -> Unit {
+      match waiters.get(key) {
+        Some(list) => {
+          waiters.remove(key)
+          for r in list {
+            complete_site_reply(r, resp)
+          }
+        }
+        None => ()
+      }
+    }
+
+    let record_rimg_failed = fn(tok : String) -> Unit {
+      if !rimg_failed.contains(tok) {
+        if rimg_failed.length() >= max_ram_media_entries {
+          let kept : Array[String] = []
+          let mut i = 1
+          while i < rimg_failed.length() {
+            kept.push(rimg_failed[i])
+            i = i + 1
+          }
+          rimg_failed.clear()
+          for k in kept {
+            rimg_failed.push(k)
+          }
+        }
+        rimg_failed.push(tok)
+      }
+    }
+
+    let pump_rimg_queue = fn() -> Unit {
+      while rimg_inflight.length() < max_concurrent_rimg_fetches && !rimg_queue.is_empty() {
+        let (tok, u) = rimg_queue[0]
+        let rest : Array[(String, String)] = []
+        let mut i = 1
+        while i < rimg_queue.length() {
+          rest.push(rimg_queue[i])
+          i = i + 1
+        }
+        rimg_queue.clear()
+        for item in rest {
+          rimg_queue.push(item)
+        }
+        let mut has_live_waiter = false
+        match rimg_waiters.get(tok) {
+          Some(list) => {
+            for r in list {
+              if !r.gone() {
+                has_live_waiter = true
+                break
+              }
+            }
+            if !has_live_waiter {
+              rimg_waiters.remove(tok)
+            }
+          }
+          None => ()
+        }
+        if has_live_waiter && !rimg_inflight.contains(tok) {
+          rimg_inflight.push(tok)
+          let _ = worker.send(.FetchRemoteImg(tok, u))
+        }
+      }
+    }
     let active_add_seq : signals::Ref[Int] = ui::ref_new(0)
     let state_ref : signals::Ref[Option[mail_ui::MailUiState]] = ui::ref_new(None)
 
@@ -537,6 +638,11 @@ pub fn main(world : World) -> Int {
       },
       at_start=false,
     )
+    root.reacts(
+      fn() { state.snapshot.get().selected_thread_id },
+      fn(_tid : Option[String]) -> Unit { rimg_failed.clear() },
+      at_start=false,
+    )
     state.seq_fenced.v = true
     if !has_boot_cache {
       state.boot_loading.set(true)
@@ -607,18 +713,45 @@ pub fn main(world : World) -> Int {
         .AddFailed(seq, err) => state.set_add_account_step(.Failed(err), attempt_seq=seq)
         .CidReady(aid, mid, cid, ct, imm_bytes) => {
           let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
-          let _ = bounded_cache_put(cid_ram, cid_order, key, (ct, imm_bytes.to_bytes()))
-          media_rev.set(media_rev.untracked() + 1)
+          remove_str_item(cid_inflight, key)
+          let bytes = imm_bytes.to_bytes()
+          let resp = validate_image_response(ct, bytes)
+          if resp.status == 200 {
+            let _ = bounded_cache_put(cid_ram, cid_order, key, (resp.content_type, bytes))
+          }
+          drain_site_waiters(cid_waiters, key, resp)
+        }
+        .CidFailed(aid, mid, cid) => {
+          let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
+          remove_str_item(cid_inflight, key)
+          drain_site_waiters(
+            cid_waiters,
+            key,
+            SiteResponse::{ status: 404, content_type: "text/plain; charset=utf-8", body: "inline attachment not found".to_bytes() },
+          )
         }
         .RemoteImgReady(token, ct, imm_bytes) => {
           remove_str_item(rimg_inflight, token)
-          match bounded_cache_put(rimg_ram, rimg_order, token, (ct, imm_bytes.to_bytes())) {
-            Some(evicted) => remove_str_item(rimg_inflight, evicted)
-            None => ()
+          let bytes = imm_bytes.to_bytes()
+          let resp = validate_image_response(ct, bytes)
+          if resp.status == 200 {
+            let _ = bounded_cache_put(rimg_ram, rimg_order, token, (resp.content_type, bytes))
+          } else {
+            record_rimg_failed(token)
           }
-          media_rev.set(media_rev.untracked() + 1)
+          drain_site_waiters(rimg_waiters, token, resp)
+          pump_rimg_queue()
         }
-        .RemoteImgFailed(token) => remove_str_item(rimg_inflight, token)
+        .RemoteImgFailed(token) => {
+          remove_str_item(rimg_inflight, token)
+          record_rimg_failed(token)
+          drain_site_waiters(
+            rimg_waiters,
+            token,
+            SiteResponse::{ status: 404, content_type: "text/plain; charset=utf-8", body: "remote image unavailable".to_bytes() },
+          )
+          pump_rimg_queue()
+        }
         .ClearAccountCid(aid) => {
           let prefix = aid + "\n"
           let kept : Array[String] = []
@@ -689,14 +822,16 @@ pub fn main(world : World) -> Int {
 
     let body_slot = offlook_html_body_slot(
       fn() { state.is_dark() },
-      fn() { media_rev.get() },
-      fn(aid : String, mid : String, cid : String) -> Option[(String, Bytes)] {
+      fn(aid : String, mid : String, cid : String, reply : ui::SiteReply) -> Unit {
         let key = aid + "\n" + mid + "\n" + strs::to_ascii_lower(cid)
         match cid_ram.get(key) {
-          Some(hit) => Some(hit)
+          Some((ct, bytes)) => complete_site_reply(reply, validate_image_response(ct, bytes))
           None => {
-            let _ = worker.send(.FetchCid(aid, mid, cid))
-            None
+            add_site_waiter(cid_waiters, key, reply)
+            if !cid_inflight.contains(key) {
+              cid_inflight.push(key)
+              let _ = worker.send(.FetchCid(aid, mid, cid))
+            }
           }
         }
       },
@@ -705,19 +840,39 @@ pub fn main(world : World) -> Int {
         rimg_urls.set(tok, img_url)
         tok
       },
-      fn(token : String) -> Option[(String, Bytes)] {
+      fn(token : String, reply : ui::SiteReply) -> Unit {
         match rimg_ram.get(token) {
-          Some(hit) => Some(hit)
-          None => {
+          Some((ct, bytes)) => complete_site_reply(reply, validate_image_response(ct, bytes))
+          None =>
+          if rimg_failed.contains(token) {
+            complete_site_reply(
+              reply,
+              SiteResponse::{ status: 404, content_type: "text/plain; charset=utf-8", body: "remote image unavailable".to_bytes() },
+            )
+          } else {
             match rimg_urls.get(token) {
-              Some(img_url) =>
-              if !rimg_inflight.contains(token) {
-                rimg_inflight.push(token)
-                let _ = worker.send(.FetchRemoteImg(token, img_url))
+              Some(img_url) => {
+                add_site_waiter(rimg_waiters, token, reply)
+                let mut queued = rimg_inflight.contains(token)
+                if !queued {
+                  for pair in rimg_queue {
+                    if pair.0 == token {
+                      queued = true
+                      break
+                    }
+                  }
+                }
+                if !queued {
+                  rimg_queue.push((token, img_url))
+                  pump_rimg_queue()
+                }
               }
-              None => ()
+              None =>
+              complete_site_reply(
+                reply,
+                SiteResponse::{ status: 404, content_type: "text/plain; charset=utf-8", body: "unknown remote image token".to_bytes() },
+              )
             }
-            None
           }
         }
       },
