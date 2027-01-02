@@ -1072,8 +1072,52 @@ pub fn GmailProvider::set_starred(
   }
 }
 
+fn GmailProvider::lookup_gmail_thread_id(
+  self : GmailProvider,
+  rfc822_msg_id : String,
+) -> Option[String] {
+  let mut cleaned = rfc822_msg_id.trim()
+  if cleaned == "" {
+    return None
+  }
+  if cleaned.starts_with("<") && cleaned.ends_with(">") && cleaned.length() > 2 {
+    cleaned = cleaned.slice(1, cleaned.length() - 1).trim()
+  }
+  if cleaned == "" {
+    return None
+  }
+  let qp = url::QueryParams::new()
+  qp.append("q", "rfc822msgid:" + cleaned)
+  qp.append("maxResults", "1")
+  let path = "/gmail/v1/users/me/messages?" + qp.to_string()
+  let resp = match self.gmail_request("GET", path, "") {
+    Ok(r) if r.status >= 200 && r.status < 300 => r
+    _ => return None
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match json::obj_get(doc, "messages") {
+    Some(mv) =>
+    match json::as_arr(mv) {
+      Some(items) if !items.is_empty() =>
+      match json::obj_get(items[0], "threadId") {
+        Some(tv) =>
+        match json::as_str(tv) {
+          Some(tid) if tid.trim() != "" => Some(tid.trim())
+          _ => None
+        }
+        None => None
+      }
+      _ => None
+    }
+    None => None
+  }
+}
+
 ///| Builds an RFC 5322 MIME message via `pion-packages/email` and POSTs it base64url-encoded
-///| to `/gmail/v1/users/me/messages/send`.
+///| to `/gmail/v1/users/me/messages/send` (attaching Gmail `threadId` on replies to preserve web/mobile threading).
 pub fn GmailProvider::send_message(
   self : GmailProvider,
   draft : mail_core::DraftPayload,
@@ -1082,9 +1126,16 @@ pub fn GmailProvider::send_message(
   let from = mail_core::Address::new(self.config.account_name, self.config.account_email)
   let raw_mime = build_draft_mime(from, draft, message_id, self.config.tls.now_unix_secs())?
   let raw_b64 = base64::url_encode_no_pad(raw_mime)
-  let payload = json::stringify(
-    json::JsonValue::JObj([json::field("raw", json::JsonValue::JStr(raw_b64))]),
-  )
+  let fields : Array[json::JsonField] = [json::field("raw", json::JsonValue::JStr(raw_b64))]
+  match draft.in_reply_to {
+    Some(parent) if parent.trim() != "" =>
+    match self.lookup_gmail_thread_id(parent) {
+      Some(tid) => fields.push(json::field("threadId", json::JsonValue::JStr(tid)))
+      None => ()
+    }
+    _ => ()
+  }
+  let payload = json::stringify(json::JsonValue::JObj(fields))
   let resp = self.gmail_request("POST", "/gmail/v1/users/me/messages/send", payload)?
   if resp.status < 200 || resp.status >= 300 {
     return Err(ProtoError::Http(resp.status, resp.body.to_string()))

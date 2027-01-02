@@ -665,6 +665,7 @@ test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS R
         in_reply_to: None,
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       events.clear()
       backend.handle_command(.QueueSend(draft_cancel), 10000L, emit)
@@ -695,6 +696,7 @@ test "e2e production AppBackend: OAuth+Gmail, IMAP+SMTP, cid/HTML sandbox, ICS R
         in_reply_to: None,
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       events.clear()
       backend.handle_command(.QueueSend(draft_commit), 17000L, emit)
@@ -1116,6 +1118,7 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
         in_reply_to: None,
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       events.clear()
       let sends_before = send_calls.load()
@@ -1866,6 +1869,7 @@ test "P1-3 + P1-4 + polish: attachment save dedup/sanitize, multi-account notifi
         in_reply_to: None,
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       backend.handle_command(.QueueSend(draft), 4000L, emit)
       backend.tick(10000L, emit)

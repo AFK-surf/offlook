@@ -38,7 +38,7 @@ test "external WAL mark, undo, draft review, signed cancel and unsigned or modif
  b.handle_command(.TriggerUndo(snap.pending_undo_id),now+1100L,emit)
  assert(b.store.list_due_pending_actions(now+10000L)==Ok([]))
  assert(b.snapshot(now).threads[0].unread_count==1)
- let draft=mail_core::DraftPayload::{account_id:"a",draft_id:"",to:[mail_core::Address::new("","kai@example.com")],cc:[],subject:"Re: Hi",body_text:"test",in_reply_to:Some("<m@example.com>"),references:["<m@example.com>"],ical_reply:None}
+ let draft=mail_core::DraftPayload::{account_id:"a",draft_id:"",to:[mail_core::Address::new("","kai@example.com")],cc:[],subject:"Re: Hi",body_text:"test",in_reply_to:Some("<m@example.com>"),references:["<m@example.com>"],ical_reply:None, attachments: [] }
  if binary!=""{cli(["draft","--reply","t","--body","test"])}else{assert(client.create_agent_draft("t","Claude",draft,now) is Ok(_))}
  // A later mark overwrites external_event, but the new draft must still be announced.
  if binary != "" {

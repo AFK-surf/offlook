@@ -1391,6 +1391,7 @@ test "agent review card, send intent and setup dialog pass gates" {
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
   let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), active_messages: [], pending_drafts: [a] }
@@ -1681,6 +1682,7 @@ test "P0-1: Agent draft Cmd+Enter strictly requires Agent field focus (search, e
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
   let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), pending_drafts: [a] }
@@ -1810,6 +1812,7 @@ test "P0-2: Snapshot auto-switch on archive or account change never leaks reply 
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   state.restore_cancelled_draft(other_draft, PendingSendOrigin::QuickReply(acct0, tid0, false), thread_id=tid0)
   if state.reply_field.text() != "gmail draft" {
@@ -2361,6 +2364,7 @@ test "R3 P1-3: Pending Agent draft still allows R/A regular reply without deleti
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let a = mail_core::AgentDraft::{ thread_id: tid, actor: "Claude", draft }
   let snap = mail_core::MailboxSnapshot::{ ..base, selected_thread_id: Some(tid), pending_drafts: [a] }

@@ -263,6 +263,8 @@ pub struct MailUiState {
   pub compose_to_error : signals::Signal[Bool]
   pub compose_cc_error : signals::Signal[Bool]
   pub compose_show_cc : signals::Signal[Bool]
+  ///| Local files attached to the active compose modal.
+  pub compose_attachments : signals::Signal[Array[mail_core::DraftAttachment]]
   ///| Active compose modal mode (`NewMail` vs `Reply` vs `Forward`).
   pub compose_mode : signals::Signal[ComposeMode]
   ///| Preserved New Mail draft kept isolated from Reply / Forward.
@@ -444,6 +446,7 @@ fn make_state_core(
     compose_to_error: signals::signal(false),
     compose_cc_error: signals::signal(false),
     compose_show_cc: signals::signal(false),
+    compose_attachments: signals::signal([]),
     compose_mode: signals::signal(ComposeMode::NewMail),
     new_mail_draft: ui::ref_new(SavedNewMailDraft::{ account_id: default_acct, to: "", cc: "", subject: "", body: "" }),
     last_list_scope: ui::ref_new(init_scope),

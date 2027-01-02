@@ -3,6 +3,14 @@
 pub let undo_send_window_ms : Int64 = 5000L
 
 #derive(Eq)
+pub struct DraftAttachment {
+  pub filename : String
+  pub content_type : String
+  pub data_b64 : String
+  pub size_bytes : Int64
+}
+
+#derive(Eq)
 pub struct DraftPayload {
   pub draft_id : String
   pub account_id : String
@@ -13,6 +21,7 @@ pub struct DraftPayload {
   pub in_reply_to : Option[String]
   pub references : Array[String]
   pub ical_reply : Option[String]
+  pub attachments : Array[DraftAttachment]
 }
 
 #derive(Eq)

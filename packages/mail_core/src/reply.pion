@@ -83,5 +83,6 @@ pub fn reply_draft(
     in_reply_to: if mid == "" { None } else { Some(mid) },
     references: refs,
     ical_reply: None,
+    attachments: [],
   })
 }

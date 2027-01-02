@@ -456,6 +456,7 @@ test "gmail rest multi-page list & history sync, 404 full_reset, remote_id valid
         in_reply_to: Some("<m1@example.org>"),
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       let send_res = match provider.send_message(draft) {
         Ok(r) => r

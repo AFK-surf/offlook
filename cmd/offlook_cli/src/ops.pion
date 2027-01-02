@@ -156,6 +156,7 @@ fn draft(c:Context,v:json::JsonValue)->Result[json::JsonValue,mail_store::StoreE
     mail_core::DraftPayload::{
       draft_id: "", account_id: account_id(c, account)?, to: [mail_core::Address::new("", to)],
       cc: [], subject, body_text: body, in_reply_to: None, references: [], ical_reply: None,
+      attachments: [],
     }
   }
   for group in [d.to, d.cc] {

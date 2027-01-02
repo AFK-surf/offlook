@@ -2586,6 +2586,7 @@ pub fn AppBackend::handle_command(
         in_reply_to: Some(msg.message_id),
         references: [msg.message_id],
         ical_reply: Some(ics_reply),
+        attachments: [],
       }
       match self.build_provider(account, now_ms) {
         Ok(prov) =>

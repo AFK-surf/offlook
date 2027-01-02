@@ -238,6 +238,49 @@ fn dec_sync_status(v : json::JsonValue) -> mail_core::SyncStatus {
   }
 }
 
+fn enc_draft_atts(xs : Array[mail_core::DraftAttachment]) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for a in xs {
+    out.push(
+      json::JsonValue::JObj([
+        json::field("filename", json::JsonValue::JStr(a.filename)),
+        json::field("content_type", json::JsonValue::JStr(a.content_type)),
+        json::field("data_b64", json::JsonValue::JStr(a.data_b64)),
+        json::field("size_bytes", json::JsonValue::JInt(a.size_bytes)),
+      ]),
+    )
+  }
+  json::JsonValue::JArr(out)
+}
+
+fn dec_draft_atts(v : json::JsonValue, key : String) -> Array[mail_core::DraftAttachment] {
+  let out : Array[mail_core::DraftAttachment] = []
+  match json::obj_get(v, key) {
+    Some(arr) =>
+    match json::as_arr(arr) {
+      Some(items) => {
+        for item in items {
+          let filename = j_str(item, "filename")
+          let data_b64 = j_str(item, "data_b64")
+          if filename != "" && data_b64 != "" {
+            out.push(
+              mail_core::DraftAttachment::{
+                filename,
+                content_type: j_str(item, "content_type"),
+                data_b64,
+                size_bytes: j_i64(item, "size_bytes"),
+              },
+            )
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
 fn enc_draft(d : mail_core::DraftPayload) -> json::JsonValue {
   json::JsonValue::JObj([
     json::field("draft_id", json::JsonValue::JStr(d.draft_id)),
@@ -249,6 +292,7 @@ fn enc_draft(d : mail_core::DraftPayload) -> json::JsonValue {
     json::field("in_reply_to", enc_opt_str(d.in_reply_to)),
     json::field("references", enc_strs(d.references)),
     json::field("ical_reply", enc_opt_str(d.ical_reply)),
+    json::field("attachments", enc_draft_atts(d.attachments)),
   ])
 }
 
@@ -263,6 +307,7 @@ fn dec_draft(v : json::JsonValue) -> mail_core::DraftPayload {
     in_reply_to: j_opt_str(v, "in_reply_to"),
     references: j_strs(v, "references"),
     ical_reply: j_opt_str(v, "ical_reply"),
+    attachments: dec_draft_atts(v, "attachments"),
   }
 }
 
