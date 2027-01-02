@@ -57,16 +57,38 @@ trap 'exit 143' TERM
 
 stage="$tmp/stage"
 mkdir -p "$stage"
+: > "$stage/.metadata_never_index"
 ditto "$app" "$stage/Offlook.app"
 ln -s /Applications "$stage/Applications"
 
 tmp_dmg="$tmp/out.dmg"
-hdiutil create \
-  -volname "$volname" \
-  -srcfolder "$stage" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$tmp_dmg" >/dev/null
+hdiutil_err="$tmp/hdiutil.err"
+delays=(1 2 4 4)
+max_attempts=5
+attempt=1
+while true; do
+  rm -f "$tmp_dmg"
+  : > "$hdiutil_err"
+  if hdiutil create \
+    -volname "$volname" \
+    -srcfolder "$stage" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$tmp_dmg" >/dev/null 2>"$hdiutil_err"; then
+    break
+  else
+    rc=$?
+  fi
+  if (( attempt < max_attempts )) && grep -Fq 'Resource busy' "$hdiutil_err"; then
+    delay="${delays[attempt - 1]}"
+    echo "build-dmg.sh: hdiutil create returned Resource busy (attempt ${attempt}/${max_attempts}), retrying in ${delay}s..." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    continue
+  fi
+  cat "$hdiutil_err" >&2
+  exit "$rc"
+done
 mv -f "$tmp_dmg" "$dmg_out"
 echo "build-dmg.sh: $dmg_out ($(wc -c < "$dmg_out" | tr -d ' ') bytes)"
