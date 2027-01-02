@@ -134,6 +134,7 @@ fn status_to_pair(s : mail_core::SyncStatus) -> (String, Option[String]) {
   match s {
     .Idle => ("idle", None)
     .Syncing => ("syncing", None)
+    .Retrying(msg) => ("retrying", Some(msg))
     .Error(msg) => ("error", Some(msg))
   }
 }
@@ -146,6 +147,8 @@ fn status_from_pair(
     Ok(.Idle)
   } else if kind == "syncing" {
     Ok(.Syncing)
+  } else if kind == "retrying" {
+    Ok(.Retrying(err.unwrap_or("")))
   } else if kind == "error" {
     Ok(.Error(err.unwrap_or("")))
   } else {

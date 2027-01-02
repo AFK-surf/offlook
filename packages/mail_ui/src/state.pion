@@ -312,6 +312,13 @@ pub struct MailUiState {
   ///| double-toggles alternate cleanly even if an unrelated earlier SnapshotUpdated arrives.
   optimistic_read : Map[String, (Bool, Int)]
   optimistic_read_seq : signals::Ref[Int]
+  optimistic_read_rev : signals::Signal[Int]
+  ///| Zero-latency optimistic navigation state `(folder, starred_only, account_id)` & thread selection
+  ///| plus per-scope cached lists so sidebar & thread clicks highlight and render on frame 0.
+  pending_nav : signals::Signal[Option[(mail_core::FolderKind, Bool, Option[String])]]
+  pending_selected_tid : signals::Signal[Option[String]]
+  scope_cache : Map[String, (Array[mail_core::ThreadSummary], Option[String], Array[mail_core::Message])]
+  thread_msg_cache : Map[String, Array[mail_core::Message]]
 }
 
 ///| Default host wall-clock ms (no blocking IO, delegates to Invar's host clock).
@@ -462,6 +469,24 @@ fn make_state_core(
     rename_account_field: ui::Field::new(),
     optimistic_read: Map::new(),
     optimistic_read_seq: ui::ref_new(0),
+    optimistic_read_rev: signals::signal(0),
+    pending_nav: signals::signal(None),
+    pending_selected_tid: signals::signal(None),
+    scope_cache: {
+      let m : Map[String, (Array[mail_core::ThreadSummary], Option[String], Array[mail_core::Message])] = Map::new()
+      if snap0.search_text.trim() == "" {
+        m.set(nav_cache_key(snap0.active_folder, snap0.starred_only, snap0.active_account_id), (snap0.threads, snap0.selected_thread_id, snap0.active_messages))
+      }
+      m
+    },
+    thread_msg_cache: {
+      let m : Map[String, Array[mail_core::Message]] = Map::new()
+      match snap0.selected_thread_id {
+        Some(sid) if !snap0.active_messages.is_empty() => m.set(sid, snap0.active_messages)
+        _ => ()
+      }
+      m
+    },
   }
 }
 
@@ -494,29 +519,143 @@ pub fn MailUiState::toggle_theme(self : MailUiState) -> Unit {
   self.theme_mode.set(if dark { ThemeMode::Light } else { ThemeMode::Dark })
 }
 
+fn nav_cache_key(
+  folder : mail_core::FolderKind,
+  starred_only : Bool,
+  account_id : Option[String],
+) -> String {
+  let fk = if starred_only { "starred" } else { folder_query_token(folder) }
+  let ak = account_id.unwrap_or("")
+  "\{fk}|\{ak}"
+}
+
+pub fn MailUiState::effective_folder(self : MailUiState) -> mail_core::FolderKind {
+  match self.pending_nav.get() {
+    Some((f, _, _)) => f
+    None => self.snapshot.get().active_folder
+  }
+}
+
+pub fn MailUiState::effective_folder_untracked(self : MailUiState) -> mail_core::FolderKind {
+  match self.pending_nav.untracked() {
+    Some((f, _, _)) => f
+    None => self.snapshot.untracked().active_folder
+  }
+}
+
+pub fn MailUiState::effective_starred_only(self : MailUiState) -> Bool {
+  match self.pending_nav.get() {
+    Some((_, st, _)) => st
+    None => self.snapshot.get().starred_only || self.filter_starred.get()
+  }
+}
+
+pub fn MailUiState::effective_starred_only_untracked(self : MailUiState) -> Bool {
+  match self.pending_nav.untracked() {
+    Some((_, st, _)) => st
+    None => self.snapshot.untracked().starred_only || self.filter_starred.untracked()
+  }
+}
+
+pub fn MailUiState::effective_account_id(self : MailUiState) -> Option[String] {
+  match self.pending_nav.get() {
+    Some((_, _, aid)) => aid
+    None => self.snapshot.get().active_account_id
+  }
+}
+
+pub fn MailUiState::effective_account_id_untracked(self : MailUiState) -> Option[String] {
+  match self.pending_nav.untracked() {
+    Some((_, _, aid)) => aid
+    None => self.snapshot.untracked().active_account_id
+  }
+}
+
+pub fn MailUiState::effective_selected_tid(self : MailUiState) -> Option[String] {
+  match self.pending_selected_tid.get() {
+    Some(ptid) => Some(ptid)
+    None => {
+      let snap = self.snapshot.get()
+      match self.pending_nav.get() {
+        Some((f, st, aid)) if snap.search_text.trim() == "" =>
+        match self.scope_cache.get(nav_cache_key(f, st, aid)) {
+          Some((_, sel, _)) => sel
+          None => None
+        }
+        _ => snap.selected_thread_id
+      }
+    }
+  }
+}
+
+pub fn MailUiState::effective_selected_tid_untracked(self : MailUiState) -> Option[String] {
+  match self.pending_selected_tid.untracked() {
+    Some(ptid) => Some(ptid)
+    None => {
+      let snap = self.snapshot.untracked()
+      match self.pending_nav.untracked() {
+        Some((f, st, aid)) if snap.search_text.trim() == "" =>
+        match self.scope_cache.get(nav_cache_key(f, st, aid)) {
+          Some((_, sel, _)) => sel
+          None => None
+        }
+        _ => snap.selected_thread_id
+      }
+    }
+  }
+}
+
+pub fn MailUiState::effective_active_messages(self : MailUiState) -> Array[mail_core::Message] {
+  let snap = self.snapshot.get()
+  match self.pending_selected_tid.get() {
+    Some(ptid) if snap.selected_thread_id != Some(ptid) =>
+    match self.thread_msg_cache.get(ptid) {
+      Some(cached) => return cached
+      None => ()
+    }
+    _ => ()
+  }
+  match self.pending_nav.get() {
+    Some((f, st, aid)) if snap.search_text.trim() == "" =>
+    match self.scope_cache.get(nav_cache_key(f, st, aid)) {
+      Some((_, _, msgs)) => return msgs
+      None => return []
+    }
+    _ => ()
+  }
+  snap.active_messages
+}
+
+pub fn MailUiState::is_thread_unread(self : MailUiState, t : mail_core::ThreadSummary) -> Bool {
+  let _ = self.optimistic_read_rev.get()
+  match self.optimistic_read.get(t.thread_id) {
+    Some((target_read, _)) => !target_read
+    None => t.unread_count > 0
+  }
+}
+
 fn list_scope_key(
   snap : mail_core::MailboxSnapshot,
   only_unread : Bool,
   only_starred : Bool,
 ) -> String {
-  let fk = folder_query_token(snap.active_folder)
+  let fk = if snap.starred_only || only_starred { "starred" } else { folder_query_token(snap.active_folder) }
   let ak = snap.active_account_id.unwrap_or("")
   let uk = if only_unread { "1" } else { "0" }
-  let sk = if only_starred { "1" } else { "0" }
-  "\{fk}|\{ak}|\{snap.search_text}|\{uk}|\{sk}"
+  "\{fk}|\{ak}|\{snap.search_text}|\{uk}"
 }
 
-fn filter_threads_list(
-  snap : mail_core::MailboxSnapshot,
+fn filter_threads_vec(
+  threads : Array[mail_core::ThreadSummary],
   only_unread : Bool,
   only_starred : Bool,
   kept_tid : Option[String],
 ) -> Array[mail_core::ThreadSummary] {
   if !only_unread && !only_starred {
-    return snap.threads
+    return threads
   }
   let out : Array[mail_core::ThreadSummary] = []
-  for t in snap.threads {
+  for t in threads {
     if only_starred && !t.starred {
       continue
     }
@@ -528,30 +667,49 @@ fn filter_threads_list(
   out
 }
 
-///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters.
+fn filter_threads_list(
+  snap : mail_core::MailboxSnapshot,
+  only_unread : Bool,
+  only_starred : Bool,
+  kept_tid : Option[String],
+) -> Array[mail_core::ThreadSummary] {
+  filter_threads_vec(snap.threads, only_unread, only_starred, kept_tid)
+}
+
+///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters
+///| and zero-latency optimistic scope cache lookup while an async navigation snapshot is in flight.
 pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::ThreadSummary] {
-  filter_threads_list(
-    self.snapshot.get(),
-    self.filter_unread.get(),
-    self.filter_starred.get(),
-    self.filter_kept_thread_id.get(),
-  )
+  let snap = self.snapshot.get()
+  let only_unread = self.filter_unread.get()
+  let kept_tid = self.filter_kept_thread_id.get()
+  match self.pending_nav.get() {
+    Some((f, st, aid)) if snap.search_text.trim() == "" =>
+    match self.scope_cache.get(nav_cache_key(f, st, aid)) {
+      Some((cached_threads, _, _)) => filter_threads_vec(cached_threads, only_unread, st, kept_tid)
+      None => []
+    }
+    _ => filter_threads_list(snap, only_unread, self.filter_starred.get() || snap.starred_only, kept_tid)
+  }
 }
 
 ///| Untracked variant of `visible_threads` for event handlers and shortcuts.
 pub fn MailUiState::visible_threads_untracked(self : MailUiState) -> Array[mail_core::ThreadSummary] {
-  filter_threads_list(
-    self.snapshot.untracked(),
-    self.filter_unread.untracked(),
-    self.filter_starred.untracked(),
-    self.filter_kept_thread_id.untracked(),
-  )
+  let snap = self.snapshot.untracked()
+  let only_unread = self.filter_unread.untracked()
+  let kept_tid = self.filter_kept_thread_id.untracked()
+  match self.pending_nav.untracked() {
+    Some((f, st, aid)) if snap.search_text.trim() == "" =>
+    match self.scope_cache.get(nav_cache_key(f, st, aid)) {
+      Some((cached_threads, _, _)) => filter_threads_vec(cached_threads, only_unread, st, kept_tid)
+      None => []
+    }
+    _ => filter_threads_list(snap, only_unread, self.filter_starred.untracked() || snap.starred_only, kept_tid)
+  }
 }
 
 ///| Returns the selected thread ONLY if it is visible under the active local filters (`未读` / `已加星`).
 pub fn MailUiState::visible_selected_thread(self : MailUiState) -> Option[mail_core::ThreadSummary] {
-  let snap = self.snapshot.get()
-  match snap.selected_thread_id {
+  match self.effective_selected_tid() {
     Some(sid) => {
       for t in self.visible_threads() {
         if t.thread_id == sid {
@@ -566,8 +724,7 @@ pub fn MailUiState::visible_selected_thread(self : MailUiState) -> Option[mail_c
 
 ///| Untracked variant of `visible_selected_thread` for shortcuts and command handlers.
 pub fn MailUiState::visible_selected_thread_untracked(self : MailUiState) -> Option[mail_core::ThreadSummary] {
-  let snap = self.snapshot.untracked()
-  match snap.selected_thread_id {
+  match self.effective_selected_tid_untracked() {
     Some(sid) => {
       for t in self.visible_threads_untracked() {
         if t.thread_id == sid {
@@ -698,15 +855,66 @@ pub fn MailUiState::set_filter_unread(self : MailUiState, only_unread : Bool) ->
   self.reconcile_selection_to_visible()
 }
 
+///| Switches to a sidebar folder with zero-latency optimistic highlight & cached list swap.
+pub fn MailUiState::select_folder(self : MailUiState, folder : mail_core::FolderKind) -> Unit {
+  let cur_acct = self.effective_account_id_untracked()
+  let already_there = !self.effective_starred_only_untracked() && self.effective_folder_untracked() == folder
+  self.filter_kept_thread_id.set(None)
+  self.filter_starred.set(false)
+  self.sidebar_drawer_open.set(false)
+  if already_there {
+    return
+  }
+  self.pending_selected_tid.set(None)
+  self.pending_nav.set(Some((folder, false, cur_acct)))
+  self.list_scroll.put(0.0)
+  self.emit(.SelectFolder(folder))
+}
+
+///| Switches to the cross-folder `已加星` view with zero-latency optimistic highlight & cached list swap.
+pub fn MailUiState::select_starred(self : MailUiState) -> Unit {
+  let cur_acct = self.effective_account_id_untracked()
+  let cur_folder = self.effective_folder_untracked()
+  let already_there = self.effective_starred_only_untracked()
+  self.filter_kept_thread_id.set(None)
+  self.filter_starred.set(true)
+  self.sidebar_drawer_open.set(false)
+  if already_there {
+    return
+  }
+  self.pending_selected_tid.set(None)
+  self.pending_nav.set(Some((cur_folder, true, cur_acct)))
+  self.list_scroll.put(0.0)
+  self.emit(.SelectStarred(true))
+}
+
+///| Switches active account scope (`None` = All Accounts) with zero-latency optimistic highlight.
+pub fn MailUiState::select_account(self : MailUiState, next_aid : Option[String]) -> Unit {
+  let cur_folder = self.effective_folder_untracked()
+  let cur_starred = self.effective_starred_only_untracked()
+  self.filter_kept_thread_id.set(None)
+  self.sidebar_drawer_open.set(false)
+  if self.effective_account_id_untracked() == next_aid {
+    return
+  }
+  self.pending_selected_tid.set(None)
+  self.pending_nav.set(Some((cur_folder, cur_starred, next_aid)))
+  self.list_scroll.put(0.0)
+  self.emit(.SelectAccount(next_aid))
+}
+
 ///| Sets the `已加星` sidebar filter, resets list scroll, and reconciles selection to visible rows.
 pub fn MailUiState::set_filter_starred(self : MailUiState, only_starred : Bool) -> Unit {
-  if self.filter_starred.untracked() == only_starred {
+  if self.filter_starred.untracked() == only_starred && self.snapshot.untracked().starred_only == only_starred {
     return
   }
   self.filter_kept_thread_id.set(None)
   self.filter_starred.set(only_starred)
   self.sync_list_scope_scroll(self.snapshot.untracked(), self.filter_unread.untracked(), only_starred)
   self.reconcile_selection_to_visible()
+  if self.snapshot.untracked().starred_only != only_starred {
+    self.emit(.SelectStarred(only_starred))
+  }
 }
 
 ///| Applies a backend `mail_core::AppEvent` onto UI state (the single official inbound contract).
@@ -766,9 +974,44 @@ pub fn MailUiState::apply_event(self : MailUiState, ev : mail_core::AppEvent) ->
       for tid in to_clear {
         self.optimistic_read.remove(tid)
       }
+      if !to_clear.is_empty() {
+        self.optimistic_read_rev.set(self.optimistic_read_rev.untracked() + 1)
+      }
+      if next.search_text.trim() == "" {
+        self.scope_cache.set(
+          nav_cache_key(next.active_folder, next.starred_only, next.active_account_id),
+          (next.threads, next.selected_thread_id, next.active_messages),
+        )
+      }
+      match next.selected_thread_id {
+        Some(sid) if !next.active_messages.is_empty() => {
+          if self.thread_msg_cache.keys().length() > 64 && !self.thread_msg_cache.contains(sid) {
+            self.thread_msg_cache.clear()
+          }
+          self.thread_msg_cache.set(sid, next.active_messages)
+        }
+        _ => ()
+      }
+      match self.pending_nav.untracked() {
+        Some((pf, pst, paid)) =>
+        if next.active_folder == pf && next.starred_only == pst && next.active_account_id == paid {
+          self.pending_nav.set(None)
+        }
+        None =>
+        if self.filter_starred.untracked() != next.starred_only && next.starred_only {
+          self.filter_starred.set(true)
+        }
+      }
+      match self.pending_selected_tid.untracked() {
+        Some(ptid) =>
+        if next.selected_thread_id == Some(ptid) || self.pending_nav.untracked() is None {
+          self.pending_selected_tid.set(None)
+        }
+        None => ()
+      }
       self.snapshot.set(next)
       let only_unread = self.filter_unread.untracked()
-      let only_starred = self.filter_starred.untracked()
+      let only_starred = self.filter_starred.untracked() || next.starred_only
       self.sync_list_scope_scroll(next, only_unread, only_starred)
       // Drop kept unread thread if it left the snapshot (archived/trashed/filtered out)
       match self.filter_kept_thread_id.untracked() {
@@ -1061,6 +1304,29 @@ fn MailUiState::sync_undo_toast(self : MailUiState, snap : mail_core::MailboxSna
 pub fn MailUiState::emit(self : MailUiState, cmd : mail_core::AppCommand) -> Unit {
   match cmd {
     .SetSearch(q) => self.last_sent_search.v = q
+    .SelectAccount(aid) => {
+      if self.pending_nav.untracked() is None {
+        self.list_scroll.put(0.0)
+      }
+      self.pending_selected_tid.set(None)
+      self.pending_nav.set(Some((self.effective_folder_untracked(), self.effective_starred_only_untracked(), aid)))
+    }
+    .SelectFolder(f) => {
+      if self.pending_nav.untracked() is None {
+        self.list_scroll.put(0.0)
+      }
+      self.filter_starred.set(false)
+      self.pending_selected_tid.set(None)
+      self.pending_nav.set(Some((f, false, self.effective_account_id_untracked())))
+    }
+    .SelectStarred(on) => {
+      if self.pending_nav.untracked() is None {
+        self.list_scroll.put(0.0)
+      }
+      self.filter_starred.set(on)
+      self.pending_selected_tid.set(None)
+      self.pending_nav.set(Some((self.effective_folder_untracked(), on, self.effective_account_id_untracked())))
+    }
     _ => ()
   }
   (self.on_command)(cmd)
@@ -1406,8 +1672,12 @@ pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Uni
   if self.filter_unread.untracked() {
     self.filter_kept_thread_id.set(Some(thread_id))
   }
+  self.pending_selected_tid.set(Some(thread_id))
+  self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
+  self.optimistic_read.set(thread_id, (true, self.optimistic_read_seq.v))
+  self.optimistic_read_rev.set(self.optimistic_read_rev.untracked() + 1)
   let next_owner = snapshot_owner_for(snap, thread_id)
-  if snap.selected_thread_id != Some(thread_id) {
+  if self.effective_selected_tid_untracked() != Some(thread_id) || snap.selected_thread_id != Some(thread_id) {
     self.sync_reply_owner(next_owner)
     self.read_scroll.put(0.0)
   } else {
@@ -1456,6 +1726,7 @@ pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unre
   }
   self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
   self.optimistic_read.set(tid, (target_read, self.optimistic_read_seq.v))
+  self.optimistic_read_rev.set(self.optimistic_read_rev.untracked() + 1)
   self.emit(.SetRead([tid], target_read))
 }
 
@@ -1470,7 +1741,7 @@ pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
     return
   }
   let wm = if snap.snapshot_watermark_ms > 0L { snap.snapshot_watermark_ms } else { (self.now_ms)() }
-  if self.filter_starred.untracked() {
+  if self.effective_starred_only_untracked() {
     self.emit(.MarkAllStarredRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
   } else {
     self.emit(.MarkAllRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))

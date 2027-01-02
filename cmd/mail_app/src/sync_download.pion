@@ -22,9 +22,11 @@ struct SyncPage {
 fn sync_error(e : mail_proto::ProtoError) -> String {
   match e {
     .Auth(_) | .Http(401, _) => "授权已失效，请重新授权"
-    .Http(429, _) => "同步请求过于频繁，稍后会自动重试"
-    .Http(403, body) if body.contains("rateLimitExceeded") || body.contains("userRateLimitExceeded") =>
-      "同步请求过于频繁，稍后会自动重试"
+    .Http(429, _) => "已达邮箱每分钟同步配额，后台稍后自动续传"
+    .Http(403, body) if mail_core::sync_error_is_rate_limit(body) =>
+      "已达邮箱每分钟同步配额，后台稍后自动续传"
+    .Transport(_) => "网络连接波动，后台稍后自动重试"
+    .Http(code, _) if code >= 500 => "邮箱服务暂时繁忙，后台稍后自动重试"
     _ => e.to_string()
   }
 }

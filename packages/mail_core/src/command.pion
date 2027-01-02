@@ -13,6 +13,9 @@ pub struct MailboxSnapshot {
   pub accounts : Array[Account]
   pub active_account_id : Option[String]
   pub active_folder : FolderKind
+  pub starred_only : Bool
+  pub starred_count : Int
+  pub synced_message_count : Int
   pub search_text : String
   pub threads : Array[ThreadSummary]
   pub selected_thread_id : Option[String]
@@ -26,9 +29,13 @@ pub struct MailboxSnapshot {
 
 pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
   MailboxSnapshot::{
-    accounts: [],pending_drafts: [],
+    accounts: [],
+    pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
+    starred_only: false,
+    starred_count: 0,
+    synced_message_count: 0,
     search_text: "",
     threads: [],
     selected_thread_id: None,
@@ -51,6 +58,7 @@ pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
 pub enum AppCommand {
   SelectAccount(Option[String])
   SelectFolder(FolderKind)
+  SelectStarred(Bool)
   SelectThread(String)
   SetSearch(String)
   SyncNow(Option[String])

@@ -1074,18 +1074,18 @@ fn add_connected_step(parent : view::View, state : MailUiState, email : String, 
   })
 }
 
-///| Mounts the "管理账号" dialog: sync status, inline rename, re-auth, notification mute toggle, and confirmed removal.
+///| Mounts the "管理账号" dialog: sync status, inline rename, re-auth/retry, notification mute toggle, and confirmed removal.
 #render_thread
 fn mount_manage_accounts_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
   comma_ui::dialog_node(
     layer,
     state.manage_dialog.open,
     fn() { "管理账号" },
-    width=540.0,
+    width=560.0,
     close_button=true,
     enter_by=fn() { None },
     body=fn(body : view::View) -> Unit {
-      let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+      let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
       body.each(
         fn() { state.snapshot.get().accounts },
         fn(a : mail_core::Account) { a.id },
@@ -1093,199 +1093,298 @@ fn mount_manage_accounts_dialog(layer : comma_ui::Layer, state : MailUiState) ->
           let a0 = acct_sig.untracked()
           let aid = a0.id
           let a_email = a0.email
-          let _ = slot.box(fn(row : view::View) -> Unit {
-            let _ = row
+          let _ = slot.box(fn(card : view::View) -> Unit {
+            let _ = card
             .fills_across(view::Live::Is(true))
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .padding(view::Live::Is((12.0, 10.0, 12.0, 10.0)))
+            .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
             .gap(view::Live::Is(10.0))
             .radius(view::Live::Is(comma_tokens::radius_lg))
             .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
             .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
-            provider_icon_badge(row, provider_icon_kind(a0.provider), size=28.0)
+            let _ = card.box(fn(row : view::View) -> Unit {
+              let _ = row
+              .fills_across(view::Live::Is(true))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(10.0))
 
-            let _ = row.box(fn(info : view::View) -> Unit {
-              let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
-              info.pick(
-                fn() { state.renaming_account_id.get() == Some(aid) },
-                fn(name_slot : view::View, is_renaming : Bool) -> Unit {
-                  if is_renaming {
-                    let _ = name_slot.box(fn(edit_row : view::View) -> Unit {
-                      let _ = edit_row
-                      .row(view::Live::Is(true))
-                      .fills_across(view::Live::Is(true))
-                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                      .gap(view::Live::Is(6.0))
-                      let _ = edit_row.box(fn(inp_slot : view::View) -> Unit {
-                        let _ = inp_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                        let _ = comma_ui::input_node(
-                          inp_slot,
-                          state.rename_account_field,
-                          placeholder="短名称，如 工作 / 个人",
-                          label="账号名称",
-                          size=comma_ui::ControlSize::ControlSm,
-                          height=28.0,
-                          submitted=fn(_) { state.commit_rename_account() },
+              provider_icon_badge(row, provider_icon_kind(a0.provider), size=30.0)
+
+              let _ = row.box(fn(info : view::View) -> Unit {
+                let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                info.pick(
+                  fn() { state.renaming_account_id.get() == Some(aid) },
+                  fn(name_slot : view::View, is_renaming : Bool) -> Unit {
+                    if is_renaming {
+                      let _ = name_slot.box(fn(edit_row : view::View) -> Unit {
+                        let _ = edit_row
+                        .row(view::Live::Is(true))
+                        .fills_across(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .gap(view::Live::Is(6.0))
+                        let _ = edit_row.box(fn(inp_slot : view::View) -> Unit {
+                          let _ = inp_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = comma_ui::input_node(
+                            inp_slot,
+                            state.rename_account_field,
+                            placeholder="短名称，如 工作 / 个人",
+                            label="账号名称",
+                            size=comma_ui::ControlSize::ControlSm,
+                            height=28.0,
+                            submitted=fn(_) { state.commit_rename_account() },
+                          )
+                        })
+                        let _ = comma_ui::button_node(
+                          edit_row,
+                          fn() { "保存" },
+                          fn() { state.commit_rename_account() },
+                          hierarchy=comma_ui::Hierarchy::Primary,
+                          size=comma_ui::Size::Xs,
+                          height=26.0,
+                          words=comma_tokens::type_mini,
+                        )
+                        let _ = comma_ui::button_node(
+                          edit_row,
+                          fn() { "取消" },
+                          fn() { state.cancel_rename_account() },
+                          hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                          size=comma_ui::Size::Xs,
+                          height=26.0,
+                          words=comma_tokens::type_mini,
                         )
                       })
-                      let _ = comma_ui::button_node(
-                        edit_row,
-                        fn() { "保存" },
-                        fn() { state.commit_rename_account() },
-                        hierarchy=comma_ui::Hierarchy::Primary,
-                        size=comma_ui::Size::Xs,
-                        height=26.0,
-                        words=comma_tokens::type_mini,
-                      )
-                      let _ = comma_ui::button_node(
-                        edit_row,
-                        fn() { "取消" },
-                        fn() { state.cancel_rename_account() },
-                        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                        size=comma_ui::Size::Xs,
-                        height=26.0,
-                        words=comma_tokens::type_mini,
-                      )
-                    })
-                  } else {
-                    let _ = name_slot.box(fn(title_line : view::View) -> Unit {
-                      let _ = title_line
-                      .row(view::Live::Is(true))
-                      .fills_across(view::Live::Is(true))
-                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                      .gap(view::Live::Is(6.0))
+                    } else {
+                      let _ = name_slot.box(fn(title_line : view::View) -> Unit {
+                        let _ = title_line
+                        .row(view::Live::Is(true))
+                        .fills_across(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .gap(view::Live::Is(6.0))
 
-                      let _ = comma_ui::text_node(
-                        title_line,
-                        fn() { mail_core::account_short_name(state.snapshot.get().accounts, aid) },
-                        role=comma_tokens::type_small,
-                        weight=comma_tokens::weight_semibold,
-                        ink=fn() { comma_ui::colors().text_primary },
-                        one_line=true,
-                      )
-                      let _ = title_line.box(fn(em_slot : view::View) -> Unit {
-                        let _ = em_slot
-                        .grow(view::Live::Is(1.0))
-                        .shrink(view::Live::Is(1.0))
-                        .min_width(view::Live::Is(Some(0.0)))
-                        .words(
-                          view::Live::By(fn() { acct_sig.get().email }),
-                          look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
+                        let _ = comma_ui::text_node(
+                          title_line,
+                          fn() { mail_core::account_short_name(state.snapshot.get().accounts, aid) },
+                          role=comma_tokens::type_small,
+                          weight=comma_tokens::weight_semibold,
+                          ink=fn() { comma_ui::colors().text_primary },
+                          one_line=true,
                         )
-                        .allow_ellipsis(view::Live::Is(true))
-                        .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                        let _ = title_line.box(fn(em_slot : view::View) -> Unit {
+                          let _ = em_slot
+                          .grow(view::Live::Is(1.0))
+                          .shrink(view::Live::Is(1.0))
+                          .min_width(view::Live::Is(Some(0.0)))
+                          .words(
+                            view::Live::By(fn() { acct_sig.get().email }),
+                            look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
+                          )
+                          .allow_ellipsis(view::Live::Is(true))
+                          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                        })
                       })
-                    })
+                    }
+                  },
+                  at_once=true,
+                  contents=true,
+                )
+
+                let _ = comma_ui::text_node(
+                  info,
+                  fn() {
+                    let a = acct_sig.get()
+                    match a.status {
+                      .Idle => "\{provider_label(a.provider)}  已连接"
+                      .Syncing => "\{provider_label(a.provider)}  正在后台同步…"
+                      .Retrying(_) => "\{provider_label(a.provider)}  同步排队中"
+                      .Error(msg) =>
+                      if mail_core::sync_error_is_transient(msg) {
+                        "\{provider_label(a.provider)}  同步排队中"
+                      } else if mail_core::sync_error_needs_reauth(msg) {
+                        "\{provider_label(a.provider)}  需要重新授权"
+                      } else {
+                        "\{provider_label(a.provider)}  同步遇到问题"
+                      }
+                    }
+                  },
+                  role=comma_tokens::type_mini,
+                  ink=fn() {
+                    let c = comma_ui::colors()
+                    match acct_sig.get().status {
+                      .Error(msg) if !mail_core::sync_error_is_transient(msg) => c.text_error_primary
+                      _ => c.text_tertiary
+                    }
+                  },
+                  one_line=true,
+                )
+              })
+
+              row.pick(
+                fn() { state.renaming_account_id.get() != Some(aid) },
+                fn(rename_slot : view::View, show_rename : Bool) -> Unit {
+                  if show_rename {
+                    let _ = comma_ui::button_node(
+                      rename_slot,
+                      fn() { "改名" },
+                      fn() {
+                        let cur_name = mail_core::account_short_name(state.snapshot.untracked().accounts, aid)
+                        state.start_rename_account(aid, cur_name)
+                      },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Xs,
+                      height=26.0,
+                      words=comma_tokens::type_mini,
+                    )
                   }
                 },
                 at_once=true,
                 contents=true,
               )
 
-              let _ = comma_ui::text_node(
-                info,
+              let _ = row.box(fn(mute_box : view::View) -> Unit {
+                let _ = mute_box
+                .row(view::Live::Is(true))
+                .shrink(view::Live::Is(0.0))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(6.0))
+
+                let _ = comma_ui::text_node(
+                  mute_box,
+                  fn() { if acct_sig.get().muted { "已静音" } else { "通知" } },
+                  role=comma_tokens::type_mini,
+                  ink=fn() { comma_ui::colors().text_tertiary },
+                  one_line=true,
+                )
+                let _ = comma_ui::toggle_node(
+                  mute_box,
+                  fn() { !acct_sig.get().muted },
+                  fn(notify_on : Bool) { state.set_account_muted(aid, !notify_on) },
+                  fn() { "账号通知 \{a_email}" },
+                  size=comma_ui::ControlSize::ControlSm,
+                )
+              })
+
+              // Visual separation before destructive Remove action
+              let _ = row.box(fn(sep : view::View) -> Unit {
+                let _ = sep
+                .fixed(1.0, 16.0)
+                .shrink(view::Live::Is(0.0))
+                .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+
+              let _ = comma_ui::button_node(
+                row,
+                fn() { "移除" },
                 fn() {
-                  let a = acct_sig.get()
-                  match a.status {
-                    .Idle => "\{provider_label(a.provider)}  已连接"
-                    .Syncing => "\{provider_label(a.provider)}  正在同步"
-                    .Error(msg) => "连接异常：\{msg}"
-                  }
+                  state.confirm_remove_target.set(Some((aid, a_email)))
+                  state.confirm_remove_dialog.show()
                 },
-                role=comma_tokens::type_mini,
-                ink=fn() {
-                  let c = comma_ui::colors()
-                  match acct_sig.get().status {
-                    .Error(_) => c.text_error_primary
-                    _ => c.text_tertiary
-                  }
-                },
-                one_line=true,
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=26.0,
+                words=comma_tokens::type_mini,
+                rest_ink=fn() { comma_ui::colors().text_error_primary },
               )
             })
 
-            row.pick(
-              fn() { state.renaming_account_id.get() != Some(aid) },
-              fn(rename_slot : view::View, show_rename : Bool) -> Unit {
-                if show_rename {
-                  let _ = comma_ui::button_node(
-                    rename_slot,
-                    fn() { "改名" },
-                    fn() {
-                      let cur_name = mail_core::account_short_name(state.snapshot.untracked().accounts, aid)
-                      state.start_rename_account(aid, cur_name)
-                    },
-                    hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                    size=comma_ui::Size::Xs,
-                    height=26.0,
-                    words=comma_tokens::type_mini,
-                  )
-                }
-              },
-              at_once=true,
-              contents=true,
-            )
-
-            row.pick(
-              fn() { acct_sig.get().status is .Error(_) },
-              fn(reauth_slot : view::View, needs_reauth : Bool) -> Unit {
-                if needs_reauth {
-                  let _ = comma_ui::button_node(
-                    reauth_slot,
-                    fn() { "重新授权" },
-                    fn() {
-                      match state.callbacks.on_reauth_account {
-                        Some(f) => f(aid)
-                        None => ()
-                      }
-                    },
-                    hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                    size=comma_ui::Size::Xs,
-                    height=26.0,
-                    words=comma_tokens::type_mini,
-                  )
-                }
-              },
-              at_once=true,
-              contents=true,
-            )
-
-            let _ = row.box(fn(mute_box : view::View) -> Unit {
-              let _ = mute_box
-              .row(view::Live::Is(true))
-              .shrink(view::Live::Is(0.0))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .gap(view::Live::Is(6.0))
-
-              let _ = comma_ui::text_node(
-                mute_box,
-                fn() { if acct_sig.get().muted { "已静音" } else { "通知" } },
-                role=comma_tokens::type_mini,
-                ink=fn() { comma_ui::colors().text_tertiary },
-                one_line=true,
-              )
-              let _ = comma_ui::toggle_node(
-                mute_box,
-                fn() { !acct_sig.get().muted },
-                fn(notify_on : Bool) { state.set_account_muted(aid, !notify_on) },
-                fn() { "账号通知 \{a_email}" },
-                size=comma_ui::ControlSize::ControlSm,
-              )
-            })
-
-            let _ = comma_ui::button_node(
-              row,
-              fn() { "移除" },
+            // Dedicated full-width diagnostic & recovery strip when Retrying or Error
+            card.pick(
               fn() {
-                state.confirm_remove_target.set(Some((aid, a_email)))
-                state.confirm_remove_dialog.show()
+                match acct_sig.get().status {
+                  .Retrying(msg) => (1, msg)
+                  .Error(msg) =>
+                  if mail_core::sync_error_is_transient(msg) {
+                    (1, msg)
+                  } else if mail_core::sync_error_needs_reauth(msg) {
+                    (2, msg)
+                  } else {
+                    (3, msg)
+                  }
+                  _ => (0, "")
+                }
               },
-              hierarchy=comma_ui::Hierarchy::TertiaryGray,
-              size=comma_ui::Size::Xs,
-              height=26.0,
-              words=comma_tokens::type_mini,
+              fn(diag_slot : view::View, pair : (Int, String)) -> Unit {
+                let (mode, raw_msg) = pair
+                if mode == 0 {
+                  return
+                }
+                let _ = diag_slot.box(fn(strip : view::View) -> Unit {
+                  let _ = strip
+                  .fills_across(view::Live::Is(true))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
+                  .gap(view::Live::Is(10.0))
+                  .radius(view::Live::Is(comma_tokens::radius_md))
+                  .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+                  .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+                  let _ = strip.box(fn(msg_box : view::View) -> Unit {
+                    let _ = msg_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    let _ = comma_ui::text_node(
+                      msg_box,
+                      fn() { mail_core::format_sync_error_summary(raw_msg) },
+                      role=comma_tokens::type_mini,
+                      ink=fn() {
+                        let c = comma_ui::colors()
+                        if mode == 1 { c.text_secondary } else { c.text_error_primary }
+                      },
+                    )
+                  })
+
+                  if mode == 1 {
+                    let _ = comma_ui::button_node(
+                      strip,
+                      fn() { "立即同步" },
+                      fn() { state.emit(.SyncNow(Some(aid))) },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Xs,
+                      height=26.0,
+                      words=comma_tokens::type_mini,
+                    )
+                  } else if mode == 2 {
+                    let _ = comma_ui::button_node(
+                      strip,
+                      fn() { "重新授权" },
+                      fn() {
+                        match state.callbacks.on_reauth_account {
+                          Some(f) => f(aid)
+                          None => ()
+                        }
+                      },
+                      hierarchy=comma_ui::Hierarchy::Primary,
+                      size=comma_ui::Size::Xs,
+                      height=26.0,
+                      words=comma_tokens::type_mini,
+                    )
+                  } else {
+                    let _ = comma_ui::button_node(
+                      strip,
+                      fn() { "复制详情" },
+                      fn() {
+                        ui::clipboard_set_then(raw_msg, fn(ok : Bool) {
+                          state.notices.show(fn() { if ok { "已复制错误详情" } else { "复制失败" } }, id="acct-err-copy")
+                        })
+                      },
+                      hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                      size=comma_ui::Size::Xs,
+                      height=26.0,
+                      words=comma_tokens::type_mini,
+                    )
+                    let _ = comma_ui::button_node(
+                      strip,
+                      fn() { "重试同步" },
+                      fn() { state.emit(.SyncNow(Some(aid))) },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Xs,
+                      height=26.0,
+                      words=comma_tokens::type_mini,
+                    )
+                  }
+                })
+              },
+              at_once=true,
+              contents=true,
             )
           })
         },
@@ -1296,18 +1395,18 @@ fn mount_manage_accounts_dialog(layer : comma_ui::Layer, state : MailUiState) ->
     actions=fn(f : view::View) -> Unit {
       let _ = comma_ui::dialog_action_node(
         f,
-        fn() { "添加邮箱" },
-        fn() {
-          state.manage_dialog.close()
-          state.open_add_account()
-        },
+        fn() { "关闭" },
+        fn() { state.manage_dialog.close() },
         hierarchy=comma_ui::Hierarchy::SecondaryGray,
         shortcut=None,
       )
       let _ = comma_ui::dialog_action_node(
         f,
-        fn() { "完成" },
-        fn() { state.manage_dialog.close() },
+        fn() { "添加邮箱" },
+        fn() {
+          state.manage_dialog.close()
+          state.open_add_account()
+        },
         hierarchy=comma_ui::Hierarchy::Primary,
         shortcut=None,
       )

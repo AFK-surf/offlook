@@ -2,7 +2,7 @@
 
 import "sqlite"
 
-pub let current_schema_version : Int64 = 3L
+pub let current_schema_version : Int64 = 4L
 
 #derive(Eq)
 pub enum StoreError {
@@ -271,6 +271,45 @@ pub fn migrate(db : sqlite::Db, now_ms~ : Int64 = 0L) -> Result[Int64, StoreErro
           "CREATE INDEX agent_drafts_pending ON agent_drafts(status,created_at_ms,id);",
           "CREATE TABLE runtime_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
           "INSERT INTO schema_migrations VALUES(3,"+now_ms.to_string()+");",
+        ] {
+          match tx.exec(ddl) { Ok(_) => () Err(e) => return Err(map_sql_err(e)) }
+        }
+      }
+      if ver < 4L {
+        for ddl in [
+          "ALTER TABLE messages ADD COLUMN snippet TEXT NOT NULL DEFAULT '';",
+          "ALTER TABLE messages ADD COLUMN has_att INTEGER NOT NULL DEFAULT 0;",
+          "ALTER TABLE messages ADD COLUMN has_inv INTEGER NOT NULL DEFAULT 0;",
+          "UPDATE messages SET " +
+          "snippet = substr(body_text, 1, 512), " +
+          "has_att = CASE WHEN attachments_json != '[]' AND attachments_json != '' THEN 1 ELSE 0 END, " +
+          "has_inv = CASE WHEN invite_json IS NOT NULL AND invite_json != '' THEN 1 ELSE 0 END;",
+          "CREATE TRIGGER IF NOT EXISTS trg_messages_ins_meta AFTER INSERT ON messages " +
+          "WHEN (NEW.snippet = '' AND NEW.body_text != '') OR " +
+          "(NEW.has_att = 0 AND NEW.attachments_json != '[]' AND NEW.attachments_json != '') OR " +
+          "(NEW.has_inv = 0 AND NEW.invite_json IS NOT NULL AND NEW.invite_json != '') " +
+          "BEGIN " +
+          "UPDATE messages SET " +
+          "snippet = CASE WHEN NEW.snippet != '' THEN NEW.snippet ELSE substr(NEW.body_text, 1, 512) END, " +
+          "has_att = CASE WHEN NEW.attachments_json != '[]' AND NEW.attachments_json != '' THEN 1 ELSE 0 END, " +
+          "has_inv = CASE WHEN NEW.invite_json IS NOT NULL AND NEW.invite_json != '' THEN 1 ELSE 0 END " +
+          "WHERE account_id = NEW.account_id AND id = NEW.id; " +
+          "END;",
+          "CREATE TRIGGER IF NOT EXISTS trg_messages_upd_meta AFTER UPDATE OF body_text, attachments_json, invite_json ON messages " +
+          "BEGIN " +
+          "UPDATE messages SET " +
+          "snippet = substr(NEW.body_text, 1, 512), " +
+          "has_att = CASE WHEN NEW.attachments_json != '[]' AND NEW.attachments_json != '' THEN 1 ELSE 0 END, " +
+          "has_inv = CASE WHEN NEW.invite_json IS NOT NULL AND NEW.invite_json != '' THEN 1 ELSE 0 END " +
+          "WHERE account_id = NEW.account_id AND id = NEW.id; " +
+          "END;",
+          "CREATE INDEX IF NOT EXISTS idx_messages_folder_cover ON messages(folder, sent_at_ms DESC, id ASC, account_id, thread_id, unread, starred, from_name, from_email, subject, snippet, has_att, has_inv);",
+          "CREATE INDEX IF NOT EXISTS idx_messages_acct_folder_cover ON messages(account_id, folder, sent_at_ms DESC, id ASC, thread_id, unread, starred, from_name, from_email, subject, snippet, has_att, has_inv);",
+          "CREATE INDEX IF NOT EXISTS idx_messages_starred_cover ON messages(starred, sent_at_ms DESC, id ASC, account_id, folder, thread_id, unread, from_name, from_email, subject, snippet, has_att, has_inv) WHERE starred != 0;",
+          "CREATE INDEX IF NOT EXISTS idx_messages_thread_light_cover ON messages(thread_id, sent_at_ms ASC, id ASC, account_id, folder, unread, starred, from_name, from_email, subject, snippet, has_att, has_inv);",
+          "CREATE INDEX IF NOT EXISTS idx_messages_reconcile_cover ON messages(account_id, sent_at_ms ASC, id ASC, thread_id, message_id, in_reply_to, references_json);",
+          "CREATE INDEX IF NOT EXISTS idx_messages_unread_cover ON messages(unread, account_id, folder) WHERE unread != 0;",
+          "INSERT INTO schema_migrations VALUES(4," + now_ms.to_string() + ");",
         ] {
           match tx.exec(ddl) { Ok(_) => () Err(e) => return Err(map_sql_err(e)) }
         }

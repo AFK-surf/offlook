@@ -525,11 +525,13 @@ pub fn build_snapshot(
   selected_thread_id : Option[String],
   pending_undo_id : Option[Int64],
   pending_undo_label : Option[String],
+  starred_only~ : Bool = false,
 ) -> mail_core::MailboxSnapshot {
   let q_trimmed = search_text.trim().to_string()
   let searching = q_trimmed != ""
   let query = mail_core::parse_query(q_trimmed)
   let acct_msgs : Array[mail_core::Message] = []
+  let non_trash_acct_msgs : Array[mail_core::Message] = []
   for m in all_messages {
     let keep = match active_account_id {
       Some(aid) => m.account_id == aid
@@ -537,6 +539,16 @@ pub fn build_snapshot(
     }
     if keep {
       acct_msgs.push(m)
+      if m.folder != .Trash {
+        non_trash_acct_msgs.push(m)
+      }
+    }
+  }
+  let all_non_trash_threads = mail_core::build_threads(non_trash_acct_msgs)
+  let mut global_starred_count = 0
+  for th in all_non_trash_threads {
+    if th.starred {
+      global_starred_count = global_starred_count + 1
     }
   }
   let search_pool = if searching && !query.accounts.is_empty() { all_messages } else { acct_msgs }
@@ -546,11 +558,26 @@ pub fn build_snapshot(
       if (active_folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m) {
         matching_msgs.push(m)
       }
+    } else if starred_only {
+      if m.folder != .Trash {
+        matching_msgs.push(m)
+      }
     } else if m.folder == active_folder {
       matching_msgs.push(m)
     }
   }
-  let threads = mail_core::build_threads(matching_msgs)
+  let raw_threads = mail_core::build_threads(matching_msgs)
+  let threads : Array[mail_core::ThreadSummary] = if starred_only && !searching {
+    let out : Array[mail_core::ThreadSummary] = []
+    for th in raw_threads {
+      if th.starred {
+        out.push(th)
+      }
+    }
+    out
+  } else {
+    raw_threads
+  }
   let mut sel = selected_thread_id
   let mut sel_found = false
   match sel {
@@ -623,6 +650,9 @@ pub fn build_snapshot(
     accounts,
     active_account_id,
     active_folder,
+    starred_only,
+    starred_count: global_starred_count,
+    synced_message_count: acct_msgs.length(),
     search_text,
     threads,
     selected_thread_id: sel,
@@ -963,8 +993,15 @@ pub fn build_demo_state(
   let messages_ref : signals::Ref[Array[mail_core::Message]] = ui::ref_new(init_messages)
   let active_acct : signals::Ref[Option[String]] = ui::ref_new(None)
   let active_folder : signals::Ref[mail_core::FolderKind] = ui::ref_new(.Inbox)
+  let starred_only_ref : signals::Ref[Bool] = ui::ref_new(false)
   let search_text : signals::Ref[String] = ui::ref_new("")
   let selected_tid : signals::Ref[Option[String]] = ui::ref_new(None)
+  let selected_by_scope : Map[String, String] = Map::new()
+  let demo_scope_key = fn() -> String {
+    let f = if starred_only_ref.v { "starred" } else { folder_query_token(active_folder.v) }
+    let a = active_acct.v.unwrap_or("")
+    "\{f}|\{a}"
+  }
   let undo_stack : signals::Ref[mail_core::UndoStack] = ui::ref_new(mail_core::UndoStack::new())
   let undo_labels : Map[Int64, String] = Map::new()
   let pending_sends : signals::Ref[Array[DemoPendingSend]] = ui::ref_new([])
@@ -989,8 +1026,13 @@ pub fn build_demo_state(
       selected_tid.v,
       last_undo_id,
       last_undo_label,
+      starred_only=starred_only_ref.v,
     )
     selected_tid.v = next.selected_thread_id
+    match next.selected_thread_id {
+      Some(sid) => selected_by_scope.set(demo_scope_key(), sid)
+      None => ()
+    }
     next
   }
 
@@ -1064,16 +1106,23 @@ pub fn build_demo_state(
       .ReviewAgentDraft(_) | .ConfirmAgentDraft(_,_) | .DiscardAgentDraft(_) => ()
       .SelectAccount(aid) => {
         active_acct.v = aid
-        selected_tid.v = None
+        selected_tid.v = selected_by_scope.get(demo_scope_key())
         emit(.SnapshotUpdated(make_snap()))
       }
       .SelectFolder(folder) => {
+        starred_only_ref.v = false
         active_folder.v = folder
-        selected_tid.v = None
+        selected_tid.v = selected_by_scope.get(demo_scope_key())
+        emit(.SnapshotUpdated(make_snap()))
+      }
+      .SelectStarred(on) => {
+        starred_only_ref.v = on
+        selected_tid.v = selected_by_scope.get(demo_scope_key())
         emit(.SnapshotUpdated(make_snap()))
       }
       .SelectThread(tid) => {
         selected_tid.v = Some(tid)
+        selected_by_scope.set(demo_scope_key(), tid)
         mark_thread_read(tid)
         emit(.SnapshotUpdated(make_snap()))
       }
@@ -1217,6 +1266,8 @@ pub fn build_demo_state(
           }
           let scope_ok = if searching {
             (folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m)
+          } else if starred_only {
+            m.folder != .Trash
           } else {
             m.folder == folder
           }

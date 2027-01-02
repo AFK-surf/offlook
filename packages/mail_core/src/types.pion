@@ -74,7 +74,89 @@ pub enum SyncCursor {
 pub enum SyncStatus {
   Idle
   Syncing
+  Retrying(String)
   Error(String)
+}
+
+pub fn sync_error_is_rate_limit(msg : String) -> Bool {
+  let low = core_ascii_lower(msg)
+  low.contains("ratelimitexceeded") ||
+  low.contains("userratelimitexceeded") ||
+  low.contains("quota exceeded") ||
+  low.contains("http 429") ||
+  msg.contains("请求过于频繁") ||
+  msg.contains("同步配额") ||
+  msg.contains("同步限额")
+}
+
+pub fn sync_error_needs_reauth(msg : String) -> Bool {
+  if sync_error_is_rate_limit(msg) {
+    return false
+  }
+  let low = core_ascii_lower(msg)
+  msg.contains("授权已失效") ||
+  msg.contains("重新授权") ||
+  msg.contains("缺少 IMAP 密码") ||
+  low.contains("http 401") ||
+  low.contains("invalid_grant") ||
+  low.contains("unauthorized") ||
+  low.starts_with("auth:")
+}
+
+pub fn sync_error_is_transient(msg : String) -> Bool {
+  if sync_error_needs_reauth(msg) {
+    return false
+  }
+  if sync_error_is_rate_limit(msg) {
+    return true
+  }
+  let low = core_ascii_lower(msg)
+  msg.contains("自动重试") ||
+  msg.contains("自动续传") ||
+  msg.contains("网络波动") ||
+  low.contains("timeout") ||
+  low.contains("timed out") ||
+  low.contains("connection reset") ||
+  low.contains("unexpected eof") ||
+  low.contains("broken pipe") ||
+  low.contains("temporarily_unavailable") ||
+  low.contains("http 500") ||
+  low.contains("http 502") ||
+  low.contains("http 503") ||
+  low.contains("http 504")
+}
+
+pub fn format_sync_error_summary(msg : String) -> String {
+  let trimmed = msg.trim().to_string()
+  if trimmed == "" {
+    return "同步遇到未知问题"
+  }
+  if sync_error_is_rate_limit(trimmed) {
+    return "已达邮箱每分钟同步配额，后台稍后自动续传"
+  }
+  if sync_error_needs_reauth(trimmed) {
+    return "登录授权已失效，请重新授权"
+  }
+  if sync_error_is_transient(trimmed) {
+    return "网络连接波动，后台稍后自动重试"
+  }
+  let sb = StringBuilder::new()
+  let mut prev_ws = false
+  let mut i = 0
+  while i < trimmed.length() && sb.to_string().length() < 120 {
+    let b = trimmed[i]
+    if b == 10 || b == 13 || b == 9 || b == 32 {
+      if !prev_ws {
+        sb.write_byte(b' ')
+        prev_ws = true
+      }
+    } else {
+      sb.write_byte(b.to_byte())
+      prev_ws = false
+    }
+    i = i + 1
+  }
+  sb.to_string().trim().to_string()
 }
 
 #derive(Eq)

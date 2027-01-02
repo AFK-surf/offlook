@@ -120,6 +120,9 @@ test "0-account onboarding renders cleanly and auto-transitions to workspace whe
     pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
+    starred_only: false,
+    starred_count: 0,
+    synced_message_count: 0,
     search_text: "",
     threads: [],
     selected_thread_id: None,
@@ -885,6 +888,9 @@ test "Removing last account after Connected resets onboarding back to PickProvid
     pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
+    starred_only: false,
+    starred_count: 0,
+    synced_message_count: 0,
     search_text: "",
     threads: [],
     selected_thread_id: None,
@@ -1192,6 +1198,9 @@ test "O(1) windowed thread list handles 10,000 threads smoothly with laid==0 and
     pending_drafts: [],
     active_account_id: None,
     active_folder: .Inbox,
+    starred_only: false,
+    starred_count: 0,
+    synced_message_count: 2500,
     search_text: "",
     threads,
     selected_thread_id: Some("t-0"),
@@ -2003,17 +2012,17 @@ test "P1-3: Unread and Starred filters reconcile selection, never trash hidden t
   t.tap_text("已加星")
   step_frames(t)
   assert_not_contains_text(t, "全部标为已读")
-  let unread_before_star_shift_i = unread_in_view(state.snapshot.untracked())
+  let unread_before_star_shift_i = folder_unread_count(state.snapshot.untracked(), .Inbox)
   assert(unread_before_star_shift_i > 0)
   // Pressing Shift+I under 已加星 with 0 unread starred threads must NOT mark unstarred Inbox emails read!
   t.key(ui::key_of_char('i'), mods=ui::mod_shift_key)
   step_frames(t)
-  if unread_in_view(state.snapshot.untracked()) != unread_before_star_shift_i {
+  if folder_unread_count(state.snapshot.untracked(), .Inbox) != unread_before_star_shift_i {
     panic("Shift+I under 已加星 must NOT mark hidden unstarred unread threads as read")
   }
 
-  // Now press J to select starred tid0, mark it unread -> Shift+I under 已加星 marks ONLY tid0 read!
-  t.key(ui::key_of_char('j'))
+  // Now select starred tid0, mark it unread -> Shift+I under 已加星 marks ONLY tid0 read!
+  state.select_thread(tid0)
   step_frames(t)
   t.key(ui::key_of_char('u'))
   step_frames(t)
@@ -2023,8 +2032,8 @@ test "P1-3: Unread and Starred filters reconcile selection, never trash hidden t
   if state.visible_unread_count_untracked() != 0 {
     panic("expected Shift+I under 已加星 to mark starred unread thread read")
   }
-  if unread_in_view(state.snapshot.untracked()) != unread_before_star_shift_i {
-    panic("expected Shift+I under 已加星 to leave all \{unread_before_star_shift_i} unstarred unread threads untouched, got \{unread_in_view(state.snapshot.untracked())}")
+  if folder_unread_count(state.snapshot.untracked(), .Inbox) != unread_before_star_shift_i {
+    panic("expected Shift+I under 已加星 to leave all \{unread_before_star_shift_i} unstarred unread threads untouched, got \{folder_unread_count(state.snapshot.untracked(), .Inbox)}")
   }
   t.dispose()
 }
@@ -2586,5 +2595,77 @@ test "R4 P2-1: is_valid_email rejects empty domain/local labels and leading/trai
   t.key(ui::key_code_enter, mods=ui::mod_cmd)
   step_frames(t)
   assert(sent.is_empty() && state.compose_cc_error.untracked())
+  t.dispose()
+}
+
+test "UX Phase 1: 0ms optimistic sidebar/thread navigation, cross-folder Starred, and rate-limit vs re-auth modal" {
+  // 1. 0ms optimistic highlight BEFORE async worker responds
+  let base_snap = demo_snapshot()
+  let cmds : Array[mail_core::AppCommand] = []
+  let async_state = MailUiState::new(
+    snapshot=signals::signal(base_snap),
+    on_command=fn(c) { cmds.push(c) },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+  )
+  let t0 = make_tester(async_state, body_slot=demo_body_slot())
+  step_frames(t0)
+  t0.tap_text("已发送")
+  assert(async_state.effective_folder_untracked() == .Sent)
+  t0.tap_text("已加星")
+  assert(async_state.effective_starred_only_untracked())
+  t0.dispose()
+
+  // 2. Cross-folder Starred keeps archived starred thread visible & preserves starred_count across folders
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+  let init_starred = state.snapshot.untracked().starred_count
+  assert(init_starred >= 1)
+  t.tap_text("已加星")
+  step_frames(t)
+  let starred_tid = state.snapshot.untracked().threads[0].thread_id
+  // Archive the starred thread -> it MUST remain visible inside 已加星!
+  state.select_thread(starred_tid)
+  step_frames(t)
+  t.key(ui::key_of_char('e'))
+  step_frames(t)
+  let mut still_in_starred = false
+  for th in state.visible_threads_untracked() {
+    if th.thread_id == starred_tid && th.folder == .Archive {
+      still_in_starred = true
+    }
+  }
+  assert(still_in_starred)
+  // Switching to 已发送 keeps global starred_count pill accurate
+  t.tap_text("已发送")
+  step_frames(t)
+  assert(state.snapshot.untracked().starred_count == init_starred)
+
+  // 3. Manage Accounts modal separates rate-limit backoff (立即同步, no 重新授权) from 401 auth error (重新授权)
+  let cur = state.snapshot.untracked()
+  let rl_acct = mail_core::Account::{
+    ..cur.accounts[0],
+    status: .Error("http 403: {\n  \"error\": { \"reason\": \"rateLimitExceeded\" }\n}"),
+  }
+  let auth_acct = mail_core::Account::{
+    ..cur.accounts[1],
+    status: .Error("授权已失效，请重新授权"),
+  }
+  let patched_accts : Array[mail_core::Account] = [rl_acct]
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, accounts: patched_accts }))
+  state.open_manage_accounts()
+  t.advance(350.0)
+  step_frames(t)
+  assert_contains_text(t, "已达邮箱每分钟同步配额，后台稍后自动续传")
+  assert_contains_text(t, "立即同步")
+  assert_not_contains_text(t, "重新授权")
+  assert_not_contains_text(t, "http 403")
+  assert_comma_clean(t, "manage-accounts-ratelimit")
+
+  state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..cur, accounts: [auth_acct] }))
+  step_frames(t)
+  assert_contains_text(t, "重新授权")
+  assert_comma_clean(t, "manage-accounts-reauth")
   t.dispose()
 }
