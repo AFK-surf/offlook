@@ -67,6 +67,7 @@ fn agent_banner(parent : view::View, state : MailUiState) -> Unit {
               invar_icons::sparkles(),
               14.0,
               fn() { comma_ui::colors().button_primary_bg },
+              hover=fn() { row.pointed() },
             )
 
             let _ = row.box(fn(lbl : view::View) -> Unit {
@@ -144,6 +145,7 @@ fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraf
         invar_icons::sparkles(),
         14.0,
         fn() { comma_ui::colors().button_primary_bg },
+        hover=fn() { box.pointed() },
       )
       let _ = comma_ui::text_node(
         head,
@@ -295,7 +297,7 @@ fn mount_agent_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
           )
         })
 
-        let _ = comma_ui::button_node(
+        let _ = iv_button_node(
           row,
           fn() { "复制" },
           fn() {
@@ -303,8 +305,10 @@ fn mount_agent_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit {
               state.notices.show(fn() { if ok { "已复制" } else { "复制失败" } }, id="agent-copy")
             })
           },
+          invar_icons::copy(),
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
           size=comma_ui::Size::Xs,
+          icon_side=14.0,
         )
       })
 

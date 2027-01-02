@@ -23,11 +23,11 @@ rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
 subdir = "packages/collections"
 
 [[package]]
-name = "comma_icons"
-git = "https://github.com/AFK-surf/invar-comma.git"
-ref = "rev:99c7843973e23e367933afbaae597061fa7a503a"
-rev = "99c7843973e23e367933afbaae597061fa7a503a"
-subdir = "packages/comma_icons"
+name = "color"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+subdir = "packages/color"
 
 [[package]]
 name = "comma_tokens"
@@ -49,6 +49,20 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/crypto"
+
+[[package]]
+name = "desktop_tokens"
+git = "https://github.com/AFK-surf/invar-ui.git"
+ref = "rev:759cb301a07009874ced3837cb1ab811ed26316a"
+rev = "759cb301a07009874ced3837cb1ab811ed26316a"
+subdir = "packages/desktop_tokens"
+
+[[package]]
+name = "desktop_ui"
+git = "https://github.com/AFK-surf/invar-ui.git"
+ref = "rev:759cb301a07009874ced3837cb1ab811ed26316a"
+rev = "759cb301a07009874ced3837cb1ab811ed26316a"
+subdir = "packages/desktop_ui"
 
 [[package]]
 name = "dmath"
@@ -114,6 +128,13 @@ rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
 subdir = "packages/headless"
 
 [[package]]
+name = "headless_core"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+subdir = "packages/headless_core"
+
+[[package]]
 name = "host"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
@@ -147,6 +168,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/ical"
+
+[[package]]
+name = "icons"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+subdir = "packages/icons"
 
 [[package]]
 name = "invar_icons"
@@ -303,11 +331,25 @@ rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
 subdir = "packages/ui"
 
 [[package]]
+name = "ui_context"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
+subdir = "packages/ui_context"
+
+[[package]]
 name = "ui_svg"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
 rev = "d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f"
 subdir = "packages/ui_svg"
+
+[[package]]
+name = "unicode_props"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
+subdir = "packages/unicode_props"
 
 [[package]]
 name = "updater"

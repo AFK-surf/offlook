@@ -888,7 +888,13 @@ fn demo_blocked_image_box(parent : view::View, w : Double, h : Double, alt : Str
     .center()
     .gap(view::Live::Is(6.0))
 
-    let _ = iv_icon_node(ph, invar_icons::image(), 18.0, fn() { comma_ui::colors().text_tertiary })
+    let _ = iv_icon_node(
+      ph,
+      invar_icons::image(),
+      18.0,
+      fn() { comma_ui::colors().text_tertiary },
+      hover=fn() { ph.pointed() },
+    )
     if show_text {
       let _ = comma_ui::text_node(ph, fn() { alt }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
     }

@@ -1,7 +1,11 @@
-///| Native vector iconography and brand/file marks for Offlook built on `invar_icons` + `invar_logos`.
+///| Dynamic part-by-part vector iconography and brand/file marks for Offlook built on
+///| `AFK-surf/invar-ui` (`desktop_ui::AnimatedGlyph`, `desktop_ui::IconTurnGlyph`, `invar_icons`, `invar_logos`).
 
-import "comma_icons"
+import "comma_tokens"
 import "comma_ui"
+import "desktop_tokens"
+import "desktop_ui"
+import "headless"
 import "invar_icons"
 import "invar_logos"
 import "mail_core"
@@ -11,7 +15,6 @@ import "ui_svg"
 import "view"
 
 let iv_shape_cache : Map[Int64, Array[paint::Shape]] = Map::new()
-let iv_comma_cache : Map[Int, comma_icons::Icon] = Map::new()
 
 fn iv_shape_cache_key(icon_id : Int, size : Double) -> Int64 {
   let qs = (size * 100.0 + 0.5).to_int64()
@@ -43,7 +46,7 @@ pub fn iv_shapes_at(icon : invar_icons::Icon, size : Double) -> Array[paint::Sha
   }
 }
 
-///| Renders an `invar_icons::Icon` directly as GPU-tessellated `paint::Shape` outlines tinted by `ink`.
+///| Renders a dynamic `invar_icons::Icon` powered by `desktop_ui::AnimatedGlyph` (`laid == 0`, `idle == 0`).
 #render_thread
 pub fn iv_icon_node(
   parent : view::View,
@@ -51,132 +54,314 @@ pub fn iv_icon_node(
   size : Double,
   ink : () -> Int64,
   label~ : String = "",
+  hover? : () -> Bool,
+  press? : () -> Bool,
+  act? : () -> Bool,
+  active? : () -> Bool,
+  done? : () -> Int,
+  brisk~ : Bool = false,
 ) -> view::View {
-  let shapes = iv_shapes_at(icon, size)
-  let mut node : Option[view::View] = None
-  let _ = parent.box(fn(b : view::View) -> Unit {
-    let _ = b
-    .fixed(size, size)
-    .shrink(view::Live::Is(0.0))
-    .points(view::Live::Is(false))
-    .shapes(view::Live::Is(shapes))
-    .tint(view::Live::By(ink))
-    if label != "" {
-      let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
-    }
-    node = Some(b)
-  })
-  node.unwrap_or(parent)
+  let b = desktop_ui::AnimatedGlyph(
+    parent,
+    name=icon,
+    size=size,
+    ink_by=ink,
+    hover?=hover,
+    press?=press,
+    act?=act,
+    active?=active,
+    done?=done,
+    brisk=brisk,
+    style=desktop_tokens::IconStyle::Invar,
+  )
+  if label != "" {
+    let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+  }
+  b
 }
 
-fn iv_svg_num(v : Double) -> String {
-  let n = (v.abs() * 100.0 + 0.5).to_int()
-  let whole = n / 100
-  let frac = n % 100
-  let sign = if v < 0.0 && n > 0 { "-" } else { "" }
-  if frac == 0 {
-    "\{sign}\{whole}"
-  } else if frac % 10 == 0 {
-    "\{sign}\{whole}.\{frac / 10}"
-  } else if frac < 10 {
-    "\{sign}\{whole}.0\{frac}"
+///| Smoothly morphing disclosure chevron (`chevron-down` <-> `chevron-up`) via `desktop_ui::IconTurn::Unfold`.
+#render_thread
+pub fn iv_unfold_icon_node(
+  parent : view::View,
+  open : () -> Bool,
+  size : Double,
+  ink : () -> Int64,
+) -> view::View {
+  desktop_ui::IconTurnGlyph(
+    parent,
+    turn=desktop_ui::IconTurn::Unfold(open),
+    size=size,
+    ink_by=ink,
+  )
+}
+
+///| Smoothly morphing copy -> check glyph (`copy` <-> `check`) via `desktop_ui::IconTurn::CopyCheck`.
+#render_thread
+pub fn iv_copy_icon_node(
+  parent : view::View,
+  copied : () -> Bool,
+  size : Double,
+  ink : () -> Int64,
+) -> view::View {
+  desktop_ui::IconTurnGlyph(
+    parent,
+    turn=desktop_ui::IconTurn::CopyCheck(copied),
+    size=size,
+    ink_by=ink,
+  )
+}
+
+///| Dynamic leading icon closure for `comma_ui::menu_item` and `comma_ui::menu_submenu`.
+///| Triggers `AnimatedGlyph`'s part-by-part act whenever the menu row is hovered.
+#render_thread
+pub fn iv_menu_lead(
+  icon : invar_icons::Icon,
+  danger~ : Bool = false,
+  active? : () -> Bool,
+) -> (view::View) -> Unit {
+  fn(lead : view::View) -> Unit {
+    let _ = desktop_ui::AnimatedGlyph(
+      lead,
+      name=icon,
+      size=16.0,
+      ink_by=fn() {
+        let c = comma_ui::colors()
+        if danger {
+          c.text_error_primary
+        } else if lead.pointed() {
+          c.fg_secondary
+        } else {
+          c.text_secondary
+        }
+      },
+      hover=fn() { lead.pointed() },
+      active?=active,
+      style=desktop_tokens::IconStyle::Invar,
+    )
+  }
+}
+
+///| Comma-styled button whose leading icon is a live `desktop_ui::AnimatedGlyph` driven by button hover/focus/press.
+#render_thread
+pub fn iv_button_node(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  leading : invar_icons::Icon,
+  hierarchy~ : comma_ui::Hierarchy = comma_ui::Hierarchy::SecondaryGray,
+  size~ : comma_ui::Size = comma_ui::Size::Xs,
+  icon_only~ : Bool = false,
+  disabled? : () -> Bool,
+  full_width~ : Bool = false,
+  height? : Double,
+  words? : comma_tokens::TypeRole,
+  icon_side? : Double,
+  corner? : Double,
+  rest_ink? : () -> Int64,
+  hover_ground? : () -> Int64,
+  active? : () -> Bool,
+) -> view::View {
+  let is_disabled = match disabled {
+    Some(d) => d
+    None => fn() { false }
+  }
+  let h = height.unwrap_or(
+    match size {
+      .Xs => 28.0
+      .Sm => 34.0
+      .Md => 36.0
+      .Lg => 40.0
+    },
+  )
+  let glyph_sz = icon_side.unwrap_or(15.0)
+  let role = words.unwrap_or(comma_tokens::type_small)
+  let rad = corner.unwrap_or(if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md })
+  let pad_x = if icon_only {
+    0.0
   } else {
-    "\{sign}\{whole}.\{frac}"
-  }
-}
-
-fn iv_outlines_path_d(outlines : Array[(Array[Double], Bool)]) -> String {
-  let sb = StringBuilder::new()
-  for run in outlines {
-    let pts = run.0
-    let closed = run.1
-    let count = pts.length() / 2
-    if count <= 0 {
-      continue
+    match size {
+      .Xs => 8.0
+      .Sm => 12.0
+      .Md => 14.0
+      .Lg => 16.0
     }
-    sb.write_char('M')
-    sb.write_string(iv_svg_num(pts[0]))
-    sb.write_char(' ')
-    sb.write_string(iv_svg_num(pts[1]))
-    if count == 1 {
-      sb.write_string("L")
-      sb.write_string(iv_svg_num(pts[0] + 0.01))
-      sb.write_char(' ')
-      sb.write_string(iv_svg_num(pts[1]))
-    } else {
-      for i in 1..<count {
-        sb.write_char('L')
-        sb.write_string(iv_svg_num(pts[2 * i]))
-        sb.write_char(' ')
-        sb.write_string(iv_svg_num(pts[2 * i + 1]))
+  }
+  headless::button(
+    parent,
+    label,
+    fn(_v : view::View) { on_press() },
+    disabled=is_disabled,
+    fn(v : view::View, b : headless::Button) -> Unit {
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .height(view::Live::Is(Some(h)))
+      .padding(view::Live::Is((pad_x, 0.0, pad_x, 0.0)))
+      .gap(view::Live::Is(if icon_only { 0.0 } else { 6.0 }))
+      .shrink(view::Live::Is(0.0))
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=is_disabled) }))
+      if full_width {
+        let _ = v.fills_across(view::Live::Is(true))
       }
-    }
-    if closed {
-      sb.write_char('Z')
-    }
-  }
-  sb.to_string()
-}
+      if icon_only {
+        let _ = v.width(view::Live::Is(Some(h)))
+      }
 
-///| Converts an `invar_icons::Icon` into a `24x24` `currentColor` SVG descriptor for `comma_ui` controls
-///| (`button_node`, `menu_item`, `shell_icon_button_node`), cached by `icon.id`.
-pub fn iv_comma_icon(icon : invar_icons::Icon) -> comma_icons::Icon {
-  match iv_comma_cache.get(icon.id) {
-    Some(hit) => hit
-    None => {
-      let shapes = invar_icons::invar_draw(
-        icon,
-        1.0,
-        255L,
-        2.0,
-        invar_icons::InvarLook::usual(),
-        optical=true,
+      let is_hot = fn() -> Bool { !is_disabled() && (v.pointed() || v.focus_shown()) }
+      let is_down = fn() -> Bool { !is_disabled() && b.pressed() }
+
+      let ground_fn = fn() -> Int64 {
+        let c = comma_ui::colors()
+        let (rest0, on0) = comma_ui::button_looks(hierarchy, c)
+        if is_disabled() {
+          match hierarchy {
+            .Primary | .SecondaryGray | .SecondaryColor | .Destructive => c.bg_disabled
+            _ => 0L
+          }
+        } else if is_hot() || is_down() {
+          match hover_ground {
+            Some(hg) => hg()
+            None => on0.0
+          }
+        } else {
+          rest0.0
+        }
+      }
+
+      let has_edge = match hierarchy {
+        .Primary | .SecondaryGray | .SecondaryColor | .Destructive => true
+        _ => false
+      }
+      let surf = hierarchy.surface()
+      if has_edge {
+        comma_ui::face(
+          v,
+          fn() { rad },
+          ground_fn,
+          edge=fn() {
+            let c = comma_ui::colors()
+            let (rest0, on0) = comma_ui::button_looks(hierarchy, c)
+            (
+              comma_tokens::border_width_default,
+              if is_disabled() {
+                c.border_secondary
+              } else if is_hot() || is_down() {
+                on0.1
+              } else {
+                rest0.1
+              },
+            )
+          },
+          shadow=fn() {
+            if !is_disabled() && !is_down() {
+              comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+            } else {
+              []
+            }
+          },
+          gradient?=if surf == comma_ui::Surface::Lit {
+            Some(fn() { if !is_disabled() && !is_down() { Some(comma_ui::surface_sheen()) } else { None } })
+          } else {
+            None
+          },
+          insets=fn() {
+            if is_disabled() { [] } else { comma_ui::surface_insets(surf, is_down(), comma_ui::is_dark()) }
+          },
+          radius=rad,
+        )
+      } else {
+        comma_ui::face(v, fn() { rad }, ground_fn, radius=rad)
+      }
+
+      let ink_fn = fn() -> Int64 {
+        let c = comma_ui::colors()
+        if is_disabled() {
+          return c.text_disabled
+        }
+        let (rest0, on0) = comma_ui::button_looks(hierarchy, c)
+        if is_hot() || is_down() {
+          on0.2
+        } else {
+          match rest_ink {
+            Some(ri) => ri()
+            None => rest0.2
+          }
+        }
+      }
+
+      let _ = desktop_ui::AnimatedGlyph(
+        v,
+        name=leading,
+        size=glyph_sz,
+        ink_by=ink_fn,
+        hover=is_hot,
+        press=is_down,
+        active?=active,
+        style=desktop_tokens::IconStyle::Invar,
       )
-      let sb = StringBuilder::new()
-      sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\">")
-      for sh in shapes {
-        let d = iv_outlines_path_d(sh.outlines)
-        if d == "" {
-          continue
-        }
-        if sh.fill != 0L {
-          let alpha = (sh.fill & 255L).to_double() / 255.0
-          sb.write_string("<path d=\"")
-          sb.write_string(d)
-          sb.write_string("\" fill=\"currentColor\"")
-          if sh.even_odd {
-            sb.write_string(" fill-rule=\"evenodd\" clip-rule=\"evenodd\"")
-          }
-          if alpha < 0.995 {
-            sb.write_string(" fill-opacity=\"")
-            sb.write_string(iv_svg_num(alpha))
-            sb.write_string("\"")
-          }
-          sb.write_string("/>")
-        }
-        if sh.stroke != 0L && sh.width > 0.0 {
-          let alpha = (sh.stroke & 255L).to_double() / 255.0
-          sb.write_string("<path d=\"")
-          sb.write_string(d)
-          sb.write_string("\" stroke=\"currentColor\" stroke-width=\"")
-          sb.write_string(iv_svg_num(sh.width))
-          sb.write_string("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
-          if alpha < 0.995 {
-            sb.write_string(" stroke-opacity=\"")
-            sb.write_string(iv_svg_num(alpha))
-            sb.write_string("\"")
-          }
-          sb.write_string("/>")
-        }
+
+      if !icon_only {
+        let _ = v.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .padding(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .words(view::Live::By(label), look=comma_ui::words_in(role, weight=comma_tokens::weight_medium, max_lines=1))
+          .ink(view::Live::By(ink_fn))
+        })
       }
-      sb.write_string("</svg>")
-      let res = comma_icons::Icon::{ view: 24.0, svg: sb.to_string() }
-      if iv_comma_cache.length() < 512 {
-        iv_comma_cache.set(icon.id, res)
+
+      let ring = match hierarchy {
+        .Primary | .SecondaryColor => comma_ui::focus_ink_brand()
+        _ => comma_ui::focus_ink_gray()
       }
-      res
-    }
-  }
+      comma_ui::ring_node(v, ink=ring)
+    },
+  )
+}
+
+///| Compact 28x28 shell icon button (footer theme toggle & settings gear) powered by `desktop_ui::AnimatedGlyph`.
+#render_thread
+pub fn iv_shell_icon_button_node(
+  parent : view::View,
+  icon : invar_icons::Icon,
+  label : () -> String,
+  on_press : () -> Unit,
+  active? : () -> Bool,
+) -> view::View {
+  headless::button(
+    parent,
+    label,
+    fn(_v : view::View) { on_press() },
+    fn(v : view::View, b : headless::Button) -> Unit {
+      let _ = v
+      .fixed(28.0, 28.0)
+      .shrink(view::Live::Is(0.0))
+      .center()
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+      .ground(view::Live::By(fn() {
+        if b.pressed() || v.pointed() { comma_ui::colors().sidebar_bg_item } else { 0L }
+      }))
+
+      let _ = desktop_ui::AnimatedGlyph(
+        v,
+        name=icon,
+        size=16.0,
+        ink_by=fn() {
+          let c = comma_ui::colors()
+          if v.pointed() || b.pressed() { c.text_primary } else { c.sidebar_icon_secondary }
+        },
+        hover=fn() { v.pointed() || v.focus_shown() },
+        press=fn() { b.pressed() },
+        active?=active,
+        style=desktop_tokens::IconStyle::Invar,
+      )
+      comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
+    },
+  )
 }
 
 ///| High-contrast (>= 4.5:1 light & dark) amber ink for starred indicators.
@@ -223,12 +408,13 @@ pub fn provider_color_icon(
   parent : view::View,
   provider : mail_core::ProviderKind,
   size~ : Double = 14.0,
+  hover? : () -> Bool,
 ) -> Unit {
   match provider {
     .Gmail => iv_logo_node(parent, invar_logos::gmail_logo(), size)
     .Outlook => iv_logo_node(parent, invar_logos::microsoft_outlook_logo(), size)
     .Imap => {
-      let _ = iv_icon_node(parent, invar_icons::cloud(), size, imap_cloud_ink)
+      let _ = iv_icon_node(parent, invar_icons::cloud(), size, imap_cloud_ink, hover?=hover)
     }
   }
 }
@@ -239,11 +425,12 @@ pub fn provider_color_icon_by(
   parent : view::View,
   provider_by : () -> mail_core::ProviderKind,
   size~ : Double = 14.0,
+  hover? : () -> Bool,
 ) -> Unit {
   parent.pick(
     provider_by,
     fn(at : view::View, p : mail_core::ProviderKind) -> Unit {
-      provider_color_icon(at, p, size~)
+      provider_color_icon(at, p, size~, hover?=hover)
     },
     at_once=true,
     contents=true,
@@ -329,13 +516,14 @@ fn file_icon_and_palette(filename : String, mime : String) -> (invar_icons::Icon
   }
 }
 
-///| Colored file-type badge icon (PDF, DOCX, XLSX, ZIP, images, code, etc.) built on `invar_icons`.
+///| Colored file-type badge icon (PDF, DOCX, XLSX, ZIP, images, code, etc.) built on `AnimatedGlyph`.
 #render_thread
 pub fn file_type_icon_node(
   parent : view::View,
   filename : String,
   mime : String,
   size~ : Double = 28.0,
+  hover? : () -> Bool,
 ) -> Unit {
   let (ic, light_ink, dark_ink, light_bg, dark_bg) = file_icon_and_palette(filename, mime)
   let glyph_size = (size * 0.64).round()
@@ -344,16 +532,17 @@ pub fn file_type_icon_node(
     let _ = tile
     .fixed(size, size)
     .shrink(view::Live::Is(0.0))
-    .points(view::Live::Is(false))
     .radius(view::Live::Is(corner))
     .ground(view::Live::By(fn() { if comma_ui::is_dark() { dark_bg } else { light_bg } }))
     .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
     .center()
+    let hot = hover.unwrap_or(fn() { tile.pointed() })
     let _ = iv_icon_node(
       tile,
       ic,
       glyph_size,
       fn() { if comma_ui::is_dark() { dark_ink } else { light_ink } },
+      hover=hot,
     )
   })
 }
@@ -560,12 +749,13 @@ pub fn offlook_app_icon(parent : view::View, size~ : Double = 44.0) -> Unit {
 }
 
 ///| Provider vector icon inside a clean, theme-aware rounded tray (`36x36` in pickers, `28x28` in
-///| Manage Accounts & OAuth waiting state) built on `invar_logos` + `invar_icons`.
+///| Manage Accounts & OAuth waiting state) built on `invar_logos` + `AnimatedGlyph`.
 #render_thread
 pub fn provider_icon_badge(
   parent : view::View,
   kind : AddAccountKind,
   size~ : Double = 36.0,
+  hover? : () -> Bool,
 ) -> Unit {
   let glyph_size = (size * 0.56).round()
   let corner = if size >= 34.0 { 8.0 } else { 6.0 }
@@ -585,7 +775,8 @@ pub fn provider_icon_badge(
       .Google => iv_logo_node(tray, invar_logos::google_logo(), glyph_size)
       .Microsoft => iv_logo_node(tray, invar_logos::microsoft_logo(), glyph_size)
       .Imap => {
-        let _ = iv_icon_node(tray, invar_icons::cloud(), glyph_size, imap_cloud_ink)
+        let hot = hover.unwrap_or(fn() { tray.pointed() })
+        let _ = iv_icon_node(tray, invar_icons::cloud(), glyph_size, imap_cloud_ink, hover=hot)
       }
     }
   })

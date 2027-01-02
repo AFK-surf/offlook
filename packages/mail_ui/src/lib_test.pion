@@ -51,8 +51,8 @@ fn assert_comma_clean(t : ui::Tester, label : String) -> Unit {
 }
 
 fn assert_idle_and_laid_zero(t : ui::Tester, label : String) -> Unit {
-  // Let any enter/mount transition settle cleanly
-  t.advance(450.0)
+  // Let any enter/mount or AnimatedGlyph transition settle cleanly
+  t.advance(800.0)
   step_frames(t)
   t.assert_idle()
   t.frame()
@@ -2914,11 +2914,25 @@ test "100x UX Phase 3: boot_loading zero onboarding flash, single-scrollbar flex
       }
       None => panic("expected folder icon " + ic.name + " to provide a solid .filled() variant")
     }
-    let bridged = iv_comma_icon(ic)
-    assert(bridged.view == 24.0 && bridged.svg.contains("<path "))
   }
+  // Trigger dynamic `AnimatedGlyph` solar-eclipse morph (`sun` Light -> Dark):
+  // verify it schedules active animation frames (`wanted_after` finite), animates with `laid == 0`,
+  // and settles cleanly to `idle == 0` with zero WCAG contrast faults.
+  assert_idle_and_laid_zero(ts, "animated-glyphs-pre-morph")
   s_single.theme_mode.set(ThemeMode::Dark)
-  step_frames(ts)
+  ts.frame()
+  if !ts.wanted_after().is_finite() {
+    panic("expected AnimatedGlyph solar-eclipse morph to schedule live animation frames on ThemeMode toggle")
+  }
+  ts.advance(80.0)
+  ts.frame()
+  let mid_perf = ts.frame_perf()
+  let mid_laid = if mid_perf.tree_laid > mid_perf.laid { mid_perf.tree_laid } else { mid_perf.laid }
+  if mid_laid != 0 {
+    panic("expected AnimatedGlyph mid-morph frame to run with laid == 0, got \{mid_laid}")
+  }
+  assert_comma_clean(ts, "invar-icons-dark-mode-mid-morph")
+  assert_idle_and_laid_zero(ts, "animated-glyphs-settled")
   assert_comma_clean(ts, "invar-icons-dark-mode")
   ts.dispose()
 }
