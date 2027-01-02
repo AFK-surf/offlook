@@ -2612,6 +2612,11 @@ test "100x e2e: snapshot_delta >20x wire compression, boot_snapshot.json Frame-0
         }
       }
       assert(has_selected_row)
+      let (def_collapsed, def_theme) = load_ui_prefs_file(data_dir)
+      assert(!def_collapsed && def_theme == mail_ui::ThemeMode::System)
+      save_ui_prefs_file(data_dir, encode_ui_prefs(true, mail_ui::ThemeMode::Dark))
+      let (saved_collapsed, saved_theme) = load_ui_prefs_file(data_dir)
+      assert(saved_collapsed && saved_theme == mail_ui::ThemeMode::Dark)
     }
     None => {
       e2e_cleanup(root_dir)
