@@ -15,8 +15,21 @@ import "ui"
 import "ui_svg"
 import "view"
 
+///| Mouse-gated hover predicate matching `comma_ui::lit` (never sticks on touch `Pointing::Finger`).
+#render_thread
+pub fn pointer_hovered(v : view::View) -> Bool {
+  ui::pointing() == ui::Pointing::Mouse && v.pointed()
+}
+
+///| Mouse-gated subtree hover predicate for interactive container rows (`Pointing::Mouse` only).
+#render_thread
+pub fn pointer_hovered_in(v : view::View) -> Bool {
+  ui::pointing() == ui::Pointing::Mouse && v.pointed_in()
+}
+
 ///| Zero-idle-cost lazy hover/press mix (`0.0 .. 1.0`): allocates `comma_ui::Eased` only on first hover/focus/press
 ///| so unhovered virtual list rows and idle toolbar buttons allocate zero timers (`laid == 0`, `idle == 0`).
+///| Starts strictly at `0.0` before the first eased tick (never flashes `1.0 -> 0.0 -> ...`).
 #render_thread
 pub fn lazy_hover_mix(
   v : view::View,
@@ -24,11 +37,14 @@ pub fn lazy_hover_mix(
   ms_in~ : Double = 120.0,
   ms_out~ : Double = 80.0,
 ) -> () -> Double {
-  let eased : signals::Ref[Option[comma_ui::Eased]] = signals::ref_new(None)
+  let init_on = signals::untracked(hot)
+  let eased : signals::Signal[Option[comma_ui::Eased]] = signals::signal_ref(
+    if init_on { Some(comma_ui::Eased::new(1.0)) } else { None },
+  )
   v.reacts(
     hot,
     fn(on : Bool) -> Unit {
-      match eased.v {
+      match eased.untracked() {
         Some(e) =>
         if on {
           e.go(v, 1.0, ms_in, comma_tokens::ease_smooth_out)
@@ -38,18 +54,17 @@ pub fn lazy_hover_mix(
         None =>
         if on {
           let e = comma_ui::Eased::new(0.0)
-          eased.v = Some(e)
           e.go(v, 1.0, ms_in, comma_tokens::ease_smooth_out)
+          eased.set(Some(e))
         }
       }
     },
     at_start=false,
   )
   fn() -> Double {
-    let on = hot()
-    match eased.v {
+    match eased.get() {
       Some(e) => e.shown(v)
-      None => if on { 1.0 } else { 0.0 }
+      None => 0.0
     }
   }
 }
@@ -124,38 +139,6 @@ pub fn slide_fade_motion(
   fn() -> Double { e.shown(v) }
 }
 
-let iv_shape_cache : Map[Int64, Array[paint::Shape]] = Map::new()
-
-fn iv_shape_cache_key(icon_id : Int, size : Double) -> Int64 {
-  let qs = (size * 100.0 + 0.5).to_int64()
-  (icon_id.to_int64() << 20) | (qs & 0xFFFFFL)
-}
-
-pub fn iv_shapes_at(icon : invar_icons::Icon, size : Double) -> Array[paint::Shape] {
-  if size <= 0.0 {
-    return []
-  }
-  let key = iv_shape_cache_key(icon.id, size)
-  match iv_shape_cache.get(key) {
-    Some(hit) => hit
-    None => {
-      let pen = invar_icons::invar_pen(2.0, size)
-      let shapes = invar_icons::invar_draw(
-        icon,
-        size / 24.0,
-        255L,
-        pen,
-        invar_icons::InvarLook::usual(),
-        optical=true,
-      )
-      if iv_shape_cache.length() < 1024 {
-        iv_shape_cache.set(key, shapes)
-      }
-      shapes
-    }
-  }
-}
-
 ///| Renders a dynamic `invar_icons::Icon` powered by `desktop_ui::AnimatedGlyph` (`laid == 0`, `idle == 0`).
 #render_thread
 pub fn iv_icon_node(
@@ -206,46 +189,31 @@ pub fn iv_unfold_icon_node(
   )
 }
 
-///| Smoothly morphing copy -> check glyph (`copy` <-> `check`) via `desktop_ui::IconTurn::CopyCheck`.
-#render_thread
-pub fn iv_copy_icon_node(
-  parent : view::View,
-  copied : () -> Bool,
-  size : Double,
-  ink : () -> Int64,
-) -> view::View {
-  desktop_ui::IconTurnGlyph(
-    parent,
-    turn=desktop_ui::IconTurn::CopyCheck(copied),
-    size=size,
-    ink_by=ink,
-  )
-}
-
-///| Dynamic leading icon closure for `comma_ui::menu_item` and `comma_ui::menu_submenu`.
-///| Triggers `AnimatedGlyph`'s part-by-part act whenever the menu row is hovered.
+///| Leading icon closure for `comma_ui::menu_item` and `comma_ui::menu_submenu`.
+///| Reads hover/press exclusively from the parent menu row (`lead.parent()`) via `comma_ui::lit` so `lead` never
+///| hijacks `tree.pointed`, and intentionally omits `hover=` on `AnimatedGlyph` (static menu icons never morph on pass).
 #render_thread
 pub fn iv_menu_lead(
   icon : invar_icons::Icon,
   danger~ : Bool = false,
+  disabled~ : Bool = false,
   active? : () -> Bool,
 ) -> (view::View) -> Unit {
   fn(lead : view::View) -> Unit {
+    let row = lead.parent()
+    let row_hovered = fn() -> Bool {
+      match row {
+        Some(r) => comma_ui::lit(r, fn() { !disabled })
+        None => false
+      }
+    }
     let _ = desktop_ui::AnimatedGlyph(
       lead,
       name=icon,
       size=16.0,
       ink_by=fn() {
-        let c = comma_ui::colors()
-        if danger {
-          c.text_error_primary
-        } else if lead.pointed() {
-          c.fg_secondary
-        } else {
-          c.text_secondary
-        }
+        comma_ui::menu_icon_ink(comma_ui::colors(), danger=danger, disabled=disabled, hovered=row_hovered())
       },
-      hover=fn() { lead.pointed() },
       active?=active,
       style=desktop_tokens::IconStyle::Invar,
     )
@@ -326,7 +294,7 @@ pub fn iv_button_node(
         let _ = v.width(view::Live::Is(Some(h)))
       }
 
-      let is_hot = fn() -> Bool { !is_disabled() && (v.pointed() || v.focus_shown()) }
+      let is_hot = fn() -> Bool { !is_disabled() && (pointer_hovered(v) || v.focus_shown()) }
       let is_down = fn() -> Bool { !is_disabled() && b.pressed() }
       let hot_mix = lazy_hover_mix(v, fn() { is_hot() || is_down() })
       comma_ui::press_scale(v, 0.97, on=fn() { !is_disabled() })
@@ -449,7 +417,8 @@ pub fn iv_shell_icon_button_node(
     label,
     fn(_v : view::View) { on_press() },
     fn(v : view::View, b : headless::Button) -> Unit {
-      let hot_mix = lazy_hover_mix(v, fn() { v.pointed() || v.focus_shown() || b.pressed() })
+      let is_hot = fn() -> Bool { pointer_hovered(v) || v.focus_shown() }
+      let hot_mix = lazy_hover_mix(v, fn() { is_hot() || b.pressed() })
       comma_ui::press_scale(v, 0.95)
       let _ = v
       .fixed(28.0, 28.0)
@@ -469,7 +438,7 @@ pub fn iv_shell_icon_button_node(
           let c = comma_ui::colors()
           comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary)
         },
-        hover=fn() { v.pointed() || v.focus_shown() },
+        hover=is_hot,
         press=fn() { b.pressed() },
         active?=active,
         style=desktop_tokens::IconStyle::Invar,
@@ -651,13 +620,12 @@ pub fn file_type_icon_node(
     .ground(view::Live::By(fn() { if comma_ui::is_dark() { dark_bg } else { light_bg } }))
     .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
     .center()
-    let hot = hover.unwrap_or(fn() { tile.pointed() })
     let _ = iv_icon_node(
       tile,
       ic,
       glyph_size,
       fn() { if comma_ui::is_dark() { dark_ink } else { light_ink } },
-      hover=hot,
+      hover?=hover,
     )
   })
 }
@@ -890,8 +858,7 @@ pub fn provider_icon_badge(
       .Google => iv_logo_node(tray, invar_logos::google_logo(), glyph_size)
       .Microsoft => iv_logo_node(tray, invar_logos::microsoft_logo(), glyph_size)
       .Imap => {
-        let hot = hover.unwrap_or(fn() { tray.pointed() })
-        let _ = iv_icon_node(tray, invar_icons::cloud(), glyph_size, imap_cloud_ink, hover=hot)
+        let _ = iv_icon_node(tray, invar_icons::cloud(), glyph_size, imap_cloud_ink, hover?=hover)
       }
     }
   })

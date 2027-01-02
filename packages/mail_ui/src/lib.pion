@@ -342,6 +342,7 @@ pub fn MailAppView(
   })
   let _ = root.on_action("mail.send", fn(_a : view::ActionAt) -> Bool {
     if state.compose_dialog.is_open() {
+      if state.compose_from_menu_open.untracked() { return false }
       submit_compose(state)
       return true
     }

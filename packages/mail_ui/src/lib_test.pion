@@ -2923,12 +2923,13 @@ test "100x UX Phase 3: boot_loading zero onboarding flash, single-scrollbar flex
     invar_icons::alert_triangle(),
     invar_icons::trash(),
   ]
+  let pen_16 = invar_icons::invar_pen(2.0, 16.0)
   for ic in folder_icons {
-    let out_shapes = iv_shapes_at(ic, 16.0)
+    let out_shapes = invar_icons::invar_draw(ic, 16.0 / 24.0, 255L, pen_16, invar_icons::InvarLook::usual(), optical=true)
     assert(!out_shapes.is_empty())
     match ic.filled() {
       Some(solid) => {
-        let solid_shapes = iv_shapes_at(solid, 16.0)
+        let solid_shapes = invar_icons::invar_draw(solid, 16.0 / 24.0, 255L, pen_16, invar_icons::InvarLook::usual(), optical=true)
         assert(!solid_shapes.is_empty())
       }
       None => panic("expected folder icon " + ic.name + " to provide a solid .filled() variant")
@@ -3277,4 +3278,688 @@ test "Zero-flicker HTML reader reuse, atomic uncached thread switch, and session
   assert(async_state.visible_threads_untracked()[0].thread_id == "u-t3")
   assert_comma_clean(ta, "zero-flicker-unread-session")
   ta.dispose()
+}
+
+fn must_drawn(t : ui::Tester, label : String, role? : view::Role) -> view::Drawn {
+  match role {
+    Some(r) =>
+    match t.drawn_by_name(label, role=r) {
+      Some(d) => d
+      None => panic("drawn node '\{label}' with required role not found")
+    }
+    None =>
+    match t.drawn_by_name(label) {
+      Some(d) => d
+      None => panic("drawn node '\{label}' not found")
+    }
+  }
+}
+
+fn must_drawn_in(t : ui::Tester, tree : view::Tree, parent : view::NodeId, label : String, role? : view::Role) -> view::Drawn {
+  let ds = tree.drawn()
+  for d in ds {
+    if !tree.holds(parent, d.id) { continue }
+    let said = tree.said_of(d.id)
+    let name = match said {
+      Some(s) => s.label
+      None => ""
+    }
+    if name != label && d.words != label { continue }
+    if role is Some(r) {
+      guard said is Some(s) && s.role == r else { continue }
+    }
+    return d
+  }
+  panic("drawn node '\{label}' inside parent \{parent.at} not found")
+}
+
+fn must_tree(r : signals::Ref[Option[view::Tree]]) -> view::Tree {
+  match r.v {
+    Some(tr) => tr
+    None => panic("expected captured view::Tree")
+  }
+}
+
+fn must_menu_item_drawn(t : ui::Tester, label : String) -> view::Drawn {
+  match t.drawn_by_name(label, role=view::Role::MenuItem) {
+    Some(d) => d
+    None =>
+    match t.drawn_by_name(label, role=view::Role::MenuItemCheckbox) {
+      Some(d) => d
+      None =>
+      match t.drawn_by_name(label, role=view::Role::MenuItemRadio) {
+        Some(d) => d
+        None => panic("menu item '\{label}' not found in drawn tree")
+      }
+    }
+  }
+}
+
+fn assert_menu_row_sweep(t : ui::Tester, tree : view::Tree, label : String) -> Unit {
+  let d0 = must_menu_item_drawn(t, label)
+  let py = d0.y + d0.h * 0.5
+  let xs = [
+    d0.x + 4.0,
+    d0.x + 18.0,
+    d0.x + d0.w * 0.5,
+    d0.x + d0.w - 6.0,
+  ]
+  for px in xs {
+    t.move_to(px, py)
+    t.advance(200.0)
+    step_frames(t)
+    let pt = tree.pointed_now()
+    if pt != Some(d0.id) {
+      let pt_desc = match pt {
+        Some(pid) =>
+        match tree.said_of(pid) {
+          Some(s) => "Some(\{pid.at} label='\{s.label}')"
+          None => "Some(\{pid.at} unnamed)"
+        }
+        None => "None"
+      }
+      panic("menu row '\{label}' lost tree.pointed at (\{px},\{py}) box=(\{d0.x},\{d0.y},\{d0.w},\{d0.h}) (expected Some(\{d0.id.at}), got \{pt_desc})")
+    }
+    if t.cursor() != view::Cursor::Hand {
+      panic("menu row '\{label}' lost Hand cursor at x=\{px}")
+    }
+    let d_now = must_menu_item_drawn(t, label)
+    if (d_now.ground & 0xFFL) == 0L {
+      panic("menu row '\{label}' lost hover highlight ground at x=\{px}")
+    }
+  }
+}
+
+test "Hover audit: menu full-width pixel sweep never hijacks tree.pointed (settings, context, compose From)" {
+  let prev_ptr = comma_ui::pointer_cursors()
+  comma_ui::set_pointer_cursors(true)
+  let queue_sends : signals::Ref[Int] = signals::ref_new(0)
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(c : mail_core::AppCommand) -> Unit {
+      match c {
+        .QueueSend(_) => queue_sends.v = queue_sends.v + 1
+        _ => ()
+      }
+    },
+  )
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      MailAppView(root, state)
+    },
+    w=1280.0,
+    h=800.0,
+    time=1000.0,
+    theme=comma_theme,
+    words_over_held=false,
+  )
+  step_frames(t)
+  let tree = must_tree(tree_ref)
+
+  // 1. Settings menu (bottom-left gear): sweep left padding, icon center, label center, right padding
+  t.tap_by_name("更多选项")
+  t.advance(250.0)
+  step_frames(t)
+  assert_menu_row_sweep(t, tree, "添加邮箱…")
+  assert_menu_row_sweep(t, tree, "管理账号…")
+  assert_menu_row_sweep(t, tree, "接入 Agent…")
+  assert_menu_row_sweep(t, tree, "外观")
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+
+  // 2. Thread list right-click context menu
+  let th0 = state.visible_threads_untracked()[0]
+  let row_label = "\{thread_who_label(th0)} \{th0.subject}"
+  let row_d = must_drawn(t, row_label, role=view::Role::Button)
+  t.right_click(row_d.x + 80.0, row_d.y + 24.0)
+  t.advance(250.0)
+  step_frames(t)
+  assert_menu_row_sweep(t, tree, "回复")
+  assert_menu_row_sweep(t, tree, if th0.starred { "取消标星" } else { "标星" })
+  assert_menu_row_sweep(t, tree, "归档")
+  assert_menu_row_sweep(t, tree, "移至回收站")
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+
+  // 3. Compose From-account dropdown: open via real From trigger click, sweep all rows, and verify
+  // outside clicks on Send / Close dialog / scrim (20,20) ONLY dismiss the dropdown (0 QueueSend, dialog stays open)
+  state.open_compose()
+  state.compose_to_field.set("alex@example.com")
+  state.compose_body_field.set("Draft body kept safe")
+  t.advance(250.0)
+  step_frames(t)
+  let accts = state.snapshot.untracked().accounts
+  assert(accts.length() >= 1)
+  let from_email = accts[0].email
+  let from_trigger = must_drawn(t, from_email, role=view::Role::Button)
+  t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_from_menu_open.untracked())
+  for a in accts {
+    let short = mail_core::account_short_name(accts, a.id)
+    assert_menu_row_sweep(t, tree, short)
+  }
+
+  // Clicking bottom Send button while From menu is open must ONLY close the menu (zero QueueSend, dialog stays open)
+  let send_label = if is_mac_platform() { "发送 ⌘↵" } else { "发送 Ctrl ↵" }
+  let send_d = must_drawn(t, send_label, role=view::Role::Button)
+  t.tap(send_d.x + send_d.w * 0.5, send_d.y + send_d.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(queue_sends.v == 0)
+  assert(state.compose_dialog.open.untracked())
+  assert(!state.compose_from_menu_open.untracked())
+  assert(state.compose_to_field.text() == "alex@example.com")
+  assert(state.compose_body_field.text() == "Draft body kept safe")
+
+  // Re-open via real trigger click, then click top-right Close dialog button (strictly inside Role::Dialog,
+  // sized < 48x48 so we never match the 1280x800 outer scrim) -> must ONLY close menu
+  t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_from_menu_open.untracked())
+  let dlg_d = must_drawn(t, "新邮件", role=view::Role::Dialog)
+  let close_d = must_drawn_in(t, tree, dlg_d.id, "Close dialog", role=view::Role::Button)
+  assert(close_d.w < 48.0 && close_d.h < 48.0)
+  t.tap(close_d.x + close_d.w * 0.5, close_d.y + close_d.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_dialog.open.untracked())
+  assert(!state.compose_from_menu_open.untracked())
+
+  // Re-open via real trigger click, then press Cmd/Ctrl+Enter -> must NOT send while From menu is open
+  t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_from_menu_open.untracked())
+  t.key(ui::key_code_enter, mods=platform_cmd_mod())
+  t.advance(250.0)
+  step_frames(t)
+  assert(queue_sends.v == 0)
+  assert(state.compose_dialog.open.untracked())
+  assert(state.compose_from_menu_open.untracked())
+
+  // Click outer scrim (20, 20) -> must ONLY close menu
+  t.tap(20.0, 20.0)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_dialog.open.untracked())
+  assert(!state.compose_from_menu_open.untracked())
+
+  // Re-open via real trigger click, then press Escape -> closes menu only and restores focus to From trigger
+  t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_from_menu_open.untracked())
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+  assert(state.compose_dialog.open.untracked())
+  assert(!state.compose_from_menu_open.untracked())
+  assert(tree.focused_now().0 == Some(from_trigger.id))
+
+  comma_ui::set_pointer_cursors(prev_ptr)
+  t.dispose()
+}
+
+test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0/idle==0, reach guard, focus & click guards" {
+  let prev_ptr = comma_ui::pointer_cursors()
+  comma_ui::set_pointer_cursors(true)
+  let trash_cmds = signals::ref_new(0)
+  let select_cmds = signals::ref_new(0)
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(cmd) {
+      match cmd {
+        .TrashThreads(_) => trash_cmds.v = trash_cmds.v + 1
+        .SelectThread(_) => select_cmds.v = select_cmds.v + 1
+        _ => ()
+      }
+    },
+  )
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      MailAppView(root, state)
+    },
+    w=1280.0,
+    h=800.0,
+    time=1000.0,
+    theme=comma_theme,
+    words_over_held=false,
+  )
+  step_frames(t)
+  let tree = must_tree(tree_ref)
+  let threads = state.visible_threads_untracked()
+  assert(threads.length() >= 2)
+  let th0 = threads[0]
+  let th1 = threads[1]
+  assert(th1.unread_count > 0)
+  let row1_label = "\{thread_who_label(th1)} \{th1.subject}"
+  let row1_d = must_drawn(t, row1_label, role=view::Role::Button)
+
+  // Settle initial state before hover sweep
+  t.move_to(5.0, 5.0)
+  assert_idle_and_laid_zero(t, "thread-row-pre-hover")
+
+  // Move into row1 and immediately inspect the move event frame's `laid` (before any extra `t.frame()`)
+  t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+  let p_enter = t.frame_perf()
+  let enter_laid = if p_enter.tree_laid > p_enter.laid { p_enter.tree_laid } else { p_enter.laid }
+  if enter_laid != 0 {
+    panic("expected laid == 0 on thread_row hover enter, got \{enter_laid}")
+  }
+  t.advance(200.0)
+  step_frames(t)
+
+  let star_label = if th1.starred { "取消标星" } else { "标星" }
+  let dot_d = must_drawn_in(t, tree, row1_d.id, "标为已读", role=view::Role::Button)
+  let star_d = must_drawn_in(t, tree, row1_d.id, star_label, role=view::Role::Button)
+  let arch_d = must_drawn_in(t, tree, row1_d.id, "归档", role=view::Role::Button)
+  let trash_d = must_drawn_in(t, tree, row1_d.id, "移至回收站", role=view::Role::Button)
+  let gap1_x = (star_d.x + star_d.w + arch_d.x) * 0.5
+  let gap2_x = (arch_d.x + arch_d.w + trash_d.x) * 0.5
+  let act_y = star_d.y + star_d.h * 0.5
+
+  // Sweep across EVERY region of row1, reading `frame_perf()` immediately after each `t.move_to`
+  let sweep_pts : Array[(String, Double, Double)] = [
+    ("avatar-center", row1_d.x + 24.0, row1_d.y + 22.0),
+    ("left-pad", row1_d.x + 4.0, row1_d.y + 22.0),
+    ("avatar-text-gap", row1_d.x + 43.0, row1_d.y + 22.0),
+    ("sender-text", row1_d.x + 80.0, row1_d.y + 18.0),
+    ("line-gap", row1_d.x + 80.0, row1_d.y + 34.0),
+    ("snippet-text", row1_d.x + 80.0, row1_d.y + 56.0),
+    ("star-btn", star_d.x + star_d.w * 0.5, act_y),
+    ("gap-star-archive", gap1_x, act_y),
+    ("archive-btn", arch_d.x + arch_d.w * 0.5, act_y),
+    ("gap-archive-trash", gap2_x, act_y),
+    ("trash-btn", trash_d.x + trash_d.w * 0.5, act_y),
+  ]
+  for pt in sweep_pts {
+    let (tag, px, py) = pt
+    t.move_to(px, py)
+    let fp = t.frame_perf()
+    let laid = if fp.tree_laid > fp.laid { fp.tree_laid } else { fp.laid }
+    if laid != 0 {
+      panic("expected laid == 0 while sweeping thread_row at \{tag}, got \{laid}")
+    }
+    let pointed = match tree.pointed_now() {
+      Some(id) => id
+      None => panic("expected tree.pointed inside row1 at \{tag}, got None")
+    }
+    if !tree.holds(row1_d.id, pointed) {
+      panic("expected body.pointed_in() continuously true at \{tag} (row=\{row1_d.id.at}, pointed=\{pointed.at})")
+    }
+    if t.cursor() != view::Cursor::Hand {
+      panic("expected Hand cursor at \{tag}")
+    }
+    let cur_row = must_drawn(t, row1_label, role=view::Role::Button)
+    if (cur_row.ground & 0xFFL) == 0L {
+      panic("expected hovered row background painted at \{tag}")
+    }
+  }
+
+  // Dwell on the 2px gap between Star and Archive for 4 frames: zero oscillation, laid == 0,
+  // `body.pointed_in()` stays continuously true with a single stable target, and quick actions stay visible
+  t.move_to(gap1_x, act_y)
+  let gap_target0 = match tree.pointed_now() {
+    Some(id) => id
+    None => panic("expected 2px gap between quick actions to stay pointed inside row1, got None")
+  }
+  if !tree.holds(row1_d.id, gap_target0) {
+    panic("expected 2px gap target inside row1 (row=\{row1_d.id.at}, pointed=\{gap_target0.at})")
+  }
+  for _ in 0..<4 {
+    t.advance(16.0)
+    t.frame()
+    let fp = t.frame_perf()
+    let laid = if fp.tree_laid > fp.laid { fp.tree_laid } else { fp.laid }
+    if laid != 0 {
+      panic("expected laid == 0 dwelling on 2px action gap, got \{laid}")
+    }
+    if tree.pointed_now() != Some(gap_target0) {
+      panic("expected 2px gap between quick actions to remain stable without oscillation")
+    }
+    let s_now = must_drawn_in(t, tree, row1_d.id, star_label, role=view::Role::Button)
+    if s_now.alpha < 0.99 {
+      panic("expected Star quick action to stay visible at 2px gap, got alpha=\{s_now.alpha}")
+    }
+  }
+
+  // P1-2: Perimeter anti-accidental-hit guard (exact hit rects on dot, Star, Archive, Trash)!
+  // Hover row1 so Line 1 buttons are active, then click:
+  //   - Line 2 subject top edge (`y = subj.y + 1.0`, `+ 4.0`) beneath Trash, Archive, Star, and dot_btn
+  //   - Right padding beside Trash (`trash_d.x + trash_d.w + 1.0` & `+ 5.0`, `subj.y + 5.0`)
+  //   - Top padding above Trash (`trash_d.x + trash_d.w * 0.5`, `row1_d.y + 2.0`)
+  //   - First sender character right of unread dot (`dot_d.x + dot_d.w + 7.0`, `dot_d.y + dot_d.h * 0.5`)
+  // Must ONLY select `th1` — NEVER trash, archive, star, or mark read!
+  let subj_d = must_drawn(t, th1.subject)
+  let orig_count = state.visible_threads_untracked().length()
+  let orig_starred = th1.starred
+  let danger_pts : Array[(Double, Double)] = [
+    (trash_d.x + trash_d.w * 0.5, subj_d.y + 1.0),
+    (arch_d.x + arch_d.w * 0.5, subj_d.y + 1.0),
+    (star_d.x + star_d.w * 0.5, subj_d.y + 1.0),
+    (dot_d.x + dot_d.w * 0.5, subj_d.y + 1.0),
+    (trash_d.x + trash_d.w * 0.5, subj_d.y + 4.0),
+    (arch_d.x + arch_d.w * 0.5, subj_d.y + 4.0),
+    (star_d.x + star_d.w * 0.5, subj_d.y + 4.0),
+    (dot_d.x + dot_d.w * 0.5, subj_d.y + 4.0),
+    (trash_d.x + trash_d.w + 1.0, subj_d.y + 5.0),
+    (trash_d.x + trash_d.w + 5.0, subj_d.y + 5.0),
+    (trash_d.x + trash_d.w * 0.5, row1_d.y + 2.0),
+    (dot_d.x + dot_d.w + 7.0, dot_d.y + dot_d.h * 0.5),
+  ]
+  for dp in danger_pts {
+    let (dx, dy) = dp
+    state.select_thread(th0.thread_id)
+    // Keep th1 unread before each probe so `dot_btn` stays mounted and active on Line 1.
+    if !state.is_thread_unread(state.visible_threads_untracked()[1]) {
+      state.toggle_read_thread(th1.thread_id, false)
+    }
+    step_frames(t)
+    assert(state.is_thread_unread(state.visible_threads_untracked()[1]))
+    t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+    step_frames(t)
+    t.tap(dx, dy)
+    step_frames(t)
+    assert(state.visible_threads_untracked().length() == orig_count)
+    assert(state.visible_threads_untracked()[1].thread_id == th1.thread_id)
+    assert(state.visible_threads_untracked()[1].starred == orig_starred)
+    assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+  }
+
+  // Multi-select perimeter guard: wait for batch toolbar animation to settle, re-query shifted row1 & Trash,
+  // verify Trash is visible (`alpha > 0.99`), then tap right-below Trash -> exactly 1 SelectThread, ZERO TrashThreads.
+  state.click_thread_row(th0.thread_id, 0)
+  state.click_thread_row(th1.thread_id, ui::mod_shift_key)
+  t.advance(400.0)
+  step_frames(t)
+  assert(state.selected_thread_ids.untracked().length() >= 2)
+  let row1_multi = must_drawn(t, row1_label, role=view::Role::Button)
+  t.move_to(row1_multi.x + 80.0, row1_multi.y + 18.0)
+  t.advance(200.0)
+  step_frames(t)
+  let trash_multi = must_drawn_in(t, tree, row1_multi.id, "移至回收站", role=view::Role::Button)
+  if trash_multi.alpha <= 0.99 {
+    panic("expected Trash quick action visible in multi-select mode, got alpha=\{trash_multi.alpha}")
+  }
+  let trash_before = trash_cmds.v
+  let select_before = select_cmds.v
+  t.tap(trash_multi.x + trash_multi.w + 1.0, trash_multi.y + trash_multi.h + 6.0)
+  t.advance(400.0)
+  step_frames(t)
+  assert(trash_cmds.v == trash_before)
+  assert(select_cmds.v == select_before + 1)
+  assert(state.visible_threads_untracked().length() == orig_count)
+  assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+
+  // Hover exit must also have laid == 0 and settle to idle == 0
+  t.move_to(5.0, 5.0)
+  let fp_out = t.frame_perf()
+  let out_laid = if fp_out.tree_laid > fp_out.laid { fp_out.tree_laid } else { fp_out.laid }
+  if out_laid != 0 {
+    panic("expected laid == 0 on thread_row hover exit, got \{out_laid}")
+  }
+  assert_idle_and_laid_zero(t, "thread-row-post-hover")
+
+  // P2-1: Wide-window direct tap on hidden quick-action coordinates from outside row (no prior `move_to`):
+  // must cleanly select `th1` (3/3) and NEVER trigger Star / Archive / Trash!
+  for off_r in [69.0, 45.0, 21.0] {
+    state.select_thread(th0.thread_id)
+    t.move_to(5.0, 5.0)
+    step_frames(t)
+    t.tap(row1_d.x + row1_d.w - off_r, act_y)
+    step_frames(t)
+    assert(state.visible_threads_untracked().length() == orig_count)
+    assert(state.visible_threads_untracked()[1].starred == orig_starred)
+    assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+  }
+
+  // Clicking the avatar of row1 (when th0 is selected) selects th1 cleanly without triggering dot_btn
+  state.select_thread(th0.thread_id)
+  if !state.is_thread_unread(state.visible_threads_untracked()[1]) {
+    state.toggle_read_thread(th1.thread_id, false)
+  }
+  step_frames(t)
+  t.tap(row1_d.x + 24.0, row1_d.y + 22.0)
+  step_frames(t)
+  assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+
+  // Unselected row quick-action isolation: with `th0` selected, hover `th1` and click `th1`'s Star and unread dot:
+  // each triggers ONLY its own action while `selected_thread_id` stays strictly on `th0`!
+  state.select_thread(th0.thread_id)
+  if !state.is_thread_unread(state.visible_threads_untracked()[1]) {
+    state.toggle_read_thread(th1.thread_id, false)
+  }
+  step_frames(t)
+  assert(state.is_thread_unread(state.visible_threads_untracked()[1]))
+  t.move_to(star_d.x + star_d.w * 0.5, act_y)
+  t.advance(200.0)
+  step_frames(t)
+  t.tap(star_d.x + star_d.w * 0.5, act_y)
+  step_frames(t)
+  assert(state.visible_threads_untracked()[1].starred == !orig_starred)
+  assert(state.effective_selected_tid_untracked() == Some(th0.thread_id))
+
+  t.tap(dot_d.x + dot_d.w * 0.5, dot_d.y + dot_d.h * 0.5)
+  step_frames(t)
+  assert(!state.is_thread_unread(state.visible_threads_untracked()[1]))
+  assert(state.effective_selected_tid_untracked() == Some(th0.thread_id))
+
+  // P2-2: Keyboard focus on Trash quick action keeps quick actions visible even after mouse leaves,
+  // and shrinking window < 960pt hands focus cleanly back to `body` (never drops to `None`)!
+  t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+  t.advance(200.0)
+  step_frames(t)
+  assert(tree.focus_to(Some(trash_d.id), visible=true))
+  step_frames(t)
+  t.move_to(5.0, 5.0)
+  t.advance(200.0)
+  step_frames(t)
+  let trash_kept = must_drawn_in(t, tree, row1_d.id, "移至回收站", role=view::Role::Button)
+  if trash_kept.alpha < 0.99 {
+    panic("expected focused Trash quick action to remain visible when mouse leaves, got alpha=\{trash_kept.alpha}")
+  }
+  t.resize(800.0, 600.0)
+  step_frames(t)
+  if tree.focused_now() != (Some(row1_d.id), true) {
+    panic("expected visible keyboard focus to return to thread row body when shrinking < 960pt")
+  }
+
+  // Hidden quick-action click guard in narrow window (< 960pt):
+  // tapping all 3 right-edge action positions selects th0 without starring, archiving, or trashing!
+  let row0_label = "\{thread_who_label(th0)} \{th0.subject}"
+  let row0_narrow = must_drawn(t, row0_label, role=view::Role::Button)
+  let th0_starred_before = state.visible_threads_untracked()[0].starred
+  for off_r in [69.0, 45.0, 21.0] {
+    state.select_thread(th1.thread_id)
+    step_frames(t)
+    t.move_to(row0_narrow.x + row0_narrow.w - off_r, row0_narrow.y + 18.0)
+    step_frames(t)
+    t.tap(row0_narrow.x + row0_narrow.w - off_r, row0_narrow.y + 18.0)
+    step_frames(t)
+    assert(state.visible_threads_untracked().length() == orig_count)
+    assert(state.effective_selected_tid_untracked() == Some(th0.thread_id))
+    assert(state.visible_threads_untracked()[0].starred == th0_starred_before)
+  }
+  comma_ui::set_pointer_cursors(prev_ptr)
+  t.dispose()
+}
+
+test "Hover audit: static containers never hijack pointed, Finger mode press/no-sticky-hover, and lazy_hover_mix init/monotonic" {
+  // 1. Static icon badges without `hover` arg never steal `tree.pointed` from their interactive parent
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t1 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      let _ = headless::button(
+        root,
+        fn() { "卡片操作" },
+        fn(_v : view::View) {},
+        fn(b : view::View, _hb : headless::Button) -> Unit {
+          btn_ref.v = Some(b)
+          let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          file_type_icon_node(b, "report.pdf", "application/pdf", size=28.0)
+          provider_icon_badge(b, AddAccountKind::Imap, size=28.0)
+        },
+      )
+    },
+    w=320.0,
+    h=120.0,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t1)
+  let tree1 = must_tree(tree_ref)
+  let btn1 = match btn_ref.v {
+    Some(b) => b
+    None => panic("expected captured button view")
+  }
+  let b1 = must_drawn(t1, "卡片操作", role=view::Role::Button)
+  // Hover directly over file_type_icon_node center and provider_icon_badge center
+  for px in [b1.x + 26.0, b1.x + 66.0] {
+    t1.move_to(px, b1.y + 26.0)
+    step_frames(t1)
+    if tree1.pointed_now() != Some(btn1.id()) {
+      panic("static badge without hover arg hijacked tree.pointed at x=\{px}")
+    }
+  }
+  t1.dispose()
+
+  // 2. Touch mode (`Pointing::Finger`): zero sticky hover on pointer move, AND pressing an unselected
+  // thread row shows immediate press feedback while held
+  let finger_hot : signals::Ref[Bool] = signals::ref_new(false)
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = headless::button(
+        root,
+        fn() { "触控按钮" },
+        fn(_v : view::View) {},
+        fn(b : view::View, _hb : headless::Button) -> Unit {
+          let mix = lazy_hover_mix(b, fn() { pointer_hovered(b) })
+          let _ = b.fixed(120.0, 40.0).ground(view::Live::By(fn() {
+            finger_hot.v = pointer_hovered(b) || mix() > 0.0
+            comma_ui::alpha(comma_ui::colors().bg_secondary, mix())
+          }))
+        },
+      )
+    },
+    w=200.0,
+    h=100.0,
+    pointing=ui::Pointing::Finger,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t2)
+  t2.move_to(60.0, 20.0)
+  t2.advance(200.0)
+  step_frames(t2)
+  if finger_hot.v {
+    panic("expected Pointing::Finger to never produce sticky hover")
+  }
+  t2.dispose()
+
+  let touch_state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t_touch = ui::Tester::tree(
+    fn(root : view::View) -> Unit { MailAppView(root, touch_state) },
+    w=1280.0,
+    h=800.0,
+    pointing=ui::Pointing::Finger,
+    time=1000.0,
+    theme=comma_theme,
+    words_over_held=false,
+  )
+  step_frames(t_touch)
+  let touch_th1 = touch_state.visible_threads_untracked()[1]
+  let touch_row1_label = "\{thread_who_label(touch_th1)} \{touch_th1.subject}"
+  let touch_row1 = must_drawn(t_touch, touch_row1_label, role=view::Role::Button)
+  assert((touch_row1.ground & 0xFFL) == 0L)
+  t_touch.touch(0, touch_row1.x + 80.0, touch_row1.y + 44.0)
+  t_touch.advance(160.0)
+  step_frames(t_touch)
+  let touch_row1_held = must_drawn(t_touch, touch_row1_label, role=view::Role::Button)
+  if (touch_row1_held.ground & 0xFFL) == 0L {
+    panic("expected Pointing::Finger press on unselected thread_row to paint press feedback")
+  }
+  t_touch.touch(2, touch_row1.x + 80.0, touch_row1.y + 44.0)
+  t_touch.advance(200.0)
+  step_frames(t_touch)
+  t_touch.dispose()
+
+  // 3. `lazy_hover_mix` never flashes `1.0 -> 0.0 -> ...` on first hover transition
+  let hot_sig = signals::signal(false)
+  let samples : Array[Double] = []
+  let t3 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let mix = lazy_hover_mix(b, fn() { hot_sig.get() })
+        let _ = b.fixed(100.0, 40.0).ground(view::Live::By(fn() {
+          let m = mix()
+          samples.push(m)
+          comma_ui::alpha(comma_ui::colors().bg_secondary, m)
+        }))
+      })
+    },
+    w=200.0,
+    h=100.0,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t3)
+  assert(!samples.is_empty())
+  for v in samples {
+    if v != 0.0 {
+      panic("expected lazy_hover_mix == 0.0 before first hover, got \{v}")
+    }
+  }
+  hot_sig.set(true)
+  t3.frame()
+  for _ in 0..<12 {
+    t3.advance(16.0)
+    t3.frame()
+  }
+  for i in 1..<samples.length() {
+    if samples[i] + 1.0e-6 < samples[i - 1] {
+      panic("lazy_hover_mix jumped backwards on first hover: \{samples[i - 1]} -> \{samples[i]}")
+    }
+  }
+  if samples[samples.length() - 1] < 0.99 {
+    panic("expected lazy_hover_mix to settle at 1.0, got \{samples[samples.length() - 1]}")
+  }
+  assert_idle_and_laid_zero(t3, "lazy-hover-mix-settled")
+  t3.dispose()
+
+  // 4. `lazy_hover_mix` with initial `hot == true` starts immediately at `1.0` with `idle == 0`
+  let init_samples : Array[Double] = []
+  let t4 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let mix = lazy_hover_mix(b, fn() { true })
+        let _ = b.fixed(100.0, 40.0).ground(view::Live::By(fn() {
+          let m = mix()
+          init_samples.push(m)
+          comma_ui::alpha(comma_ui::colors().bg_secondary, m)
+        }))
+      })
+    },
+    w=200.0,
+    h=100.0,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t4)
+  assert(!init_samples.is_empty())
+  if init_samples[0] < 0.99 {
+    panic("expected lazy_hover_mix with initial hot==true to start at 1.0, got \{init_samples[0]}")
+  }
+  assert_idle_and_laid_zero(t4, "lazy-hover-mix-init-hot")
+  t4.dispose()
 }

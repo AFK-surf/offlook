@@ -414,7 +414,8 @@ fn read_top_bar(
             disabled=fn() { !has_sel() },
             ground=fn() { 0L },
             fn(b : view::View, btn : headless::Button) -> Unit {
-              let hot_mix = lazy_hover_mix(b, fn() { has_sel() && (b.pointed() || b.focus_shown() || btn.pressed()) })
+              let is_hot = fn() -> Bool { has_sel() && (pointer_hovered(b) || b.focus_shown()) }
+              let hot_mix = lazy_hover_mix(b, fn() { is_hot() || (has_sel() && btn.pressed()) })
               let _ = b.ground(view::Live::By(fn() {
                 comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hot_mix())
               }))
@@ -428,13 +429,13 @@ fn read_top_bar(
                     c.text_disabled
                   } else if sel_is_starred() {
                     starred_amber_ink()
-                  } else if b.pointed() || btn.pressed() {
+                  } else if pointer_hovered(b) || btn.pressed() {
                     c.text_primary
                   } else {
                     c.button_tertiary_fg
                   }
                 },
-                hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
+                hover=is_hot,
                 press=fn() { has_sel() && btn.pressed() },
                 active=sel_is_starred,
               )
@@ -1084,8 +1085,9 @@ fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_
       "展开 \{m.from.display()} 的邮件"
     },
     fn(_v : view::View) { state.toggle_message_expanded(mid) },
-    fn(row : view::View, _b : headless::Button) -> Unit {
-      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() })
+    fn(row : view::View, b : headless::Button) -> Unit {
+      let hot_mix = lazy_hover_mix(row, fn() { pointer_hovered(row) || row.focus_shown() || b.pressed() })
+      comma_ui::ring_node(row, ink=comma_ui::focus_ink_gray())
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -1219,7 +1221,8 @@ fn message_sender_header(
           line1,
           fn() { "复制发件人邮箱 \{msg_fn().from.email}" },
           fn(_v : view::View) { state.copy_email_address(signals::untracked(msg_fn).from.email) },
-          fn(addr_btn : view::View, _b : headless::Button) -> Unit {
+          fn(addr_btn : view::View, b : headless::Button) -> Unit {
+            let hot_mix = lazy_hover_mix(addr_btn, fn() { pointer_hovered(addr_btn) || addr_btn.focus_shown() || b.pressed() })
             let _ = addr_btn
             .shrink(view::Live::Is(1.0))
             .min_width(view::Live::Is(Some(0.0)))
@@ -1227,7 +1230,7 @@ fn message_sender_header(
             .radius(view::Live::Is(comma_tokens::radius_xs))
             .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
             .ground(view::Live::By(fn() {
-              if addr_btn.pointed() { comma_ui::colors().bg_secondary } else { 0L }
+              comma_ui::alpha(comma_ui::colors().bg_secondary, hot_mix())
             }))
             .words(
               view::Live::By(fn() { msg_fn().from.email }),
@@ -1235,6 +1238,7 @@ fn message_sender_header(
             )
             .allow_ellipsis(view::Live::Is(true))
             .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            comma_ui::ring_node(addr_btn, ink=comma_ui::focus_ink_gray())
           },
         )
 
@@ -1332,7 +1336,9 @@ fn message_attachments_section(
           row,
           fn() { "\{a.filename} \{format_size_bytes(a.size_bytes)}" },
           fn(_v : view::View) { state.save_attachment(m0.account_id, m0.id, a) },
-          fn(btn : view::View, _b : headless::Button) -> Unit {
+          fn(btn : view::View, b : headless::Button) -> Unit {
+            let is_hot = fn() -> Bool { pointer_hovered(btn) || btn.focus_shown() }
+            let hot_mix = lazy_hover_mix(btn, fn() { is_hot() || b.pressed() })
             let _ = btn.cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
             let _ = comma_ui::attachment_pill_node(
               btn,
@@ -1342,7 +1348,7 @@ fn message_attachments_section(
                   a.filename,
                   a.content_type,
                   size=28.0,
-                  hover=fn() { btn.pointed() || btn.focus_shown() },
+                  hover=is_hot,
                 )
               },
               icon_ground=fn() { 0L },
@@ -1350,7 +1356,7 @@ fn message_attachments_section(
               icon_radius=0.0,
               ground=fn() {
                 let c = comma_ui::colors()
-                if btn.pointed() { c.bg_secondary } else { c.bg_primary }
+                comma_ui::mix(c.bg_secondary, hot_mix(), c.bg_primary)
               },
               edge_color=fn() { comma_ui::colors().border_primary },
               edge_w=comma_tokens::border_width_0_5,
@@ -1616,7 +1622,6 @@ fn remote_image_banner(
       invar_icons::shield_check(),
       16.0,
       fn() { comma_ui::colors().fg_tertiary },
-      hover=fn() { bar.pointed() },
     )
 
     let _ = bar.box(fn(msg_slot : view::View) -> Unit {
@@ -1903,7 +1908,7 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
                   .Declined => "已婉拒"
                   .NeedsAction => ""
                 }
-                let _ = iv_icon_node(row, invar_icons::check(), 15.0, fn() { comma_ui::colors().fg_success_primary }, hover=fn() { row.pointed() })
+                let _ = iv_icon_node(row, invar_icons::check(), 15.0, fn() { comma_ui::colors().fg_success_primary })
                 let _ = comma_ui::text_node(
                   row,
                   fn() { text },
@@ -2141,7 +2146,8 @@ fn pinned_quick_reply_bar(
           fn(_v : view::View) { state.send_reply() },
           disabled=fn() { !can_send() },
           fn(btn : view::View, _b : headless::Button) -> Unit {
-            let hot_mix = lazy_hover_mix(btn, fn() { can_send() && (btn.pointed() || btn.focus_shown() || _b.pressed()) })
+            let is_hot = fn() -> Bool { can_send() && (pointer_hovered(btn) || btn.focus_shown()) }
+            let hot_mix = lazy_hover_mix(btn, fn() { is_hot() || (can_send() && _b.pressed()) })
             comma_ui::press_scale(btn, 0.94, on=can_send)
             let _ = btn
             .fixed(30.0, 30.0)
@@ -2165,7 +2171,7 @@ fn pinned_quick_reply_bar(
                 let c = comma_ui::colors()
                 if can_send() { c.ai_input_panel_icon_fg } else { c.ai_input_panel_icon_disabled }
               },
-              hover=fn() { can_send() && (btn.pointed() || btn.focus_shown()) },
+              hover=is_hot,
               press=fn() { can_send() && _b.pressed() },
             )
             comma_ui::ring_node(btn, ink=comma_ui::focus_ink_brand())
