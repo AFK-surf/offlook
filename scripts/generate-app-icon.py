@@ -156,16 +156,24 @@ def _encode_ico_dib(size: int, rows: list[bytes]) -> bytes:
     return header + bytes(xor_buf) + bytes(and_buf)
 
 
-def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
+def _render_offlook_rgba(size: int, mac_inset: bool = False, no_tile: bool = False) -> list[bytes]:
     """Renders the Offlook F1 layered-stack icon as top-down `size x size` RGBA rows.
 
     When `mac_inset=True`, applies standard macOS icon-grid breathing room (~8.5% per side)
     so the squircle sits visually balanced alongside Apple system icons in Dock & Finder.
+    When `no_tile=True`, omits the warm-alabaster squircle tile and scales the tray + stationery
+    cards to fill the transparent canvas cleanly for Windows taskbar & Start icons.
     """
     if size <= 0:
         raise ValueError(f"size must be positive, got {size}")
-    pad = size * 0.085 if mac_inset else 0.0
-    s = size - 2.0 * pad
+    if no_tile:
+        s = size * 1.15
+        pad = (size - s) * 0.5
+        pad_y = pad - s * 0.020
+    else:
+        pad = size * 0.085 if mac_inset else 0.0
+        pad_y = pad
+        s = size - 2.0 * pad
     cx = size * 0.5
     cy = size * 0.5
     tile_h = s * 0.5
@@ -176,14 +184,14 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
     rim_h = tile_h - rim_w * 0.65
     rim_r = max(1.0, tile_r - rim_w * 0.65)
 
-    # --- Geometry in tile-local pixels (origin = (pad, pad), size = s) ---
+    # --- Geometry in tile-local pixels (origin = (pad, pad_y), size = s) ---
     # 1. Back tray perspective shell & inner dark cavity
     tray_hw_bot = s * 0.388          # front tray x = [0.112, 0.888]
-    tray_y_front_top = pad + s * 0.588
-    tray_y_bot = pad + s * 0.888
+    tray_y_front_top = pad_y + s * 0.588
+    tray_y_bot = pad_y + s * 0.888
     tray_r_bot = s * 0.095
 
-    back_y_top = pad + s * 0.365
+    back_y_top = pad_y + s * 0.365
     back_hw_top = s * 0.320          # top-back corners at x = [0.180, 0.820]
     back_r = s * 0.034
     # Extend bottom of trapezoid below tray_y_front_top so the slanted wall hits tray_hw_bot
@@ -201,7 +209,7 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
 
     # 2. Back stationery card (warm cream, counter-clockwise -6.4 deg)
     bc_cx = pad + s * 0.466
-    bc_cy = pad + s * 0.432
+    bc_cy = pad_y + s * 0.432
     bc_hx = s * 0.296
     bc_hy = s * 0.262
     bc_r = s * 0.036
@@ -212,8 +220,8 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
     # 3. Main front white stationery card (upright, pure warm white)
     mc_x0 = pad + s * 0.208
     mc_x1 = pad + s * 0.804
-    mc_y0 = pad + s * 0.172
-    mc_y1 = pad + s * 0.695
+    mc_y0 = pad_y + s * 0.172
+    mc_y1 = pad_y + s * 0.695
     mc_cx = (mc_x0 + mc_x1) * 0.5
     mc_cy = (mc_y0 + mc_y1) * 0.5
     mc_hx = (mc_x1 - mc_x0) * 0.5
@@ -237,7 +245,7 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
     # Bounding boxes for fast-path row/pixel skipping
     art_min_x = cx - tray_hw_bot - s * 0.045
     art_max_x = cx + tray_hw_bot + s * 0.045
-    art_min_y = pad + s * 0.130
+    art_min_y = pad_y + s * 0.125
     art_max_y = tray_y_bot + s * 0.055
 
     # Fast interior bounds for solid alabaster tile rows
@@ -301,7 +309,11 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
     rows: list[bytes] = []
     for y in range(size):
         py = y + 0.5
-        if py < pad - 1.5 or py > pad + s + 1.5:
+        if no_tile:
+            if py < art_min_y - 2.0 or py > art_max_y + 2.0:
+                rows.append(bytes(size * 4))
+                continue
+        elif py < pad - 1.5 or py > pad + s + 1.5:
             rows.append(bytes(size * 4))
             continue
 
@@ -313,7 +325,7 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
 
         row = bytearray(size * 4)
         in_art_y = art_min_y <= py <= art_max_y
-        in_inner_y = inner_y0 <= py <= inner_y1
+        in_inner_y = (not no_tile) and (inner_y0 <= py <= inner_y1)
 
         # Precompute vertical gradients for cards & tray
         # Main white card: #FFFFFF top -> #F3F2EE bottom
@@ -346,33 +358,44 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
 
         for x in range(size):
             px = x + 0.5
-            # Fast-path interior solid alabaster pixel outside artwork
-            if in_inner_y and inner_x0 <= px <= inner_x1 and not (in_art_y and art_min_x <= px <= art_max_x):
-                off = x * 4
-                row[off : off + 4] = bg_px
-                continue
+            if no_tile:
+                if not (in_art_y and art_min_x <= px <= art_max_x):
+                    continue
+                # Premultiplied RGBA accumulator over transparent canvas
+                r_col = 0.0
+                g_col = 0.0
+                b_col = 0.0
+                a_col = 0.0
+                tile_cov = 1.0
+            else:
+                # Fast-path interior solid alabaster pixel outside artwork
+                if in_inner_y and inner_x0 <= px <= inner_x1 and not (in_art_y and art_min_x <= px <= art_max_x):
+                    off = x * 4
+                    row[off : off + 4] = bg_px
+                    continue
 
-            d_tile = _sdf_round_rect(px, py, cx, cy, tile_h, tile_h, tile_r)
-            tile_cov = _clamp(0.5 - d_tile, 0.0, 1.0)
-            if tile_cov <= 0.0:
-                continue
+                d_tile = _sdf_round_rect(px, py, cx, cy, tile_h, tile_h, tile_r)
+                tile_cov = _clamp(0.5 - d_tile, 0.0, 1.0)
+                if tile_cov <= 0.0:
+                    continue
 
-            r_col = bg_r
-            g_col = bg_g
-            b_col = bg_b
+                r_col = bg_r
+                g_col = bg_g
+                b_col = bg_b
+                a_col = 1.0
 
-            # Subtle outer hairline border on tile edge so warm alabaster stays crisp on white
-            if not (in_inner_y and inner_x0 <= px <= inner_x1):
-                d_rim = abs(_sdf_round_rect(px, py, cx, cy, rim_h, rim_h, rim_r)) - (rim_w * 0.5)
-                rim_cov = _clamp(0.5 - d_rim, 0.0, 1.0) * 0.09
-                if rim_cov > 0.0:
-                    inv = 1.0 - rim_cov
-                    r_col *= inv
-                    g_col *= inv
-                    b_col *= inv
+                # Subtle outer hairline border on tile edge so warm alabaster stays crisp on white
+                if not (in_inner_y and inner_x0 <= px <= inner_x1):
+                    d_rim = abs(_sdf_round_rect(px, py, cx, cy, rim_h, rim_h, rim_r)) - (rim_w * 0.5)
+                    rim_cov = _clamp(0.5 - d_rim, 0.0, 1.0) * 0.09
+                    if rim_cov > 0.0:
+                        inv = 1.0 - rim_cov
+                        r_col *= inv
+                        g_col *= inv
+                        b_col *= inv
 
             if in_art_y and art_min_x <= px <= art_max_x:
-                # --- Layer 1: Soft contact shadow under the tray onto alabaster base ---
+                # --- Layer 1: Soft contact shadow under the tray ---
                 if py >= tray_y_front_top:
                     d_sh = _sdf_round_rect(
                         px,
@@ -385,11 +408,12 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                     )
                     if d_sh < tray_sh_blur * 2.2:
                         sh_a = _clamp(1.0 - d_sh / (tray_sh_blur * 2.0), 0.0, 1.0)
-                        sh_a = sh_a * sh_a * 0.16
+                        sh_a = sh_a * sh_a * (0.18 if no_tile else 0.16)
                         inv = 1.0 - sh_a
                         r_col = r_col * inv + 18.0 * sh_a
                         g_col = g_col * inv + 20.0 * sh_a
                         b_col = b_col * inv + 26.0 * sh_a
+                        a_col = sh_a + a_col * inv
 
                 # --- Layer 2: Back perspective tray shell & dark interior cavity ---
                 if in_back_y:
@@ -435,6 +459,7 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                         r_col = r_col * inv_b + sh_r * back_cov
                         g_col = g_col * inv_b + sh_g * back_cov
                         b_col = b_col * inv_b + sh_b * back_cov
+                        a_col = back_cov + a_col * inv_b
 
                 # --- Layer 3: Layered Stationery Cards (seated inside the cavity) ---
                 if in_cards_y:
@@ -451,17 +476,21 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                         r_col *= inv
                         g_col *= inv
                         b_col *= inv
+                        if no_tile:
+                            a_col = bsh + a_col * inv
                     bc_cov = _clamp(0.5 - d_bc, 0.0, 1.0)
                     if bc_cov > 0.0:
-                        # Subtle edge definition on cream card
-                        edge_t = _clamp(1.0 - abs(d_bc) / max(0.8, s * 0.004), 0.0, 1.0) * 0.06
-                        cr = bc_r_base * (1.0 - edge_t) + 185.0 * edge_t
-                        cg = bc_g_base * (1.0 - edge_t) + 178.0 * edge_t
-                        cb = bc_b_base * (1.0 - edge_t) + 165.0 * edge_t
+                        # Subtle edge definition on cream card (crisper on transparent Windows taskbar)
+                        edge_str = 0.18 if no_tile else 0.06
+                        edge_t = _clamp(1.0 - abs(d_bc) / max(0.8, s * (0.006 if no_tile else 0.004)), 0.0, 1.0) * edge_str
+                        cr = bc_r_base * (1.0 - edge_t) + 170.0 * edge_t
+                        cg = bc_g_base * (1.0 - edge_t) + 164.0 * edge_t
+                        cb = bc_b_base * (1.0 - edge_t) + 154.0 * edge_t
                         inv = 1.0 - bc_cov
                         r_col = r_col * inv + cr * bc_cov
                         g_col = g_col * inv + cg * bc_cov
                         b_col = b_col * inv + cb * bc_cov
+                        a_col = bc_cov + a_col * inv
 
                     # 3b. Soft drop shadow from front main card onto back card / base
                     d_mc_sh = _sdf_round_rect(
@@ -473,16 +502,19 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                         r_col *= inv
                         g_col *= inv
                         b_col *= inv
+                        if no_tile:
+                            a_col = msh + a_col * inv
 
                     # 3c. Front pure white main card + concentric International Orange corner fold
                     d_mc = _sdf_round_rect(px, py, mc_cx, mc_cy, mc_hx, mc_hy, mc_r)
                     mc_cov = _clamp(0.5 - d_mc, 0.0, 1.0)
                     if mc_cov > 0.0:
-                        # Subtle warm hairline edge around white card
-                        m_edge = _clamp(1.0 - abs(d_mc) / max(0.8, s * 0.004), 0.0, 1.0) * 0.07
-                        mr = mc_r_base * (1.0 - m_edge) + 200.0 * m_edge
-                        mg = mc_g_base * (1.0 - m_edge) + 196.0 * m_edge
-                        mb = mc_b_base * (1.0 - m_edge) + 188.0 * m_edge
+                        # Subtle warm hairline edge around white card so it stays legible on light Windows taskbars
+                        m_edge_str = 0.22 if no_tile else 0.07
+                        m_edge = _clamp(1.0 - abs(d_mc) / max(0.8, s * (0.006 if no_tile else 0.004)), 0.0, 1.0) * m_edge_str
+                        mr = mc_r_base * (1.0 - m_edge) + 172.0 * m_edge
+                        mg = mc_g_base * (1.0 - m_edge) + 168.0 * m_edge
+                        mb = mc_b_base * (1.0 - m_edge) + 162.0 * m_edge
 
                         # Signature International Orange top-right corner accent (#EB5A34 -> #E04D28)
                         if px >= ora_x_cut - 2.0 and py <= ora_y_cut + ora_leg + 2.0:
@@ -503,6 +535,7 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                         r_col = r_col * inv + mr * mc_cov
                         g_col = g_col * inv + mg * mc_cov
                         b_col = b_col * inv + mb * mc_cov
+                        a_col = mc_cov + a_col * inv
 
                 # --- Layer 4: Foreground Charcoal Tray Body + Smooth U-Notch + Machined Lip ---
                 if in_front_y:
@@ -553,20 +586,30 @@ def _render_offlook_rgba(size: int, mac_inset: bool = False) -> list[bytes]:
                         r_col = r_col * inv + fr * front_cov
                         g_col = g_col * inv + fg * front_cov
                         b_col = b_col * inv + fb * front_cov
+                        a_col = front_cov + a_col * inv
 
             off = x * 4
-            row[off] = int(round(_clamp(r_col, 0.0, 255.0)))
-            row[off + 1] = int(round(_clamp(g_col, 0.0, 255.0)))
-            row[off + 2] = int(round(_clamp(b_col, 0.0, 255.0)))
-            row[off + 3] = int(round(tile_cov * 255.0))
+            if no_tile:
+                if a_col <= 1e-6:
+                    continue
+                inv_a = 1.0 / a_col
+                row[off] = int(round(_clamp(r_col * inv_a, 0.0, 255.0)))
+                row[off + 1] = int(round(_clamp(g_col * inv_a, 0.0, 255.0)))
+                row[off + 2] = int(round(_clamp(b_col * inv_a, 0.0, 255.0)))
+                row[off + 3] = int(round(_clamp(a_col, 0.0, 1.0) * 255.0))
+            else:
+                row[off] = int(round(_clamp(r_col, 0.0, 255.0)))
+                row[off + 1] = int(round(_clamp(g_col, 0.0, 255.0)))
+                row[off + 2] = int(round(_clamp(b_col, 0.0, 255.0)))
+                row[off + 3] = int(round(tile_cov * 255.0))
 
         rows.append(bytes(row))
     return rows
 
 
-def render_offlook_png(size: int, mac_inset: bool = False) -> bytes:
+def render_offlook_png(size: int, mac_inset: bool = False, no_tile: bool = False) -> bytes:
     """Renders the Offlook F1 layered-stack icon at `size x size` RGBA PNG."""
-    return _encode_png(size, size, _render_offlook_rgba(size, mac_inset=mac_inset))
+    return _encode_png(size, size, _render_offlook_rgba(size, mac_inset=mac_inset, no_tile=no_tile))
 
 
 def write_icns(out_path: Path) -> None:
@@ -595,8 +638,8 @@ def write_icns(out_path: Path) -> None:
 
 def write_ico(out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sizes = [16, 32, 48, 256]
-    images = [(sz, _encode_ico_dib(sz, _render_offlook_rgba(sz, mac_inset=False))) for sz in sizes]
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    images = [(sz, _encode_ico_dib(sz, _render_offlook_rgba(sz, mac_inset=False, no_tile=True))) for sz in sizes]
     header = struct.pack("<HHH", 0, 1, len(images))
     dir_entries = bytearray()
     offset = 6 + 16 * len(images)
@@ -622,6 +665,7 @@ def main() -> int:
     parser.add_argument("--png", type=Path, help="Output PNG path")
     parser.add_argument("--size", type=int, default=512, help="PNG pixel size (default: 512)")
     parser.add_argument("--mac-inset", action="store_true", help="Apply macOS Dock icon grid inset for --png")
+    parser.add_argument("--no-tile", action="store_true", help="Render transparent Windows silhouette without background tile for --png")
     parser.add_argument("--icns", type=Path, help="Output macOS .icns path")
     parser.add_argument("--ico", type=Path, help="Output Windows .ico path")
     args = parser.parse_args()
@@ -633,7 +677,7 @@ def main() -> int:
 
     if args.png:
         args.png.parent.mkdir(parents=True, exist_ok=True)
-        args.png.write_bytes(render_offlook_png(args.size, mac_inset=args.mac_inset))
+        args.png.write_bytes(render_offlook_png(args.size, mac_inset=args.mac_inset, no_tile=args.no_tile))
     if args.icns:
         write_icns(args.icns)
     if args.ico:
