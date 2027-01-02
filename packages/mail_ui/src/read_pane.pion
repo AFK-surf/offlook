@@ -250,7 +250,7 @@ fn read_top_bar(
     }
     let sel_is_archive = fn() -> Bool {
       match cur_thread.get() {
-        Some(t) => t.folder == .Archive
+        Some(t) => t.folder == .Archive || t.folder == .Trash
         None => false
       }
     }

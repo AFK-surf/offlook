@@ -905,7 +905,7 @@ fn thread_row(
 
                 let _ = comma_ui::icon_button_control_node(
                   acts,
-                  fn() { if item().folder == .Archive { "移回收件箱" } else { "归档" } },
+                  fn() { if item().folder == .Archive || item().folder == .Trash { "移回收件箱" } else { "归档" } },
                   fn(_v : view::View) { state.archive_thread(tid) },
                   width=22.0,
                   height=20.0,
@@ -1198,7 +1198,7 @@ fn thread_row(
       entries.push(
         comma_ui::context_row(
           comma_ui::menu_item(
-            if t.folder == .Archive { "移回收件箱" } else { "归档" },
+            if t.folder == .Archive || t.folder == .Trash { "移回收件箱" } else { "归档" },
             fn() { state.archive_thread(tid) },
             leading=iv_menu_lead(invar_icons::archive()),
             shortcut="E",

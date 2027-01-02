@@ -675,12 +675,28 @@ pub fn GraphProvider::archive_message(
   self.graph_move_message(remote_id, "archive")
 }
 
+///| Moves an archived Graph message back to `inbox`.
+pub fn GraphProvider::unarchive_message(
+  self : GraphProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.graph_move_message(remote_id, "inbox")
+}
+
 ///| Moves a Graph message into `deleteditems`.
 pub fn GraphProvider::trash_message(
   self : GraphProvider,
   remote_id : String,
 ) -> Result[Unit, ProtoError] {
   self.graph_move_message(remote_id, "deleteditems")
+}
+
+///| Restores a trashed Graph message back to `inbox`.
+pub fn GraphProvider::untrash_message(
+  self : GraphProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.graph_move_message(remote_id, "inbox")
 }
 
 ///| Moves a Graph message into `junkemail`.
@@ -796,6 +812,7 @@ pub fn GraphProvider::fetch_secondary_folders(
     ("sentitems", .Sent),
     ("archive", .Archive),
     ("drafts", .Drafts),
+    ("deleteditems", .Trash),
   ]
   for pair in targets {
     let msgs = self.fetch_folder_messages(pair.0, pair.1, limit)?

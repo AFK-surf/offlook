@@ -790,6 +790,31 @@ pub fn GmailProvider::archive_message(
   self.gmail_modify_labels(remote_id, [], ["INBOX"])
 }
 
+///| Restores an archived Gmail message back to `INBOX`.
+pub fn GmailProvider::unarchive_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.gmail_modify_labels(remote_id, ["INBOX"], [])
+}
+
+///| Restores a trashed Gmail message via `/messages/{id}/untrash` and ensures `INBOX` label.
+pub fn GmailProvider::untrash_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  let safe_id = validate_gmail_remote_id(remote_id)?
+  let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "/untrash"
+  let resp = self.gmail_request("POST", path, "{}")?
+  if resp.status == 404 {
+    return Err(ProtoError::NotFound("gmail message not found: " + remote_id))
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  self.gmail_modify_labels(remote_id, ["INBOX"], [])
+}
+
 ///| Marks a Gmail message as Spam (`add=["SPAM"]`, `remove=["INBOX"]`).
 pub fn GmailProvider::spam_message(
   self : GmailProvider,
@@ -806,14 +831,16 @@ pub fn GmailProvider::unspam_message(
   self.gmail_modify_labels(remote_id, ["INBOX"], ["SPAM"])
 }
 
-///| Fetches recent messages directly from Gmail's `SPAM` label without altering `historyId` cursor.
-pub fn GmailProvider::fetch_spam_messages(
+///| Fetches recent messages for a specific Gmail label without altering the `historyId` cursor.
+pub fn GmailProvider::fetch_label_messages(
   self : GmailProvider,
+  label_id : String,
+  force_folder : Option[mail_core::FolderKind],
   max_results : Int,
 ) -> Result[Array[mail_core::Message], ProtoError] {
   let limit = if max_results > 0 { max_results } else { 25 }
   let qp = url::QueryParams::new()
-  qp.append("labelIds", "SPAM")
+  qp.append("labelIds", label_id)
   qp.append("includeSpamTrash", "true")
   qp.append("maxResults", limit.to_string())
   let path = "/gmail/v1/users/me/messages?" + qp.to_string()
@@ -823,7 +850,7 @@ pub fn GmailProvider::fetch_spam_messages(
   }
   let doc = match json::parse(resp.body.to_string()) {
     Ok(v) => v
-    Err(e) => return Err(ProtoError::Parse("invalid gmail spam list JSON: " + e))
+    Err(e) => return Err(ProtoError::Parse("invalid gmail label list JSON: " + e))
   }
   let messages : Array[mail_core::Message] = []
   match json::obj_get(doc, "messages") {
@@ -840,7 +867,11 @@ pub fn GmailProvider::fetch_spam_messages(
           }
           if mid != "" {
             match self.gmail_fetch_message(mid)? {
-              Some((msg, _)) => messages.push(mail_core::Message::{ ..msg, folder: .Spam })
+              Some((msg, _)) =>
+              match force_folder {
+                Some(f) => messages.push(mail_core::Message::{ ..msg, folder: f })
+                None => messages.push(msg)
+              }
               None => ()
             }
           }
@@ -851,6 +882,41 @@ pub fn GmailProvider::fetch_spam_messages(
     None => ()
   }
   Ok(messages)
+}
+
+///| Fetches recent messages directly from Gmail's `SPAM` label without altering `historyId` cursor.
+pub fn GmailProvider::fetch_spam_messages(
+  self : GmailProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  self.fetch_label_messages("SPAM", Some(.Spam), max_results)
+}
+
+///| Backfills recent secondary Gmail folders (`SPAM`, `SENT`, `DRAFT`, `TRASH`, `STARRED`) without touching `historyId`.
+pub fn GmailProvider::fetch_secondary_folders(
+  self : GmailProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 25 }
+  let out : Array[mail_core::Message] = []
+  let seen : Map[String, Bool] = Map::new()
+  let targets : Array[(String, Option[mail_core::FolderKind])] = [
+    ("SPAM", Some(.Spam)),
+    ("SENT", None),
+    ("DRAFT", Some(.Drafts)),
+    ("TRASH", Some(.Trash)),
+    ("STARRED", None),
+  ]
+  for pair in targets {
+    let msgs = self.fetch_label_messages(pair.0, pair.1, limit)?
+    for m in msgs {
+      if !seen.contains(m.id) {
+        seen.set(m.id, true)
+        out.push(m)
+      }
+    }
+  }
+  Ok(out)
 }
 
 ///| Moves a Gmail message to Trash via `/messages/{id}/trash`.
