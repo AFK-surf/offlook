@@ -126,6 +126,18 @@ pub fn MailProvider::unspam_message(
   }
 }
 
+///| Fetches recent Spam / Junk messages without mutating the primary incremental sync cursor.
+pub fn MailProvider::fetch_spam_messages(
+  self : MailProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  match self {
+    Gmail(p) => p.fetch_spam_messages(max_results)
+    Graph(p) => p.fetch_spam_messages(max_results)
+    ImapSmtp(_) => Ok([])
+  }
+}
+
 ///| Updates the unread flag (`unread = true` marks unread, `false` marks read).
 pub fn MailProvider::set_read(
   self : MailProvider,

@@ -667,6 +667,38 @@ pub fn GraphProvider::unspam_message(
   self.graph_move_message(remote_id, "inbox")
 }
 
+///| Fetches recent messages from Microsoft Graph's `junkemail` well-known folder.
+pub fn GraphProvider::fetch_spam_messages(
+  self : GraphProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 25 }
+  let path = "/me/mailFolders/junkemail/messages?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
+  let resp = self.graph_request("GET", path, "")?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid graph junkemail JSON: " + e))
+  }
+  let messages : Array[mail_core::Message] = []
+  match json::obj_get(doc, "value") {
+    Some(vv) =>
+    match json::as_arr(vv) {
+      Some(items) => {
+        for item in items {
+          let msg = graph_parse_message_json(self.config.account_id, item)?
+          messages.push(mail_core::Message::{ ..msg, folder: .Spam })
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(messages)
+}
+
 ///| Updates `isRead` on a Graph message via `PATCH /me/messages/{id}`.
 pub fn GraphProvider::set_read(
   self : GraphProvider,

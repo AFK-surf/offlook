@@ -806,6 +806,53 @@ pub fn GmailProvider::unspam_message(
   self.gmail_modify_labels(remote_id, ["INBOX"], ["SPAM"])
 }
 
+///| Fetches recent messages directly from Gmail's `SPAM` label without altering `historyId` cursor.
+pub fn GmailProvider::fetch_spam_messages(
+  self : GmailProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 25 }
+  let qp = url::QueryParams::new()
+  qp.append("labelIds", "SPAM")
+  qp.append("includeSpamTrash", "true")
+  qp.append("maxResults", limit.to_string())
+  let path = "/gmail/v1/users/me/messages?" + qp.to_string()
+  let resp = self.gmail_request("GET", path, "")?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid gmail spam list JSON: " + e))
+  }
+  let messages : Array[mail_core::Message] = []
+  match json::obj_get(doc, "messages") {
+    Some(mv) =>
+    match json::as_arr(mv) {
+      Some(items) => {
+        for item in items {
+          if messages.length() >= limit {
+            break
+          }
+          let mid = match json::obj_get(item, "id") {
+            Some(v) => json::as_str(v).unwrap_or("")
+            None => ""
+          }
+          if mid != "" {
+            match self.gmail_fetch_message(mid)? {
+              Some((msg, _)) => messages.push(mail_core::Message::{ ..msg, folder: .Spam })
+              None => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(messages)
+}
+
 ///| Moves a Gmail message to Trash via `/messages/{id}/trash`.
 pub fn GmailProvider::trash_message(
   self : GmailProvider,

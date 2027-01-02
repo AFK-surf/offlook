@@ -1108,7 +1108,7 @@ pub fn AppBackend::sync_account(
       let seq = self.next_download
       self.downloads.set(account_id, seq)
       let job = SyncDownload::{
-        account, seq, base_url, token, limit: if account.cursor is None { 25 } else { 50 },
+        account, seq, base_url, token, limit: if account.cursor is None { 5 } else { 20 }, spam_only: false,
       }
       if start(job) {
         return Ok(0)
@@ -1188,6 +1188,20 @@ fn AppBackend::finish_download(
   let mut batch = match page.unpack() {
     Ok(b) => b
     Err(msg) => return self.sync_failed(aid, msg, now_ms, emit)
+  }
+  if page.spam_only {
+    let hydrated : Array[mail_core::Message] = []
+    for raw_msg in batch.messages {
+      hydrated.push(hydrate_message_invite(raw_msg, account.email))
+    }
+    if !hydrated.is_empty() {
+      let _ = self.store.upsert_messages(hydrated, now_ms=now_ms)
+    }
+    let _ = self.store.put_meta("spam_backfill:" + aid, now_ms.to_string())
+    let _ = self.store.update_sync_status(aid, .Idle, now_ms=now_ms)
+    emit(.SyncStatusChanged(aid, .Idle))
+    emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    return Ok(hydrated.length())
   }
   let mut keep_paging = page.more
   if keep_paging {
@@ -1282,6 +1296,57 @@ fn AppBackend::apply_sync_page(
 
   emit(.SnapshotUpdated(self.snapshot(now_ms)))
   Ok(hydrated.length())
+}
+
+///| Backfills or refreshes recent `SPAM` / `junkemail` messages for OAuth accounts without touching `cursor`.
+fn AppBackend::sync_spam_folder(
+  self : AppBackend,
+  only_account_id : Option[String],
+  force : Bool,
+  now_ms : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Unit {
+  let start = match self.download {
+    Some(s) => s
+    None => return
+  }
+  let accounts = match self.store.list_accounts() {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  for acc in accounts {
+    if only_account_id is Some(target) && acc.id != target {
+      continue
+    }
+    if acc.provider == .Imap || self.downloads.contains(acc.id) {
+      continue
+    }
+    if !force && self.store.timestamp("spam_backfill:" + acc.id) > 0L {
+      continue
+    }
+    let provider = match self.build_provider(acc, now_ms) {
+      Ok(p) => p
+      Err(_) => continue
+    }
+    let (token, base_url) = match provider {
+      .Gmail(p) => (p.config.access_token, p.config.base_url)
+      .Graph(p) => (p.config.access_token, p.config.base_url)
+      .ImapSmtp(_) => continue
+    }
+    self.next_download = self.next_download + 1
+    let seq = self.next_download
+    self.downloads.set(acc.id, seq)
+    let _ = self.store.update_sync_status(acc.id, .Syncing, now_ms=now_ms)
+    emit(.SyncStatusChanged(acc.id, .Syncing))
+    let job = SyncDownload::{
+      account: acc, seq, base_url, token, limit: 25, spam_only: true,
+    }
+    if !start(job) {
+      self.downloads.remove(acc.id)
+      let _ = self.store.update_sync_status(acc.id, .Idle, now_ms=now_ms)
+      emit(.SyncStatusChanged(acc.id, .Idle))
+    }
+  }
 }
 
 ///| Syncs all accounts (or one specific account); single-account errors never block siblings.
@@ -1848,6 +1913,9 @@ pub fn AppBackend::handle_command(
       self.active_folder = folder
       self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
+      if folder == .Spam {
+        self.sync_spam_folder(self.active_account_id, false, now_ms, emit)
+      }
     }
     .SelectStarred(on) => {
       self.starred_only = on
@@ -1881,7 +1949,13 @@ pub fn AppBackend::handle_command(
       self.search_text = q
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
-    .SyncNow(aid) => self.sync_all(aid, now_ms, emit)
+    .SyncNow(aid) => {
+      if self.active_folder == .Spam {
+        self.sync_spam_folder(aid, true, now_ms, emit)
+      } else {
+        self.sync_all(aid, now_ms, emit)
+      }
+    }
     .ArchiveThreads(tids) => {
       let targets : Array[(String, String)] = []
       for tid in tids {
