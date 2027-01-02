@@ -53,20 +53,14 @@ fn agent_banner(parent : view::View, state : MailUiState) -> Unit {
             .padding(view::Live::Is((10.0, 6.0, 8.0, 6.0)))
             .gap(view::Live::Is(8.0))
             .radius(view::Live::Is(comma_tokens::radius_md))
-            .ground(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if comma_ui::is_dark() { c.utility_brand_100 } else { 0xF0F5FFFFL }
-            }))
-            .edge(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              (0.5, if comma_ui::is_dark() { c.utility_brand_300 } else { 0xC7DBFFFFL })
-            }))
+            .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
             let _ = iv_icon_node(
               row,
-              invar_icons::sparkles(),
+              invar_icons::terminal(),
               14.0,
-              fn() { comma_ui::colors().button_primary_bg },
+              fn() { comma_ui::colors().text_secondary },
               hover=fn() { row.pointed() },
             )
 
@@ -142,16 +136,16 @@ fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraf
       let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
       let _ = iv_icon_node(
         head,
-        invar_icons::sparkles(),
+        invar_icons::terminal(),
         14.0,
-        fn() { comma_ui::colors().button_primary_bg },
+        fn() { comma_ui::colors().text_secondary },
         hover=fn() { box.pointed() },
       )
       let _ = comma_ui::text_node(
         head,
         fn() { a.actor + " 起草，等你确认" },
         role=comma_tokens::type_mini,
-        weight=comma_tokens::weight_semibold,
+        weight=comma_tokens::weight_medium,
         ink=fn() { comma_ui::colors().text_primary },
       )
     })

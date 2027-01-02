@@ -297,6 +297,13 @@ pub fn iv_button_node(
       .Lg => 16.0
     }
   }
+  let pad_left = if icon_only {
+    0.0
+  } else if full_width {
+    pad_x
+  } else {
+    pad_x * 0.75
+  }
   headless::button(
     parent,
     label,
@@ -308,7 +315,7 @@ pub fn iv_button_node(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .height(view::Live::Is(Some(h)))
-      .padding(view::Live::Is((pad_x, 0.0, pad_x, 0.0)))
+      .padding(view::Live::Is((pad_left, 0.0, pad_x, 0.0)))
       .gap(view::Live::Is(if icon_only { 0.0 } else { 6.0 }))
       .shrink(view::Live::Is(0.0))
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=is_disabled) }))

@@ -787,36 +787,23 @@ fn thread_subject_header(
             }
           }
         },
-        role=comma_tokens::type_title3,
-        weight=comma_tokens::weight_semibold,
+        role=comma_tokens::TypeRole::{ size: 17.0, line: 23.0, tracking: -0.015 },
+        weight=comma_tokens::weight_medium,
         ink=fn() { comma_ui::colors().text_primary },
       )
     })
 
-    let _ = title_row.box(fn(badge : view::View) -> Unit {
-      let _ = badge
+    // Quiet bare provider icon + account label (zero colored badge chrome)
+    let _ = title_row.box(fn(meta : view::View) -> Unit {
+      let _ = meta
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .shrink(view::Live::Is(0.0))
-      .padding(view::Live::Is((7.0, 2.0, 7.0, 2.0)))
-      .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
-      .gap(view::Live::Is(4.0))
-      .radius(view::Live::Is(comma_tokens::radius_sm))
-      .ground(view::Live::By(fn() {
-        let c = comma_ui::colors()
-        match acct_of_thread() {
-          Some(a) =>
-          match a.provider {
-            .Outlook => if comma_ui::is_dark() { c.utility_blue_50 } else { 0xEBF3FFFFL }
-            .Gmail => if comma_ui::is_dark() { c.utility_error_50 } else { 0xFEF2F2FFL }
-            .Imap => if comma_ui::is_dark() { c.utility_gray_50 } else { c.bg_quaternary }
-          }
-          None => c.bg_quaternary
-        }
-      }))
+      .padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+      .gap(view::Live::Is(5.0))
 
       provider_color_icon_by(
-        badge,
+        meta,
         fn() {
           match acct_of_thread() {
             Some(a) => a.provider
@@ -827,7 +814,7 @@ fn thread_subject_header(
       )
 
       let _ = comma_ui::text_node(
-        badge,
+        meta,
         fn() {
           let s = state.snapshot.get()
           match acct_of_thread() {
@@ -836,19 +823,8 @@ fn thread_subject_header(
           }
         },
         role=comma_tokens::type_micro,
-        weight=comma_tokens::weight_medium,
-        ink=fn() {
-          let c = comma_ui::colors()
-          match acct_of_thread() {
-            Some(a) =>
-            match a.provider {
-              .Outlook => if comma_ui::is_dark() { c.utility_blue_700 } else { 0x175CD3FFL }
-              .Gmail => if comma_ui::is_dark() { c.utility_error_700 } else { 0xB42318FFL }
-              .Imap => c.text_secondary
-            }
-            None => c.text_secondary
-          }
-        },
+        weight=comma_tokens::weight_regular,
+        ink=fn() { comma_ui::colors().text_tertiary },
         one_line=true,
       )
     })
@@ -926,29 +902,74 @@ fn thread_folded_history_card(parent : view::View, state : MailUiState) -> Unit 
   )
 }
 
-///| Empty state when no thread is selected.
+///| Quiet editorial empty state when no thread is selected.
 #render_thread
 fn read_empty_state(parent : view::View) -> Unit {
   let _ = parent.box(fn(box : view::View) -> Unit {
     let _ = box
     .fills_across(view::Live::Is(true))
-    .padding(view::Live::Is((24.0, 140.0, 24.0, 40.0)))
+    .padding(view::Live::Is((24.0, 148.0, 24.0, 40.0)))
     .center()
-    .gap(view::Live::Is(8.0))
+    .gap(view::Live::Is(12.0))
+
+    let _ = box.box(fn(mark_wrap : view::View) -> Unit {
+      let _ = mark_wrap.alpha(view::Live::Is(0.82))
+      offlook_app_icon(mark_wrap, size=34.0)
+    })
 
     let _ = comma_ui::text_node(
       box,
-      fn() { "Offlook" },
-      role=comma_tokens::type_title3,
-      weight=comma_tokens::weight_semibold,
-      ink=fn() { comma_ui::colors().text_primary },
-    )
-    let _ = comma_ui::text_node(
-      box,
-      fn() { "在左侧选一封邮件，或按 J / K 上下切换。" },
+      fn() { "在左侧选择一封邮件开始阅读" },
       role=comma_tokens::type_small,
       ink=fn() { comma_ui::colors().text_tertiary },
     )
+
+    let _ = box.box(fn(hints : view::View) -> Unit {
+      let _ = hints
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+      .gap(view::Live::Is(16.0))
+
+      let keycap = fn(keys : String, desc : String) -> Unit {
+        let _ = hints.box(fn(item : view::View) -> Unit {
+          let _ = item
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+
+          let _ = item.box(fn(cap : view::View) -> Unit {
+            let _ = cap
+            .height(view::Live::Is(Some(20.0)))
+            .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+            .center()
+            .radius(view::Live::Is(comma_tokens::radius_xs))
+            .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+            let _ = comma_ui::text_node(
+              cap,
+              fn() { keys },
+              role=comma_tokens::type_micro,
+              weight=comma_tokens::weight_medium,
+              ink=fn() { comma_ui::colors().text_secondary },
+              one_line=true,
+            )
+          })
+
+          let _ = comma_ui::text_node(
+            item,
+            fn() { desc },
+            role=comma_tokens::type_micro,
+            ink=fn() { comma_ui::colors().text_tertiary },
+            one_line=true,
+          )
+        })
+      }
+
+      keycap("J / K", "切换")
+      keycap("R", "回复")
+      keycap("C", "新建")
+    })
   })
 }
 
