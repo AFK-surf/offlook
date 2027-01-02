@@ -413,8 +413,11 @@ fn mount_email_site_host(
         }))
       }
 
-      // Reload ONLY when the message itself, remote-image permission, or theme changes —
-      // NEVER when individual `/cid/` or `/rimg/` images finish streaming!
+      // Navigate in-place to a new query revision (`/?v=N`) ONLY when the message itself,
+      // remote-image permission, or theme changes — keeping a single warm `WebView2` instance alive
+      // with Chromium Same-Origin Paint Holding (zero blank white HWND flash, scroll auto-reset to top,
+      // and cached `/cid/` & `/rimg/` subresources preserved).
+      let nav_rev = signals::ref_new(0)
       slot.reacts(
         fn() {
           let m = msg_fn()
@@ -427,8 +430,9 @@ fn mount_email_site_host(
           m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string()
         },
         fn(_key : String) -> Unit {
+          nav_rev.v = nav_rev.v + 1
           nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
-          nv.reload(bypass_cache=true)
+          nv.load("/?v=" + nav_rev.v.to_string())
         },
         at_start=false,
       )

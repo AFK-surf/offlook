@@ -226,8 +226,9 @@ pub struct MailUiState {
   ///| Local list filter state: `全部 / 未读` segmented toggle & `已加星` sidebar filter.
   pub filter_unread : signals::Signal[Bool]
   pub filter_starred : signals::Signal[Bool]
-  ///| Thread explicitly opened by the user while in `未读` view, kept visible until scope/filter changes.
-  filter_kept_thread_id : signals::Signal[Option[String]]
+  ///| Threads opened or marked read during the active `未读` filter session, kept anchored in place
+  ///| (without yanking rows out from under the cursor) until filter/folder/account/search changes or archived/trashed.
+  filter_kept_thread_ids : signals::Signal[Array[String]]
   ///| Narrow-window sidebar drawer visibility toggle & desktop wide-window sidebar collapse state.
   pub sidebar_drawer_open : signals::Signal[Bool]
   pub sidebar_collapsed : signals::Signal[Bool]
@@ -420,7 +421,7 @@ fn make_state_core(
     tz_offset_min,
     filter_unread: signals::signal(false),
     filter_starred: signals::signal(false),
-    filter_kept_thread_id: signals::signal(None),
+    filter_kept_thread_ids: signals::signal([]),
     sidebar_drawer_open: signals::signal(false),
     sidebar_collapsed: signals::signal(false),
     expanded_messages: signals::signal([]),
@@ -624,13 +625,79 @@ pub fn MailUiState::effective_selected_tid_untracked(self : MailUiState) -> Opti
   }
 }
 
+///| True when `tid`'s message list is already coherent in memory (authoritative snapshot, cache hit, or Agent draft).
+pub fn MailUiState::has_ready_messages_for(self : MailUiState, tid : String) -> Bool {
+  if tid.starts_with("agent-") {
+    return true
+  }
+  let snap = self.snapshot.get()
+  if snap.selected_thread_id == Some(tid) {
+    return true
+  }
+  self.thread_msg_cache.contains(tid)
+}
+
+///| Thread header currently displayed in `read_pane`: switches in 0ms on cache hit or authoritative snapshot,
+///| and holds the previous coherent visible thread while an uncached async SQLite fetch is in flight so
+///| `read_pane` never flashes a new Subject above the previous email's Sender and Body.
+pub fn MailUiState::displayed_selected_thread(self : MailUiState) -> Option[mail_core::ThreadSummary] {
+  let vis = self.visible_threads()
+  match self.effective_selected_tid() {
+    Some(sid) => {
+      let mut target : Option[mail_core::ThreadSummary] = None
+      for t in vis {
+        if t.thread_id == sid {
+          target = Some(t)
+          break
+        }
+      }
+      match target {
+        Some(t) =>
+        if self.has_ready_messages_for(sid) {
+          Some(t)
+        } else if self.pending_nav.get() is None {
+          match self.snapshot.get().selected_thread_id {
+            Some(prev_sid) => {
+              for pt in vis {
+                if pt.thread_id == prev_sid {
+                  return Some(pt)
+                }
+              }
+              None
+            }
+            None => None
+          }
+        } else {
+          None
+        }
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
 pub fn MailUiState::effective_active_messages(self : MailUiState) -> Array[mail_core::Message] {
   let snap = self.snapshot.get()
   match self.pending_selected_tid.get() {
     Some(ptid) if snap.selected_thread_id != Some(ptid) =>
     match self.thread_msg_cache.get(ptid) {
       Some(cached) => return cached
-      None => ()
+      None => {
+        if self.pending_nav.get() is None {
+          match snap.selected_thread_id {
+            Some(prev_sid) => {
+              for t in self.visible_threads() {
+                if t.thread_id == prev_sid {
+                  return snap.active_messages
+                }
+              }
+            }
+            None => ()
+          }
+        }
+        return []
+      }
     }
     _ => ()
   }
@@ -664,22 +731,71 @@ fn list_scope_key(
   "\{fk}|\{ak}|\{snap.search_text}|\{uk}"
 }
 
+fn MailUiState::keep_thread_in_unread_filter(self : MailUiState, tid : String) -> Unit {
+  if !self.filter_unread.untracked() {
+    return
+  }
+  let cur = self.filter_kept_thread_ids.untracked()
+  if cur.contains(tid) {
+    return
+  }
+  let next : Array[String] = []
+  for id in cur {
+    next.push(id)
+  }
+  next.push(tid)
+  self.filter_kept_thread_ids.set(next)
+}
+
+fn MailUiState::drop_kept_threads(self : MailUiState, tids : Array[String]) -> Unit {
+  let cur = self.filter_kept_thread_ids.untracked()
+  if cur.is_empty() || tids.is_empty() {
+    return
+  }
+  let next : Array[String] = []
+  for id in cur {
+    if !tids.contains(id) {
+      next.push(id)
+    }
+  }
+  if next.length() != cur.length() {
+    self.filter_kept_thread_ids.set(next)
+  }
+}
+
+fn MailUiState::reset_kept_threads(self : MailUiState) -> Unit {
+  if !self.filter_kept_thread_ids.untracked().is_empty() {
+    self.filter_kept_thread_ids.set([])
+  }
+}
+
 fn filter_threads_vec(
+  state : MailUiState,
   threads : Array[mail_core::ThreadSummary],
   only_unread : Bool,
   only_starred : Bool,
-  kept_tid : Option[String],
+  kept_tids : Array[String],
+  tracked : Bool,
 ) -> Array[mail_core::ThreadSummary] {
   if !only_unread && !only_starred {
     return threads
+  }
+  if tracked && only_unread {
+    let _ = state.optimistic_read_rev.get()
   }
   let out : Array[mail_core::ThreadSummary] = []
   for t in threads {
     if only_starred && !t.starred {
       continue
     }
-    if only_unread && t.unread_count <= 0 && kept_tid != Some(t.thread_id) {
-      continue
+    if only_unread {
+      let unread_now = match state.optimistic_read.get(t.thread_id) {
+        Some((target_read, _)) => !target_read
+        None => t.unread_count > 0
+      }
+      if !unread_now && !kept_tids.contains(t.thread_id) {
+        continue
+      }
     }
     out.push(t)
   }
@@ -687,12 +803,14 @@ fn filter_threads_vec(
 }
 
 fn filter_threads_list(
+  state : MailUiState,
   snap : mail_core::MailboxSnapshot,
   only_unread : Bool,
   only_starred : Bool,
-  kept_tid : Option[String],
+  kept_tids : Array[String],
+  tracked : Bool,
 ) -> Array[mail_core::ThreadSummary] {
-  filter_threads_vec(snap.threads, only_unread, only_starred, kept_tid)
+  filter_threads_vec(state, snap.threads, only_unread, only_starred, kept_tids, tracked)
 }
 
 ///| Threads currently displayed in the middle list after applying local `未读` / `已加星` filters
@@ -700,14 +818,14 @@ fn filter_threads_list(
 pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::ThreadSummary] {
   let snap = self.snapshot.get()
   let only_unread = self.filter_unread.get()
-  let kept_tid = self.filter_kept_thread_id.get()
+  let kept_tids = self.filter_kept_thread_ids.get()
   match self.pending_nav.get() {
     Some((f, st, aid)) if snap.search_text.trim() == "" =>
     match self.scope_cache.get(nav_cache_key(f, st, aid)) {
-      Some((cached_threads, _, _)) => filter_threads_vec(cached_threads, only_unread, st, kept_tid)
+      Some((cached_threads, _, _)) => filter_threads_vec(self, cached_threads, only_unread, st, kept_tids, true)
       None => []
     }
-    _ => filter_threads_list(snap, only_unread, self.filter_starred.get() || snap.starred_only, kept_tid)
+    _ => filter_threads_list(self, snap, only_unread, self.filter_starred.get() || snap.starred_only, kept_tids, true)
   }
 }
 
@@ -715,14 +833,14 @@ pub fn MailUiState::visible_threads(self : MailUiState) -> Array[mail_core::Thre
 pub fn MailUiState::visible_threads_untracked(self : MailUiState) -> Array[mail_core::ThreadSummary] {
   let snap = self.snapshot.untracked()
   let only_unread = self.filter_unread.untracked()
-  let kept_tid = self.filter_kept_thread_id.untracked()
+  let kept_tids = self.filter_kept_thread_ids.untracked()
   match self.pending_nav.untracked() {
     Some((f, st, aid)) if snap.search_text.trim() == "" =>
     match self.scope_cache.get(nav_cache_key(f, st, aid)) {
-      Some((cached_threads, _, _)) => filter_threads_vec(cached_threads, only_unread, st, kept_tid)
+      Some((cached_threads, _, _)) => filter_threads_vec(self, cached_threads, only_unread, st, kept_tids, false)
       None => []
     }
-    _ => filter_threads_list(snap, only_unread, self.filter_starred.untracked() || snap.starred_only, kept_tid)
+    _ => filter_threads_list(self, snap, only_unread, self.filter_starred.untracked() || snap.starred_only, kept_tids, false)
   }
 }
 
@@ -760,7 +878,7 @@ pub fn MailUiState::visible_selected_thread_untracked(self : MailUiState) -> Opt
 pub fn MailUiState::visible_unread_count(self : MailUiState) -> Int {
   let mut n = 0
   for t in self.visible_threads() {
-    if t.unread_count > 0 {
+    if self.is_thread_unread(t) {
       n = n + 1
     }
   }
@@ -771,7 +889,11 @@ pub fn MailUiState::visible_unread_count(self : MailUiState) -> Int {
 pub fn MailUiState::visible_unread_count_untracked(self : MailUiState) -> Int {
   let mut n = 0
   for t in self.visible_threads_untracked() {
-    if t.unread_count > 0 {
+    let unread_now = match self.optimistic_read.get(t.thread_id) {
+      Some((target_read, _)) => !target_read
+      None => t.unread_count > 0
+    }
+    if unread_now {
       n = n + 1
     }
   }
@@ -839,10 +961,10 @@ fn MailUiState::sync_list_scope_scroll(
 ) -> Unit {
   let next_key = list_scope_key(snap, only_unread, only_starred)
   if self.last_list_scope.v != "" && self.last_list_scope.v != next_key {
-    self.filter_kept_thread_id.set(None)
+    self.reset_kept_threads()
     self.list_scroll.put(0.0)
   } else {
-    let vis = filter_threads_list(snap, only_unread, only_starred, self.filter_kept_thread_id.untracked())
+    let vis = filter_threads_list(self, snap, only_unread, only_starred, self.filter_kept_thread_ids.untracked(), false)
     let total_h = vis.length().to_double() * thread_row_stride
     match self.list_scroll.shown_by() {
       Some(vp) => {
@@ -886,8 +1008,23 @@ pub fn MailUiState::set_filter_unread(self : MailUiState, only_unread : Bool) ->
     return
   }
   self.clear_multi_selection()
-  self.filter_kept_thread_id.set(None)
+  self.reset_kept_threads()
   self.filter_unread.set(only_unread)
+  match self.pending_selected_tid.untracked() {
+    Some(ptid) => {
+      let mut vis_hit = false
+      for t in self.visible_threads_untracked() {
+        if t.thread_id == ptid {
+          vis_hit = true
+          break
+        }
+      }
+      if !vis_hit {
+        self.pending_selected_tid.set(None)
+      }
+    }
+    None => ()
+  }
   self.sync_list_scope_scroll(self.snapshot.untracked(), only_unread, self.filter_starred.untracked())
   self.reconcile_selection_to_visible()
 }
@@ -897,7 +1034,7 @@ pub fn MailUiState::select_folder(self : MailUiState, folder : mail_core::Folder
   let cur_acct = self.effective_account_id_untracked()
   let already_there = !self.effective_starred_only_untracked() && self.effective_folder_untracked() == folder
   self.clear_multi_selection()
-  self.filter_kept_thread_id.set(None)
+  self.reset_kept_threads()
   self.filter_starred.set(false)
   self.sidebar_drawer_open.set(false)
   if already_there {
@@ -915,7 +1052,7 @@ pub fn MailUiState::select_starred(self : MailUiState) -> Unit {
   let cur_folder = self.effective_folder_untracked()
   let already_there = self.effective_starred_only_untracked()
   self.clear_multi_selection()
-  self.filter_kept_thread_id.set(None)
+  self.reset_kept_threads()
   self.filter_starred.set(true)
   self.sidebar_drawer_open.set(false)
   if already_there {
@@ -932,7 +1069,7 @@ pub fn MailUiState::select_account(self : MailUiState, next_aid : Option[String]
   let cur_folder = self.effective_folder_untracked()
   let cur_starred = self.effective_starred_only_untracked()
   self.clear_multi_selection()
-  self.filter_kept_thread_id.set(None)
+  self.reset_kept_threads()
   self.sidebar_drawer_open.set(false)
   if self.effective_account_id_untracked() == next_aid {
     return
@@ -949,7 +1086,7 @@ pub fn MailUiState::set_filter_starred(self : MailUiState, only_starred : Bool) 
     return
   }
   self.clear_multi_selection()
-  self.filter_kept_thread_id.set(None)
+  self.reset_kept_threads()
   self.filter_starred.set(only_starred)
   self.sync_list_scope_scroll(self.snapshot.untracked(), self.filter_unread.untracked(), only_starred)
   self.reconcile_selection_to_visible()
@@ -1097,23 +1234,23 @@ pub fn MailUiState::apply_event(
       let only_unread = self.filter_unread.untracked()
       let only_starred = self.filter_starred.untracked() || next.starred_only
       self.sync_list_scope_scroll(next, only_unread, only_starred)
-      // Drop kept unread thread if it left the snapshot (archived/trashed/filtered out)
-      match self.filter_kept_thread_id.untracked() {
-        Some(kept) => {
-          let mut still_here = false
+      // Drop any kept unread threads that left the snapshot (archived/trashed/filtered out)
+      let cur_kept = self.filter_kept_thread_ids.untracked()
+      if !cur_kept.is_empty() {
+        let next_kept : Array[String] = []
+        for kept in cur_kept {
           for t in next.threads {
             if t.thread_id == kept {
-              still_here = true
+              next_kept.push(kept)
               break
             }
           }
-          if !still_here {
-            self.filter_kept_thread_id.set(None)
-          }
         }
-        None => ()
+        if next_kept.length() != cur_kept.length() {
+          self.filter_kept_thread_ids.set(next_kept)
+        }
       }
-      let vis = filter_threads_list(next, only_unread, only_starred, self.filter_kept_thread_id.untracked())
+      let vis = filter_threads_list(self, next, only_unread, only_starred, self.filter_kept_thread_ids.untracked(), false)
       // Prune multi-selection to currently visible threads
       let cur_multi = self.selected_thread_ids.untracked()
       if !cur_multi.is_empty() {
@@ -1734,9 +1871,8 @@ pub fn MailUiState::move_selection(self : MailUiState, delta : Int) -> Unit {
   if n == 0 {
     return
   }
-  let snap = self.snapshot.untracked()
   let mut idx = -1
-  match snap.selected_thread_id {
+  match self.effective_selected_tid_untracked() {
     Some(sid) => {
       for i, t in threads {
         if t.thread_id == sid {
@@ -1780,18 +1916,17 @@ fn MailUiState::scroll_index_into_view(self : MailUiState, index : Int) -> Unit 
 
 ///| Selects a thread, transfers reply draft ownership cleanly, and resets read scroll.
 pub fn MailUiState::select_thread(self : MailUiState, thread_id : String) -> Unit {
+  let prev_eff = self.effective_selected_tid_untracked()
   self.clear_multi_selection()
   self.selection_anchor_tid.v = Some(thread_id)
   let snap = self.snapshot.untracked()
-  if self.filter_unread.untracked() {
-    self.filter_kept_thread_id.set(Some(thread_id))
-  }
+  self.keep_thread_in_unread_filter(thread_id)
   self.pending_selected_tid.set(Some(thread_id))
   self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
   self.optimistic_read.set(thread_id, (true, self.optimistic_read_seq.v))
   self.optimistic_read_rev.set(self.optimistic_read_rev.untracked() + 1)
   let next_owner = snapshot_owner_for(snap, thread_id)
-  if self.effective_selected_tid_untracked() != Some(thread_id) || snap.selected_thread_id != Some(thread_id) {
+  if prev_eff != Some(thread_id) || snap.selected_thread_id != Some(thread_id) {
     self.sync_reply_owner(next_owner)
     self.read_scroll.put(0.0)
   } else {
@@ -1936,10 +2071,7 @@ pub fn MailUiState::archive_selected(self : MailUiState) -> Unit {
   self.reply_open_for.set(None)
   self.reply_field.let_go()
   self.clear_multi_selection()
-  match self.filter_kept_thread_id.untracked() {
-    Some(k) if tids.contains(k) => self.filter_kept_thread_id.set(None)
-    _ => ()
-  }
+  self.drop_kept_threads(tids)
   self.emit(.ArchiveThreads(tids))
 }
 
@@ -1955,9 +2087,7 @@ pub fn MailUiState::archive_thread(self : MailUiState, tid : String) -> Unit {
     self.reply_open_for.set(None)
     self.reply_field.let_go()
   }
-  if self.filter_kept_thread_id.untracked() == Some(tid) {
-    self.filter_kept_thread_id.set(None)
-  }
+  self.drop_kept_threads([tid])
   self.emit(.ArchiveThreads([tid]))
 }
 
@@ -1975,10 +2105,7 @@ pub fn MailUiState::spam_selected(self : MailUiState) -> Unit {
   self.reply_open_for.set(None)
   self.reply_field.let_go()
   self.clear_multi_selection()
-  match self.filter_kept_thread_id.untracked() {
-    Some(k) if tids.contains(k) => self.filter_kept_thread_id.set(None)
-    _ => ()
-  }
+  self.drop_kept_threads(tids)
   self.emit(.SpamThreads(tids, !in_spam))
 }
 
@@ -1987,6 +2114,7 @@ pub fn MailUiState::spam_thread(self : MailUiState, tid : String, is_spam : Bool
   let multi = self.selected_thread_ids.untracked()
   if multi.length() > 1 && multi.contains(tid) {
     self.clear_multi_selection()
+    self.drop_kept_threads(multi)
     self.emit(.SpamThreads(multi, is_spam))
     return
   }
@@ -1995,9 +2123,7 @@ pub fn MailUiState::spam_thread(self : MailUiState, tid : String, is_spam : Bool
     self.reply_open_for.set(None)
     self.reply_field.let_go()
   }
-  if self.filter_kept_thread_id.untracked() == Some(tid) {
-    self.filter_kept_thread_id.set(None)
-  }
+  self.drop_kept_threads([tid])
   self.emit(.SpamThreads([tid], is_spam))
 }
 
@@ -2011,10 +2137,7 @@ pub fn MailUiState::trash_selected(self : MailUiState) -> Unit {
   self.reply_open_for.set(None)
   self.reply_field.let_go()
   self.clear_multi_selection()
-  match self.filter_kept_thread_id.untracked() {
-    Some(k) if tids.contains(k) => self.filter_kept_thread_id.set(None)
-    _ => ()
-  }
+  self.drop_kept_threads(tids)
   self.emit(.TrashThreads(tids))
 }
 
@@ -2030,9 +2153,7 @@ pub fn MailUiState::trash_thread(self : MailUiState, tid : String) -> Unit {
     self.reply_open_for.set(None)
     self.reply_field.let_go()
   }
-  if self.filter_kept_thread_id.untracked() == Some(tid) {
-    self.filter_kept_thread_id.set(None)
-  }
+  self.drop_kept_threads([tid])
   self.emit(.TrashThreads([tid]))
 }
 
@@ -2046,6 +2167,11 @@ pub fn MailUiState::batch_set_read(self : MailUiState, target_read : Bool) -> Un
   let tids = self.active_target_tids()
   if tids.is_empty() {
     return
+  }
+  if target_read {
+    for tid in tids {
+      self.keep_thread_in_unread_filter(tid)
+    }
   }
   self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
   let seq = self.optimistic_read_seq.v
@@ -2072,6 +2198,9 @@ pub fn MailUiState::toggle_read_thread(self : MailUiState, tid : String, is_unre
     Some((prev_read, _)) => !prev_read
     None => is_unread
   }
+  if target_read {
+    self.keep_thread_in_unread_filter(tid)
+  }
   self.optimistic_read_seq.v = self.optimistic_read_seq.v + 1
   self.optimistic_read.set(tid, (target_read, self.optimistic_read_seq.v))
   self.optimistic_read_rev.set(self.optimistic_read_rev.untracked() + 1)
@@ -2088,6 +2217,7 @@ pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
   if self.visible_unread_count_untracked() <= 0 {
     return
   }
+  self.reset_kept_threads()
   let wm = if snap.snapshot_watermark_ms > 0L { snap.snapshot_watermark_ms } else { (self.now_ms)() }
   if self.effective_starred_only_untracked() {
     self.emit(.MarkAllStarredRead(snap.active_folder, snap.active_account_id, snap.search_text, wm))
