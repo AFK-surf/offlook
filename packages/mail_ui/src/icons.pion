@@ -37,7 +37,10 @@ pub fn lazy_hover_mix(
   ms_in~ : Double = 120.0,
   ms_out~ : Double = 80.0,
 ) -> () -> Double {
-  let eased : signals::Signal[Option[comma_ui::Eased]] = signals::signal_ref(None)
+  let init_on = signals::untracked(hot)
+  let eased : signals::Signal[Option[comma_ui::Eased]] = signals::signal_ref(
+    if init_on { Some(comma_ui::Eased::new(1.0)) } else { None },
+  )
   v.reacts(
     hot,
     fn(on : Bool) -> Unit {
@@ -187,19 +190,20 @@ pub fn iv_unfold_icon_node(
 }
 
 ///| Leading icon closure for `comma_ui::menu_item` and `comma_ui::menu_submenu`.
-///| Reads hover exclusively from the parent menu row (`lead.parent()`) so `lead` never hijacks `tree.pointed`,
-///| and intentionally omits `hover=` on `AnimatedGlyph` (static menu icons never morph on pointer pass).
+///| Reads hover/press exclusively from the parent menu row (`lead.parent()`) via `comma_ui::lit` so `lead` never
+///| hijacks `tree.pointed`, and intentionally omits `hover=` on `AnimatedGlyph` (static menu icons never morph on pass).
 #render_thread
 pub fn iv_menu_lead(
   icon : invar_icons::Icon,
   danger~ : Bool = false,
+  disabled~ : Bool = false,
   active? : () -> Bool,
 ) -> (view::View) -> Unit {
   fn(lead : view::View) -> Unit {
     let row = lead.parent()
     let row_hovered = fn() -> Bool {
       match row {
-        Some(r) => pointer_hovered(r)
+        Some(r) => comma_ui::lit(r, fn() { !disabled })
         None => false
       }
     }
@@ -208,7 +212,7 @@ pub fn iv_menu_lead(
       name=icon,
       size=16.0,
       ink_by=fn() {
-        comma_ui::menu_icon_ink(comma_ui::colors(), danger=danger, hovered=row_hovered())
+        comma_ui::menu_icon_ink(comma_ui::colors(), danger=danger, disabled=disabled, hovered=row_hovered())
       },
       active?=active,
       style=desktop_tokens::IconStyle::Invar,

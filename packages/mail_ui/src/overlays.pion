@@ -636,8 +636,19 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
 
       match from_trigger_ref.v {
         Some(trigger) => {
+          // Mount onto `dialog_node`'s full-viewport `.modal(true)` container `s` (`body -> p -> s`) so the
+          // menu's outside-click dismissal layer covers the footer actions, close button, and scrim while
+          // staying inside `s`'s modal boundary and unmounting cleanly with the dialog.
+          let modal_host = match body.parent() {
+            Some(p) =>
+            match p.parent() {
+              Some(s) => s
+              None => p
+            }
+            None => body
+          }
           let dialog_layer = comma_ui::Layer::new()
-          comma_ui::layer_node(body, dialog_layer)
+          comma_ui::layer_node(modal_host, dialog_layer)
           comma_ui::menu_node(
             dialog_layer,
             trigger,
