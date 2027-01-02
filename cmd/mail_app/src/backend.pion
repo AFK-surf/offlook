@@ -336,6 +336,165 @@ fn safe_cache_key(message_id : String, attachment_id : String) -> String {
   hex_encode_bytes(digest)
 }
 
+fn remove_str_from_vec(xs : Array[String], target : String) -> Unit {
+  if !xs.contains(target) {
+    return
+  }
+  let kept : Array[String] = []
+  for x in xs {
+    if x != target {
+      kept.push(x)
+    }
+  }
+  xs.clear()
+  for x in kept {
+    xs.push(x)
+  }
+}
+
+fn AppBackend::commit_read_action_outcome(
+  self : AppBackend,
+  pa_id : Int64,
+  account_id : String,
+  attempts : Int,
+  read_flag : Bool,
+  is_imap : Bool,
+  perm_ids : Array[String],
+  perm_err_msg : String,
+  transient_ids : Array[String],
+  transient_err_msg : String,
+  has_transient : Bool,
+  now_ms : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Bool {
+  let mut reconciled = false
+  if !perm_ids.is_empty() {
+    emit(.ErrorRaised("同步已读状态失败：" + perm_err_msg))
+  }
+  if has_transient {
+    if attempts < max_pending_action_retries {
+      let next_ms = now_ms + backoff_delay_ms(attempts)
+      if !perm_ids.is_empty() {
+        match
+        self.store.complete_pending_read_with_failures(
+          pa_id,
+          transient_ids,
+          next_ms,
+          attempts + 1,
+          account_id,
+          perm_ids,
+          read_flag,
+          is_imap,
+          perm_err_msg,
+          now_ms,
+        ) {
+          Ok(()) => reconciled = true
+          Err(_) => ()
+        }
+      } else {
+        let _ = self.store.reschedule_pending_action_ids(
+          pa_id,
+          transient_ids,
+          next_ms,
+          attempts + 1,
+          transient_err_msg,
+        )
+      }
+    } else {
+      let all_failed : Array[String] = []
+      for mid in perm_ids {
+        all_failed.push(mid)
+      }
+      for mid in transient_ids {
+        if !all_failed.contains(mid) {
+          all_failed.push(mid)
+        }
+      }
+      match
+      self.store.complete_pending_read_with_failures(
+        pa_id,
+        [],
+        0L,
+        attempts,
+        account_id,
+        all_failed,
+        read_flag,
+        is_imap,
+        transient_err_msg,
+        now_ms,
+      ) {
+        Ok(()) => reconciled = true
+        Err(_) => ()
+      }
+      emit(.ErrorRaised("同步已读状态失败：" + transient_err_msg))
+      let _ = self.sync_account(account_id, now_ms, emit)
+    }
+  } else if !perm_ids.is_empty() {
+    match
+    self.store.complete_pending_read_with_failures(
+      pa_id,
+      [],
+      0L,
+      attempts,
+      account_id,
+      perm_ids,
+      read_flag,
+      is_imap,
+      perm_err_msg,
+      now_ms,
+    ) {
+      Ok(()) => reconciled = true
+      Err(_) => ()
+    }
+    let _ = self.sync_account(account_id, now_ms, emit)
+  } else {
+    let _ = self.store.mark_pending_action_done(pa_id)
+  }
+  reconciled
+}
+
+pub fn AppBackend::finish_remote_action(
+  self : AppBackend,
+  done : RemoteActionDone,
+  now_ms : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Unit {
+  remove_str_from_vec(self.inflight_action_accounts, done.account_id)
+  let perm_ids = decode_str_vec(done.perm_ids_json)
+  let transient_ids = decode_str_vec(done.transient_ids_json)
+  if done.is_read_pass {
+    if self.commit_read_action_outcome(
+      done.action_id,
+      done.account_id,
+      done.attempts,
+      done.read_flag,
+      false,
+      perm_ids,
+      done.perm_err_msg,
+      transient_ids,
+      done.transient_err_msg,
+      done.has_transient,
+      now_ms,
+      emit,
+    ) {
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    }
+  } else if !done.has_transient && perm_ids.is_empty() {
+    let _ = self.store.mark_pending_action_done(done.action_id)
+  } else if done.has_transient && done.attempts < max_pending_action_retries {
+    let next_ms = now_ms + backoff_delay_ms(done.attempts)
+    let _ = self.store.reschedule_pending_action(
+      done.action_id,
+      next_ms,
+      done.attempts + 1,
+      done.transient_err_msg,
+    )
+  } else {
+    let err = if done.perm_err_msg != "" { done.perm_err_msg } else { done.transient_err_msg }
+    let _ = self.store.mark_pending_action_failed(done.action_id, err)
+  }
+}
+
 fn is_transient_proto_error(e : mail_proto::ProtoError) -> Bool {
   match e {
     mail_proto::ProtoError::Transport(_) => true
@@ -436,6 +595,8 @@ pub struct AppBackend {
   mut download : Option[(SyncDownload) -> Bool]
   downloads : Map[String, Int]
   mut next_download : Int
+  mut remote_action : Option[(RemoteActionJob) -> Bool]
+  inflight_action_accounts : Array[String]
 }
 
 ///| Opens a production `AppBackend` backed by `data_dir` (SQLite WAL + `attachments/` cache).
@@ -511,6 +672,8 @@ pub fn AppBackend::open(
     download: None,
     downloads: Map::new(),
     next_download: 0,
+    remote_action: None,
+    inflight_action_accounts: [],
   })
 }
 
@@ -1412,6 +1575,24 @@ pub fn AppBackend::sync_all(
   }
 }
 
+///| Checks only local disk `AttachmentCache` for an inline `cid:` attachment (0ms, zero network IO).
+pub fn AppBackend::load_cached_inline_cid(
+  self : AppBackend,
+  account_id : String,
+  message_id : String,
+  cid : String,
+) -> Option[(String, Bytes)] {
+  let att = match self.store.find_inline_attachment(account_id, message_id, cid) {
+    Ok(Some(a)) => a
+    _ => return None
+  }
+  let ckey = safe_cache_key(message_id, att.id)
+  match self.cache.get(account_id, ckey) {
+    Ok(Some(bytes)) => Some((att.content_type, bytes))
+    _ => None
+  }
+}
+
 ///| Loads an inline `cid:` attachment from `AttachmentCache`, fetching on demand via `MailProvider` on cache miss.
 pub fn AppBackend::load_inline_cid(
   self : AppBackend,
@@ -1603,12 +1784,43 @@ pub fn AppBackend::tick(
     if pa.action != "mark_read" && pa.action != "mark_unread" && pa.action != "read" && pa.action != "unread" {
       continue
     }
+    if self.inflight_action_accounts.contains(pa.account_id) {
+      continue
+    }
     let read_flag = pa.action == "mark_read" || pa.action == "read"
     match self.store.get_account(pa.account_id) {
       Ok(Some(acc)) => {
         let is_imap = acc.provider == .Imap
         match self.build_provider(acc, now_ms) {
           Ok(prov) => {
+            if !is_imap {
+              match self.remote_action {
+                Some(start_fn) => {
+                  let (tok, burl) = match prov {
+                    .Gmail(p) => (p.config.access_token, p.config.base_url)
+                    .Graph(p) => (p.config.access_token, p.config.base_url)
+                    .ImapSmtp(_) => ("", "")
+                  }
+                  let job = RemoteActionJob::{
+                    action_id: pa.id,
+                    account: acc,
+                    base_url: burl,
+                    token: tok,
+                    action: pa.action,
+                    remote_ids_json: encode_str_vec(pa.remote_ids),
+                    attempts: pa.attempts,
+                    is_read_pass: true,
+                    read_flag,
+                  }
+                  self.inflight_action_accounts.push(pa.account_id)
+                  if start_fn(job) {
+                    continue
+                  }
+                  remove_str_from_vec(self.inflight_action_accounts, pa.account_id)
+                }
+                None => ()
+              }
+            }
             let outcome = prov.mark_read_batch_detailed(pa.remote_ids, read_flag)
             let perm_ids : Array[String] = []
             for pf in outcome.permanent_failed {
@@ -1619,91 +1831,26 @@ pub fn AppBackend::tick(
             } else {
               ""
             }
-            if !perm_ids.is_empty() {
-              emit(.ErrorRaised("同步已读状态失败：" + perm_err_msg))
+            let has_transient = !outcome.transient_failed_ids.is_empty()
+            let transient_err_msg = match outcome.first_transient_error {
+              Some(e) => e.to_string()
+              None => "transient batch read failure"
             }
-            if !outcome.transient_failed_ids.is_empty() {
-              let err_msg = match outcome.first_transient_error {
-                Some(e) => e.to_string()
-                None => "transient batch read failure"
-              }
-              if pa.attempts < max_pending_action_retries {
-                let next_ms = now_ms + backoff_delay_ms(pa.attempts)
-                if !perm_ids.is_empty() {
-                  match
-                  self.store.complete_pending_read_with_failures(
-                    pa.id,
-                    outcome.transient_failed_ids,
-                    next_ms,
-                    pa.attempts + 1,
-                    pa.account_id,
-                    perm_ids,
-                    read_flag,
-                    is_imap,
-                    perm_err_msg,
-                    now_ms,
-                  ) {
-                    Ok(()) => reconciled_read_failure = true
-                    Err(_) => ()
-                  }
-                } else {
-                  let _ = self.store.reschedule_pending_action_ids(
-                    pa.id,
-                    outcome.transient_failed_ids,
-                    next_ms,
-                    pa.attempts + 1,
-                    err_msg,
-                  )
-                }
-              } else {
-                let all_failed : Array[String] = []
-                for mid in perm_ids {
-                  all_failed.push(mid)
-                }
-                for mid in outcome.transient_failed_ids {
-                  if !all_failed.contains(mid) {
-                    all_failed.push(mid)
-                  }
-                }
-                match
-                self.store.complete_pending_read_with_failures(
-                  pa.id,
-                  [],
-                  0L,
-                  pa.attempts,
-                  pa.account_id,
-                  all_failed,
-                  read_flag,
-                  is_imap,
-                  err_msg,
-                  now_ms,
-                ) {
-                  Ok(()) => reconciled_read_failure = true
-                  Err(_) => ()
-                }
-                emit(.ErrorRaised("同步已读状态失败：" + err_msg))
-                let _ = self.sync_account(pa.account_id, now_ms, emit)
-              }
-            } else if !perm_ids.is_empty() {
-              match
-              self.store.complete_pending_read_with_failures(
-                pa.id,
-                [],
-                0L,
-                pa.attempts,
-                pa.account_id,
-                perm_ids,
-                read_flag,
-                is_imap,
-                perm_err_msg,
-                now_ms,
-              ) {
-                Ok(()) => reconciled_read_failure = true
-                Err(_) => ()
-              }
-              let _ = self.sync_account(pa.account_id, now_ms, emit)
-            } else {
-              let _ = self.store.mark_pending_action_done(pa.id)
+            if self.commit_read_action_outcome(
+              pa.id,
+              pa.account_id,
+              pa.attempts,
+              read_flag,
+              is_imap,
+              perm_ids,
+              perm_err_msg,
+              outcome.transient_failed_ids,
+              transient_err_msg,
+              has_transient,
+              now_ms,
+              emit,
+            ) {
+              reconciled_read_failure = true
             }
           }
           Err(e) =>
@@ -1754,6 +1901,9 @@ pub fn AppBackend::tick(
     if pa.action == "mark_read" || pa.action == "mark_unread" || pa.action == "read" || pa.action == "unread" {
       continue
     }
+    if self.inflight_action_accounts.contains(pa.account_id) {
+      continue
+    }
     let mut first_err : Option[mail_proto::ProtoError] = None
     match self.store.get_account(pa.account_id) {
       Ok(Some(acc)) => {
@@ -1770,6 +1920,34 @@ pub fn AppBackend::tick(
         }
         match self.build_provider(acc, now_ms) {
           Ok(prov) => {
+            if acc.provider != .Imap {
+              match self.remote_action {
+                Some(start_fn) => {
+                  let (tok, burl) = match prov {
+                    .Gmail(p) => (p.config.access_token, p.config.base_url)
+                    .Graph(p) => (p.config.access_token, p.config.base_url)
+                    .ImapSmtp(_) => ("", "")
+                  }
+                  let job = RemoteActionJob::{
+                    action_id: pa.id,
+                    account: acc,
+                    base_url: burl,
+                    token: tok,
+                    action: pa.action,
+                    remote_ids_json: encode_str_vec(pa.remote_ids),
+                    attempts: pa.attempts,
+                    is_read_pass: false,
+                    read_flag: false,
+                  }
+                  self.inflight_action_accounts.push(pa.account_id)
+                  if start_fn(job) {
+                    continue
+                  }
+                  remove_str_from_vec(self.inflight_action_accounts, pa.account_id)
+                }
+                None => ()
+              }
+            }
             for mid in pa.remote_ids {
               let res = match pa.action {
                 "archive" => prov.archive_message(mid)

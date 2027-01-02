@@ -165,14 +165,13 @@ fn flush_worker_notices(
 fn preload_inline_cids_for_active(
   backend : AppBackend,
   snap : mail_core::MailboxSnapshot,
-  now_ms : Int64,
   emit_resp : (WorkerResp) -> Unit,
 ) -> Unit {
   for m in snap.active_messages {
     for att in m.attachments {
       match att.content_id {
         Some(cid) if cid.trim() != "" =>
-        match backend.load_inline_cid(m.account_id, m.id, cid, now_ms) {
+        match backend.load_cached_inline_cid(m.account_id, m.id, cid) {
           Some((ct, bytes)) => emit_resp(.CidReady(m.account_id, m.id, cid, ct, bytes.to_imm()))
           None => ()
         }
@@ -331,6 +330,18 @@ pub fn main(world : World) -> Int {
         Err(_) => false
       }
     })
+    backend.remote_action = Some(fn(job : RemoteActionJob) -> Bool {
+      let out = ctx
+      let net_world = bg_world
+      let run = fn() -> Unit {
+        let done = job.run(mail_proto::TlsOptions::from_world(net_world))
+        out.emit(.ActionFlushed(done))
+      }
+      match thread::start(move run) {
+        Ok(t) => { t.detach(); true }
+        Err(_) => false
+      }
+    })
     // Local-first startup: emit initial SQLite snapshot immediately (< 15ms with lazy FTS) before any network sync.
     let init_now = clock_now_ms(bg_world)
     backend.poll_external(init_now, fn(ev) { send_worker_ev(0L, ev, fn(r) { ctx.emit(r) }) })
@@ -362,7 +373,7 @@ pub fn main(world : World) -> Int {
             backend.handle_command(cmd, now_ms, emit_ev)
             match cmd {
               .SelectThread(_) =>
-              preload_inline_cids_for_active(backend, backend.snapshot(now_ms), now_ms, reply)
+              preload_inline_cids_for_active(backend, backend.snapshot(now_ms), reply)
               _ => ()
             }
           }
@@ -401,6 +412,7 @@ pub fn main(world : World) -> Int {
         }
         .Tick(t_ms) => backend.tick(t_ms, emit_ev)
         .Downloaded(page) => { let _ = backend.finish_download(page, now_ms, emit_ev) }
+        .ActionFlushed(done) => backend.finish_remote_action(done, now_ms, emit_ev)
         .PeriodicSync(t_ms) => {
           backend.sync_all(None, t_ms, emit_ev, quiet=true)
           reply(.SyncDone)
@@ -697,6 +709,7 @@ pub fn main(world : World) -> Int {
     worker.bind_in(root, fn(resp : WorkerResp) -> Unit {
       match resp {
         .Downloaded(page) => { let _ = worker.send(.Downloaded(page)) }
+        .ActionFlushed(done) => { let _ = worker.send(.ActionFlushed(done)) }
         .Event(resp_seq, raw) =>
         match wire_dec.decode(raw) {
           Some(ev) => {

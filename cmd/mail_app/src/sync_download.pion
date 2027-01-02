@@ -109,3 +109,167 @@ fn SyncPage::unpack(self : SyncPage) -> Result[mail_proto::SyncBatch, String] {
     full_reset: self.reset,
   })
 }
+
+fn encode_str_vec(xs : Array[String]) -> String {
+  json::stringify(json::JsonValue::JObj([json::field("ids", enc_strs(xs))]))
+}
+
+fn decode_str_vec(raw : String) -> Array[String] {
+  match json::parse(raw) {
+    Ok(doc) => j_strs(doc, "ids")
+    Err(_) => []
+  }
+}
+
+pub struct RemoteActionJob {
+  action_id : Int64
+  account : mail_core::Account
+  base_url : String
+  token : String
+  action : String
+  remote_ids_json : String
+  attempts : Int
+  is_read_pass : Bool
+  read_flag : Bool
+}
+
+pub struct RemoteActionDone {
+  action_id : Int64
+  account_id : String
+  action : String
+  attempts : Int
+  is_read_pass : Bool
+  read_flag : Bool
+  perm_ids_json : String
+  perm_err_msg : String
+  transient_ids_json : String
+  transient_err_msg : String
+  has_transient : Bool
+}
+
+fn RemoteActionJob::run(self : RemoteActionJob, tls : mail_proto::TlsOptions) -> RemoteActionDone {
+  let a = self.account
+  let remote_ids = decode_str_vec(self.remote_ids_json)
+  let prov = match a.provider {
+    .Gmail => {
+      let cfg = mail_proto::GmailConfig::new(
+        a.id, a.email, self.token, tls, account_name=a.display_name, base_url=self.base_url,
+      )
+      mail_proto::MailProvider::Gmail(mail_proto::GmailProvider::new(cfg))
+    }
+    .Outlook => {
+      let cfg = mail_proto::GraphConfig::new(
+        a.id, a.email, self.token, tls, account_name=a.display_name, base_url=self.base_url,
+      )
+      mail_proto::MailProvider::Graph(mail_proto::GraphProvider::new(cfg))
+    }
+    .Imap => {
+      return RemoteActionDone::{
+        action_id: self.action_id,
+        account_id: a.id,
+        action: self.action,
+        attempts: self.attempts,
+        is_read_pass: self.is_read_pass,
+        read_flag: self.read_flag,
+        perm_ids_json: self.remote_ids_json,
+        perm_err_msg: "Expected OAuth account",
+        transient_ids_json: encode_str_vec([]),
+        transient_err_msg: "",
+        has_transient: false,
+      }
+    }
+  }
+  if self.is_read_pass {
+    let outcome = prov.mark_read_batch_detailed(remote_ids, self.read_flag)
+    let perm_ids : Array[String] = []
+    for pf in outcome.permanent_failed {
+      perm_ids.push(pf.0)
+    }
+    let perm_err_msg = if !outcome.permanent_failed.is_empty() {
+      outcome.permanent_failed[0].1.to_string()
+    } else {
+      ""
+    }
+    let has_transient = !outcome.transient_failed_ids.is_empty()
+    let transient_err_msg = match outcome.first_transient_error {
+      Some(e) => e.to_string()
+      None => if has_transient { "transient batch read failure" } else { "" }
+    }
+    RemoteActionDone::{
+      action_id: self.action_id,
+      account_id: a.id,
+      action: self.action,
+      attempts: self.attempts,
+      is_read_pass: true,
+      read_flag: self.read_flag,
+      perm_ids_json: encode_str_vec(perm_ids),
+      perm_err_msg,
+      transient_ids_json: encode_str_vec(outcome.transient_failed_ids),
+      transient_err_msg,
+      has_transient,
+    }
+  } else {
+    let mut first_err : Option[mail_proto::ProtoError] = None
+    for mid in remote_ids {
+      let res = match self.action {
+        "archive" => prov.archive_message(mid)
+        "trash" => prov.trash_message(mid)
+        "spam" => prov.spam_message(mid)
+        "unspam" => prov.unspam_message(mid)
+        "star" | "unstar" => prov.set_starred(mid, self.action == "star")
+        _ => Err(mail_proto::ProtoError::InvalidConfig("未知操作"))
+      }
+      match res {
+        Ok(_) => ()
+        Err(e) => if first_err is None { first_err = Some(e) }
+      }
+    }
+    let empty_json = encode_str_vec([])
+    match first_err {
+      None =>
+      RemoteActionDone::{
+        action_id: self.action_id,
+        account_id: a.id,
+        action: self.action,
+        attempts: self.attempts,
+        is_read_pass: false,
+        read_flag: false,
+        perm_ids_json: empty_json,
+        perm_err_msg: "",
+        transient_ids_json: empty_json,
+        transient_err_msg: "",
+        has_transient: false,
+      }
+      Some(e) =>
+      if is_transient_proto_error(e) {
+        RemoteActionDone::{
+          action_id: self.action_id,
+          account_id: a.id,
+          action: self.action,
+          attempts: self.attempts,
+          is_read_pass: false,
+          read_flag: false,
+          perm_ids_json: empty_json,
+          perm_err_msg: "",
+          transient_ids_json: self.remote_ids_json,
+          transient_err_msg: e.to_string(),
+          has_transient: true,
+        }
+      } else {
+        RemoteActionDone::{
+          action_id: self.action_id,
+          account_id: a.id,
+          action: self.action,
+          attempts: self.attempts,
+          is_read_pass: false,
+          read_flag: false,
+          perm_ids_json: self.remote_ids_json,
+          perm_err_msg: e.to_string(),
+          transient_ids_json: empty_json,
+          transient_err_msg: "",
+          has_transient: false,
+        }
+      }
+    }
+  }
+}

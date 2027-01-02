@@ -3089,3 +3089,188 @@ test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_to
   assert_comma_clean(t, "desktop-sidebar-collapsed-dark")
   t.dispose()
 }
+
+test "Zero-flicker HTML reader reuse, atomic uncached thread switch, and session-stable Unread list" {
+  // 1. Persistent `render_fill` host (WebView2) mounts ONCE across HTML thread switches & never tears Title/Body on cache miss
+  let base = demo_snapshot()
+  let aid = base.accounts[0].id
+  let html_m1 = mail_core::Message::{
+    id: "zf-m1",
+    account_id: aid,
+    folder: .Inbox,
+    message_id: "<zf-m1@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: mail_core::Address::new("Alpha Sender", "alpha@example.org"),
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Alpha HTML Subject",
+    body_text: "Alpha HTML Body Content",
+    body_html: Some("<p>Alpha HTML Body Content</p>"),
+    sent_at_ms: demo_anchor_ms - 10000L,
+    unread: true,
+    starred: false,
+    attachments: [],
+    invite: None,
+    ical_raw: None,
+    is_bulk: false,
+  }
+  let html_m2 = mail_core::Message::{
+    ..html_m1,
+    id: "zf-m2",
+    message_id: "<zf-m2@example.com>",
+    from: mail_core::Address::new("Beta Sender", "beta@example.org"),
+    subject: "Beta HTML Subject",
+    body_text: "Beta HTML Body Content",
+    body_html: Some("<p>Beta HTML Body Content</p>"),
+    sent_at_ms: demo_anchor_ms - 20000L,
+  }
+  let html_m3 = mail_core::Message::{
+    ..html_m1,
+    id: "zf-m3",
+    message_id: "<zf-m3@example.com>",
+    from: mail_core::Address::new("Gamma Sender", "gamma@example.org"),
+    subject: "Gamma HTML Subject",
+    body_text: "Gamma HTML Body Content",
+    body_html: Some("<p>Gamma HTML Body Content</p>"),
+    sent_at_ms: demo_anchor_ms - 30000L,
+  }
+  let th1 = mail_core::ThreadSummary::{
+    ..base.threads[0],
+    thread_id: "zf-t1",
+    account_id: aid,
+    folder: .Inbox,
+    subject: html_m1.subject,
+    snippet: html_m1.body_text,
+    participants: [html_m1.from],
+    message_ids: [html_m1.id],
+    message_count: 1,
+    unread_count: 1,
+    starred: false,
+    has_attachment: false,
+    has_invite: false,
+    latest_at_ms: html_m1.sent_at_ms,
+  }
+  let th2 = mail_core::ThreadSummary::{
+    ..th1,
+    thread_id: "zf-t2",
+    subject: html_m2.subject,
+    snippet: html_m2.body_text,
+    participants: [html_m2.from],
+    message_ids: [html_m2.id],
+    latest_at_ms: html_m2.sent_at_ms,
+  }
+  let th3 = mail_core::ThreadSummary::{
+    ..th1,
+    thread_id: "zf-t3",
+    subject: html_m3.subject,
+    snippet: html_m3.body_text,
+    participants: [html_m3.from],
+    message_ids: [html_m3.id],
+    latest_at_ms: html_m3.sent_at_ms,
+  }
+  let snap1 = mail_core::MailboxSnapshot::{
+    ..base,
+    threads: [th1, th2, th3],
+    selected_thread_id: Some("zf-t1"),
+    active_messages: [html_m1],
+  }
+  let fill_mounts = signals::ref_new(0)
+  let tracking_slot = MessageBodySlot::new(
+    fn(parent, msg_fn, images_allowed, on_open_link) {
+      default_message_body(parent, msg_fn, images_allowed, on_open_link)
+    },
+    render_fill=fn(parent, msg_fn, _images_allowed, _on_open_link) {
+      fill_mounts.v = fill_mounts.v + 1
+      let _ = parent.box(fn(b) {
+        let _ = b.fill()
+        let _ = comma_ui::text_node(b, fn() { "WEBVIEW:" + msg_fn().body_text })
+      })
+    },
+  )
+  let async_state = MailUiState::new(
+    snapshot=signals::signal(snap1),
+    on_command=fn(_) { () },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+  )
+  let ta = make_tester(async_state, body_slot=tracking_slot)
+  step_frames(ta)
+  assert(fill_mounts.v == 1)
+  assert_contains_text(ta, "WEBVIEW:Alpha HTML Body Content")
+
+  // Switch to uncached `zf-t2`: list selects `zf-t2` in 0ms, while detail pane holds coherent Alpha (NEVER pairing Beta title with Alpha body!)
+  async_state.select_thread("zf-t2")
+  step_frames(ta)
+  assert(async_state.effective_selected_tid_untracked() == Some("zf-t2"))
+  let shown_is_t1 = match async_state.displayed_selected_thread() {
+    Some(x) => x.thread_id == "zf-t1"
+    None => false
+  }
+  assert(shown_is_t1)
+  assert_contains_text(ta, "WEBVIEW:Alpha HTML Body Content")
+  assert(fill_mounts.v == 1)
+
+  // Worker delivers `zf-t2` snapshot -> Title + Sender + Body update atomically in 1 frame WITHOUT remounting `render_fill`!
+  let snap2 = mail_core::MailboxSnapshot::{
+    ..snap1,
+    threads: [mail_core::ThreadSummary::{ ..th1, unread_count: 0 }, mail_core::ThreadSummary::{ ..th2, unread_count: 0 }, th3],
+    selected_thread_id: Some("zf-t2"),
+    active_messages: [html_m2],
+  }
+  async_state.apply_event(.SnapshotUpdated(snap2))
+  step_frames(ta)
+  assert_contains_text(ta, "WEBVIEW:Beta HTML Body Content")
+  assert_not_contains_text(ta, "WEBVIEW:Alpha HTML Body Content")
+  assert(fill_mounts.v == 1)
+
+  // Switch back to cached `zf-t1` -> 0ms instant cache swap, STILL `fill_mounts == 1`!
+  async_state.select_thread("zf-t1")
+  step_frames(ta)
+  assert_contains_text(ta, "WEBVIEW:Alpha HTML Body Content")
+  assert(fill_mounts.v == 1)
+
+  // 2. Session-stable `未读` list: clicking unread rows sequentially keeps read rows anchored (zero 88pt vertical jump!)
+  let uth1 = mail_core::ThreadSummary::{ ..th1, thread_id: "u-t1" }
+  let uth2 = mail_core::ThreadSummary::{ ..th2, thread_id: "u-t2" }
+  let uth3 = mail_core::ThreadSummary::{ ..th3, thread_id: "u-t3" }
+  let unread_snap0 = mail_core::MailboxSnapshot::{
+    ..snap1,
+    threads: [uth1, uth2, uth3],
+    selected_thread_id: Some("u-t1"),
+    active_messages: [html_m1],
+  }
+  async_state.apply_event(.SnapshotUpdated(unread_snap0))
+  step_frames(ta)
+  async_state.set_filter_unread(true)
+  step_frames(ta)
+  assert(async_state.visible_threads_untracked().length() == 3)
+
+  // Read `u-t1`, then `u-t2` inside `未读`: all 3 stay anchored in list during this session, and `fill_mounts` stays 1!
+  async_state.select_thread("u-t1")
+  async_state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{
+    ..unread_snap0,
+    threads: [mail_core::ThreadSummary::{ ..uth1, unread_count: 0 }, uth2, uth3],
+    selected_thread_id: Some("u-t1"),
+    active_messages: [html_m1],
+  }))
+  async_state.select_thread("u-t2")
+  async_state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{
+    ..unread_snap0,
+    threads: [mail_core::ThreadSummary::{ ..uth1, unread_count: 0 }, mail_core::ThreadSummary::{ ..uth2, unread_count: 0 }, uth3],
+    selected_thread_id: Some("u-t2"),
+    active_messages: [html_m2],
+  }))
+  step_frames(ta)
+  assert(async_state.visible_threads_untracked().length() == 3)
+  assert(fill_mounts.v == 1)
+
+  // Leaving `未读` -> `全部` -> `未读` starts a fresh Unread session containing only still-unread `u-t3`!
+  async_state.set_filter_unread(false)
+  async_state.set_filter_unread(true)
+  step_frames(ta)
+  assert(async_state.visible_threads_untracked().length() == 1)
+  assert(async_state.visible_threads_untracked()[0].thread_id == "u-t3")
+  assert_comma_clean(ta, "zero-flicker-unread-session")
+  ta.dispose()
+}

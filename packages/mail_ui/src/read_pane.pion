@@ -56,8 +56,12 @@ pub fn read_pane(
     state.visible_selected_thread()
   })
 
-  let visible_active_tid = signals::broadcast_computed(fn(_) {
-    match cur_thread.get() {
+  let shown_thread = signals::broadcast_computed(fn(_) {
+    state.displayed_selected_thread()
+  })
+
+  let shown_tid = signals::broadcast_computed(fn(_) {
+    match shown_thread.get() {
       Some(t) => Some(t.thread_id)
       None => {
         let s = state.snapshot.get()
@@ -74,40 +78,45 @@ pub fn read_pane(
     None => false
   }
 
-  let single_html_tid = signals::broadcast_computed(fn(_) {
-    if !has_fill_renderer {
-      return None
-    }
-    match visible_active_tid.get() {
-      Some(tid) if !tid.starts_with("agent-") => {
-        let snap = state.snapshot.get()
-        if pending_for(snap, tid) is Some(_) {
-          return None
-        }
-        let msgs = state.effective_active_messages()
-        let mut exp_count = 0
-        let mut folded_count = 0
-        let mut exp_has_html = false
-        for m in msgs {
-          if is_message_expanded_in_thread(state, msgs, m.id, m) {
-            exp_count = exp_count + 1
-            match m.body_html {
-              Some(h) if h.trim() != "" => exp_has_html = true
-              _ => ()
+  // Persistent reader mode (`0 = Empty`, `1 = SingleHtml`, `2 = AgentDraft`, `3 = ScrollThread`):
+  // Keyed on mode integer rather than `thread_id` so switching between HTML emails keeps a single
+  // mounted `WebView2` (`NativeView::site`) alive with zero Win32 HWND teardown/recreation flash.
+  let reader_mode = signals::broadcast_computed(fn(_) {
+    match shown_tid.get() {
+      None => 0
+      Some(tid) =>
+      if tid.starts_with("agent-") {
+        2
+      } else {
+        if has_fill_renderer {
+          let snap = state.snapshot.get()
+          if pending_for(snap, tid) is None {
+            let msgs = state.effective_active_messages()
+            let mut exp_count = 0
+            let mut folded_count = 0
+            let mut exp_has_html = false
+            for m in msgs {
+              if is_message_expanded_in_thread(state, msgs, m.id, m) {
+                exp_count = exp_count + 1
+                match m.body_html {
+                  Some(h) if h.trim() != "" => exp_has_html = true
+                  _ => ()
+                }
+              } else {
+                folded_count = folded_count + 1
+              }
             }
-          } else {
-            folded_count = folded_count + 1
+            if exp_count == 1 && exp_has_html && folded_count <= 3 {
+              return 1
+            }
           }
         }
-        if exp_count == 1 && exp_has_html && folded_count <= 3 {
-          Some(tid)
-        } else {
-          None
-        }
+        3
       }
-      _ => None
     }
   })
+
+  let active_tid_fn = fn() -> String { shown_tid.get().unwrap_or("") }
 
   let _ = parent.box(fn(panel : view::View) -> Unit {
     let _ = panel
@@ -120,57 +129,51 @@ pub fn read_pane(
     read_top_bar(panel, layer, state, cur_thread)
     let _ = comma_ui::divider_node(panel)
 
-    // Single-scrollbar flex mode for single-expanded-HTML threads; outer ScrollArea only for plain-text / multi-expanded threads
+    // Persistent reader subtree: `WebView2` (`mode == 1`) and `ScrollArea` (`mode == 3`) stay mounted across thread switches
     panel.pick(
-      fn() { single_html_tid.get() },
-      fn(mode_slot : view::View, fill_tid_opt : Option[String]) -> Unit {
-        match fill_tid_opt {
-          Some(tid) =>
+      fn() { reader_mode.get() },
+      fn(mode_slot : view::View, mode : Int) -> Unit {
+        if mode == 1 {
           match body_slot {
             Some(bs) =>
             match bs.render_fill {
-              Some(fill_fn) => single_html_thread_reader(mode_slot, state, tid, cur_thread, fill_fn)
+              Some(fill_fn) => single_html_thread_reader(mode_slot, state, active_tid_fn, shown_thread, fill_fn)
               None => ()
             }
             None => ()
           }
-          None => {
-            let _ = comma_ui::scroll_area_node(
-              mode_slot,
-              fn(scroll_body : view::View) -> Unit {
-                let _ = scroll_body
+        } else {
+          let _ = comma_ui::scroll_area_node(
+            mode_slot,
+            fn(scroll_body : view::View) -> Unit {
+              let _ = scroll_body
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::By(fn() {
+                if is_narrow_window() {
+                  (14.0, 10.0, 14.0, 14.0)
+                } else {
+                  (22.0, 12.0, 22.0, 16.0)
+                }
+              }))
+
+              let _ = scroll_body.box(fn(col : view::View) -> Unit {
+                let _ = col
                 .fills_across(view::Live::Is(true))
-                .padding(view::Live::By(fn() {
-                  if is_narrow_window() {
-                    (14.0, 10.0, 14.0, 14.0)
-                  } else {
-                    (22.0, 12.0, 22.0, 16.0)
-                  }
-                }))
+                .max_width(view::Live::Is(Some(920.0)))
 
-                let _ = scroll_body.box(fn(col : view::View) -> Unit {
-                  let _ = col
-                  .fills_across(view::Live::Is(true))
-                  .max_width(view::Live::Is(Some(920.0)))
-
-                  col.pick(
-                    fn() { visible_active_tid.get() },
-                    fn(slot : view::View, sel : Option[String]) -> Unit {
-                      match sel {
-                        None => read_empty_state(slot)
-                        Some(tid) => thread_content(slot, state, tid, cur_thread, body_slot?=body_slot)
-                      }
-                    },
-                    at_once=true,
-                    contents=true,
-                  )
-                })
-              },
-              label="邮件正文",
-              scroll=state.read_scroll,
-              by_hand=true,
-            )
-          }
+                if mode == 0 {
+                  read_empty_state(col)
+                } else if mode == 2 {
+                  agent_draft_reader(col, state, active_tid_fn)
+                } else {
+                  thread_content(col, state, active_tid_fn, shown_thread, body_slot?=body_slot)
+                }
+              })
+            },
+            label="邮件正文",
+            scroll=state.read_scroll,
+            by_hand=true,
+          )
         }
       },
       at_once=true,
@@ -566,7 +569,7 @@ fn read_top_bar(
 fn single_html_thread_reader(
   parent : view::View,
   state : MailUiState,
-  tid : String,
+  tid_fn : () -> String,
   cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
   fill_fn : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit,
 ) -> Unit {
@@ -603,7 +606,7 @@ fn single_html_thread_reader(
       }
     }
   }
-  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid_fn()) }
   let on_open_link = fn(href : String) -> Unit { state.open_link(href) }
 
   let _ = parent.box(fn(stage : view::View) -> Unit {
@@ -643,7 +646,7 @@ fn single_html_thread_reader(
           },
           fn(slot : view::View, has_remote : Bool) -> Unit {
             if has_remote {
-              remote_image_banner(slot, state, tid, active_html_msg)
+              remote_image_banner(slot, state, tid_fn, active_html_msg)
             }
           },
           at_once=true,
@@ -704,9 +707,12 @@ fn single_html_thread_reader(
               .gap(view::Live::Is(8.0))
 
               foot_col.pick(
-                fn() { active_html_msg().invite is Some(_) },
-                fn(inv_slot : view::View, has_inv : Bool) -> Unit {
-                  if has_inv {
+                fn() {
+                  let m = active_html_msg()
+                  if m.invite is Some(_) { m.id } else { "" }
+                },
+                fn(inv_slot : view::View, mid : String) -> Unit {
+                  if mid != "" {
                     calendar_invite_card(inv_slot, state, active_html_msg)
                   }
                 },
@@ -715,9 +721,12 @@ fn single_html_thread_reader(
               )
 
               foot_col.pick(
-                fn() { non_ics_attachments(active_html_msg()).length() > 0 },
-                fn(att_slot : view::View, has_atts : Bool) -> Unit {
-                  if has_atts {
+                fn() {
+                  let m = active_html_msg()
+                  if non_ics_attachments(m).length() > 0 { m.id } else { "" }
+                },
+                fn(att_slot : view::View, mid : String) -> Unit {
+                  if mid != "" {
                     message_attachments_section(att_slot, state, active_html_msg)
                   }
                 },
@@ -943,42 +952,46 @@ fn read_empty_state(parent : view::View) -> Unit {
   })
 }
 
-///| Full reading view for the currently selected thread `tid`.
+#render_thread
+fn agent_draft_reader(
+  parent : view::View,
+  state : MailUiState,
+  tid_fn : () -> String,
+) -> Unit {
+  parent.pick(
+    fn() { pending_for(state.snapshot.get(), tid_fn()) },
+    fn(slot : view::View, a : Option[mail_core::AgentDraft]) -> Unit {
+      match a {
+        Some(d) => {
+          let _ = slot.box(fn(col : view::View) -> Unit {
+            let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0))
+            let _ = comma_ui::text_node(
+              col,
+              fn() { d.draft.subject },
+              role=comma_tokens::type_title2,
+              weight=comma_tokens::weight_semibold,
+              ink=fn() { comma_ui::colors().text_primary },
+            )
+            agent_card(col, state, d)
+          })
+        }
+        None => read_empty_state(slot)
+      }
+    },
+    at_once=true,
+    contents=true,
+  )
+}
+
+///| Full reading view for the currently displayed thread `tid_fn()`.
 #render_thread
 fn thread_content(
   parent : view::View,
   state : MailUiState,
-  tid : String,
+  tid_fn : () -> String,
   cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
   body_slot? : MessageBodySlot,
 ) -> Unit {
-  if tid.starts_with("agent-") {
-    parent.pick(
-      fn() { pending_for(state.snapshot.get(), tid) },
-      fn(slot : view::View, a : Option[mail_core::AgentDraft]) -> Unit {
-        match a {
-          Some(d) => {
-            let _ = slot.box(fn(col : view::View) -> Unit {
-              let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0))
-              let _ = comma_ui::text_node(
-                col,
-                fn() { d.draft.subject },
-                role=comma_tokens::type_title2,
-                weight=comma_tokens::weight_semibold,
-                ink=fn() { comma_ui::colors().text_primary },
-              )
-              agent_card(col, state, d)
-            })
-          }
-          None => read_empty_state(slot)
-        }
-      },
-      at_once=true,
-      contents=true,
-    )
-    return
-  }
-
   thread_subject_header(parent, state, cur_thread)
   thread_folded_history_card(parent, state)
 
@@ -1014,7 +1027,7 @@ fn thread_content(
           let _ = comma_ui::divider_node(div_slot, inset=12.0)
         },
       )
-      expanded_message(slot, state, tid, fn() { msg_sig.get() }, body_slot?=body_slot)
+      expanded_message(slot, state, tid_fn, fn() { msg_sig.get() }, body_slot?=body_slot)
     },
     at_once=true,
     contents=true,
@@ -1022,7 +1035,7 @@ fn thread_content(
 
   // Pending Agent draft review card (when an Agent drafted a reply for this thread)
   parent.pick(
-    fn() { pending_for(state.snapshot.get(), tid) },
+    fn() { pending_for(state.snapshot.get(), tid_fn()) },
     fn(slot : view::View, a : Option[mail_core::AgentDraft]) -> Unit {
       match a {
         Some(d) => {
@@ -1402,12 +1415,12 @@ fn undo_send_inline_bar(
 fn expanded_message(
   parent : view::View,
   state : MailUiState,
-  tid : String,
+  tid_fn : () -> String,
   msg_fn : () -> mail_core::Message,
   body_slot? : MessageBodySlot,
 ) -> Unit {
   let mid = signals::untracked(msg_fn).id
-  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid_fn()) }
   let on_open_link = fn(href : String) -> Unit { state.open_link(href) }
 
   let _ = parent.box(fn(sec : view::View) -> Unit {
@@ -1432,7 +1445,7 @@ fn expanded_message(
       },
       fn(slot : view::View, has_remote : Bool) -> Unit {
         if has_remote {
-          remote_image_banner(slot, state, tid, msg_fn)
+          remote_image_banner(slot, state, tid_fn, msg_fn)
         }
       },
       at_once=true,
@@ -1562,10 +1575,10 @@ fn expanded_message(
 fn remote_image_banner(
   parent : view::View,
   state : MailUiState,
-  tid : String,
+  tid_fn : () -> String,
   msg_fn : () -> mail_core::Message,
 ) -> Unit {
-  let shown = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let shown = fn() -> Bool { state.allowed_images.get().contains(tid_fn()) }
   let _ = parent.box(fn(bar : view::View) -> Unit {
     let _ = bar
     .fills_across(view::Live::Is(true))
@@ -1612,7 +1625,7 @@ fn remote_image_banner(
           let _ = comma_ui::button_node(
             slot,
             fn() { "重新隐藏" },
-            fn() { state.toggle_remote_images(tid) },
+            fn() { state.toggle_remote_images(signals::untracked(tid_fn)) },
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
             height=28.0,
@@ -1622,7 +1635,7 @@ fn remote_image_banner(
           let _ = comma_ui::button_node(
             slot,
             fn() { "显示图片" },
-            fn() { state.toggle_remote_images(tid) },
+            fn() { state.toggle_remote_images(signals::untracked(tid_fn)) },
             hierarchy=comma_ui::Hierarchy::SecondaryGray,
             size=comma_ui::Size::Xs,
             height=28.0,
