@@ -1288,7 +1288,7 @@ pub fn AppBackend::sync_account(
         seq,
         base_url,
         token,
-        limit: if account.provider == .Outlook { 50 } else if account.cursor is None { 5 } else { 50 },
+        limit: if account.provider == .Outlook { 50 } else if account.cursor is None { 5 } else { 20 },
         now_ms,
         spam_only: false,
         quiet: effective_quiet,
