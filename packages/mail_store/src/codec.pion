@@ -442,6 +442,17 @@ fn encode_draft(d : mail_core::DraftPayload) -> String {
     Some(s) => json::JsonValue::JStr(s)
     None => json::JsonValue::JNull
   }
+  let att_arr : Array[json::JsonValue] = []
+  for a in d.attachments {
+    att_arr.push(
+      json::JsonValue::JObj([
+        json::field("filename", json::JsonValue::JStr(a.filename)),
+        json::field("content_type", json::JsonValue::JStr(a.content_type)),
+        json::field("data_b64", json::JsonValue::JStr(a.data_b64)),
+        json::field("size_bytes", json::JsonValue::JInt(a.size_bytes)),
+      ]),
+    )
+  }
   json::stringify(
     json::JsonValue::JObj([
       json::field("draft_id", json::JsonValue::JStr(d.draft_id)),
@@ -453,6 +464,7 @@ fn encode_draft(d : mail_core::DraftPayload) -> String {
       json::field("in_reply_to", irt),
       json::field("references", json::JsonValue::JArr(refs_arr)),
       json::field("ical_reply", ical_r),
+      json::field("attachments", json::JsonValue::JArr(att_arr)),
     ]),
   )
 }
@@ -515,6 +527,34 @@ fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
     Ok(x) => x
     Err(e) => return Err(e)
   }
+  let attachments : Array[mail_core::DraftAttachment] = match json_get(v, "attachments") {
+    Some(json::JsonValue::JArr(items)) => {
+      let out : Array[mail_core::DraftAttachment] = []
+      for item in items {
+        let filename = match json_opt_str(item, "filename") {
+          Ok(Some(s)) => s
+          _ => ""
+        }
+        let content_type = match json_opt_str(item, "content_type") {
+          Ok(Some(s)) => s
+          _ => "application/octet-stream"
+        }
+        let data_b64 = match json_opt_str(item, "data_b64") {
+          Ok(Some(s)) => s
+          _ => ""
+        }
+        let size_bytes = match json_get(item, "size_bytes") {
+          Some(json::JsonValue::JInt(n)) => n
+          _ => 0L
+        }
+        if filename != "" && data_b64 != "" {
+          out.push(mail_core::DraftAttachment::{ filename, content_type, data_b64, size_bytes })
+        }
+      }
+      out
+    }
+    _ => []
+  }
   Ok(
     mail_core::DraftPayload::{
       draft_id,
@@ -526,6 +566,7 @@ fn decode_draft(raw : String) -> Result[mail_core::DraftPayload, StoreError] {
       in_reply_to,
       references,
       ical_reply,
+      attachments,
     },
   )
 }

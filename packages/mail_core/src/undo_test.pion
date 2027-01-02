@@ -9,6 +9,7 @@ fn sample_draft(id : String) -> DraftPayload {
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
 }
 

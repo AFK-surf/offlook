@@ -1556,6 +1556,74 @@ pub fn build_draft_mime(
     }
     _ => ()
   }
+  if !draft.attachments.is_empty() {
+    let from_mb = match email::Mailbox::new(from.name, from.email) {
+      Ok(m) => m
+      Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))
+    }
+    let to_list : Array[String] = []
+    for r in draft.to {
+      let mb = match email::Mailbox::new(r.name, r.email) {
+        Ok(m) => m
+        Err(e) => return Err(ProtoError::InvalidConfig("invalid To address: " + e.to_string()))
+      }
+      to_list.push(mb.format())
+    }
+    let cc_list : Array[String] = []
+    for r in draft.cc {
+      let mb = match email::Mailbox::new(r.name, r.email) {
+        Ok(m) => m
+        Err(e) => return Err(ProtoError::InvalidConfig("invalid Cc address: " + e.to_string()))
+      }
+      cc_list.push(mb.format())
+    }
+    let boundary = "offlook-mix-" + monotonic_ms().to_string()
+    let sb = StringBuilder::with_capacity(draft.body_text.length() * 2 + 1024)
+    sb.write_string("From: " + from_mb.format() + "\r\n")
+    if !to_list.is_empty() {
+      sb.write_string("To: " + to_list.join(", ") + "\r\n")
+    }
+    if !cc_list.is_empty() {
+      sb.write_string("Cc: " + cc_list.join(", ") + "\r\n")
+    }
+    sb.write_string("Subject: " + encode_rfc2047_subject(draft.subject) + "\r\n")
+    let ts = if now_unix_secs > 0L { now_unix_secs } else { 0L }
+    match email::EmailDate::from_timestamp(ts, 0) {
+      Ok(d) => sb.write_string("Date: " + d.format() + "\r\n")
+      Err(_) => ()
+    }
+    sb.write_string("Message-ID: " + message_id + "\r\n")
+    match draft.in_reply_to {
+      Some(parent) if parent.trim() != "" =>
+      sb.write_string("In-Reply-To: " + parent.trim() + "\r\n")
+      _ => ()
+    }
+    match refs_hdr {
+      Some(rh) => sb.write_string("References: " + rh + "\r\n")
+      None => ()
+    }
+    sb.write_string("MIME-Version: 1.0\r\n")
+    sb.write_string("Content-Type: multipart/mixed; boundary=\"" + boundary + "\"\r\n\r\n")
+    sb.write_string("--" + boundary + "\r\n")
+    sb.write_string("Content-Type: text/plain; charset=\"utf-8\"\r\n")
+    sb.write_string("Content-Transfer-Encoding: base64\r\n\r\n")
+    sb.write_string(wrap_base64_76(base64::encode(draft.body_text.to_bytes())))
+    for att in draft.attachments {
+      let safe_name = encode_rfc2047_subject(att.filename.replace("\r", "").replace("\n", "").replace("\"", "_"))
+      let ct = if att.content_type.trim() != "" {
+        att.content_type.trim().replace("\r", "").replace("\n", "")
+      } else {
+        "application/octet-stream"
+      }
+      sb.write_string("--" + boundary + "\r\n")
+      sb.write_string("Content-Type: " + ct + "; name=\"" + safe_name + "\"\r\n")
+      sb.write_string("Content-Disposition: attachment; filename=\"" + safe_name + "\"\r\n")
+      sb.write_string("Content-Transfer-Encoding: base64\r\n\r\n")
+      sb.write_string(wrap_base64_76(att.data_b64))
+    }
+    sb.write_string("--" + boundary + "--\r\n")
+    return Ok(sb.to_string().to_bytes())
+  }
   let from_mb = match email::Mailbox::new(from.name, from.email) {
     Ok(m) => m
     Err(e) => return Err(ProtoError::InvalidConfig("invalid From address: " + e.to_string()))

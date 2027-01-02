@@ -4,6 +4,8 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
+base64 = { workspace = true }
+hostapi = { workspace = true }
 json = { std = true }
 mail_core = { workspace = true }
 paint = { workspace = true }

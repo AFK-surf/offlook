@@ -133,7 +133,7 @@ pub fn MailStore::pending_drafts(self:MailStore,thread_id~:Option[String]=None)-
   let rows=query_text(self.db,"SELECT id,thread_id,account_id,actor,to_json,cc_json,subject,body_text,coalesce(in_reply_to,''),references_json FROM agent_drafts d WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id=d.account_id AND o.draft_id=d.id AND o.draft_id!='' AND o.state IN ('pending','sending'))"+filter+" ORDER BY created_at_ms,id",args,width=10)?
   let result:Array[mail_core::AgentDraft]=[]
   for r in rows {
-    let draft=mail_core::DraftPayload::{draft_id:r[0],account_id:r[2],to:decode_addresses(r[4])?,cc:decode_addresses(r[5])?,subject:r[6],body_text:r[7],in_reply_to:if r[8]==""{None}else{Some(r[8])},references:decode_string_array(r[9])?,ical_reply:None}
+    let draft=mail_core::DraftPayload::{draft_id:r[0],account_id:r[2],to:decode_addresses(r[4])?,cc:decode_addresses(r[5])?,subject:r[6],body_text:r[7],in_reply_to:if r[8]==""{None}else{Some(r[8])},references:decode_string_array(r[9])?,ical_reply:None, attachments: [] }
     result.push(mail_core::AgentDraft::{thread_id:r[1],actor:r[3],draft})
   }
   Ok(result)

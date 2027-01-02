@@ -201,6 +201,7 @@ test "disk SQLite WAL persistence across close and reopen with FTS hydration" {
     in_reply_to: Some("<reply-1@example.com>"),
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let persisted_outbox_id = match store1.enqueue_send(draft, 4000L, delay_ms=5000L) {
     Ok(id) => {
@@ -621,6 +622,7 @@ test "outbox 5-second undo-send state machine" {
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let draft_b = mail_core::DraftPayload::{
     draft_id: "draft-b",
@@ -632,6 +634,7 @@ test "outbox 5-second undo-send state machine" {
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let draft_c = mail_core::DraftPayload::{
     draft_id: "draft-c",
@@ -643,6 +646,7 @@ test "outbox 5-second undo-send state machine" {
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
 
   let id_a = match store.enqueue_send(draft_a, 1000L, delay_ms=5000L) {
@@ -975,6 +979,7 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let id1 = match store1.enqueue_send(draft, 1000L, delay_ms=5000L) {
     Ok(id) => id
@@ -1006,6 +1011,7 @@ test "outbox cancel and re-enqueue same draft_id, terminal guard, and crash reco
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let id2 = match store1.enqueue_send(edited, 2000L, delay_ms=5000L) {
     Ok(id) => id
@@ -1151,6 +1157,7 @@ test "multi-account isolation: identical message ids, active_messages, undo_log,
     in_reply_to: None,
     references: [],
     ical_reply: None,
+    attachments: [],
   }
   let _ = store.enqueue_send(d1, 3300L, delay_ms=5000L)
   match store.delete_account("acc-imap-1") {
@@ -1429,6 +1436,7 @@ test "retry persists the exact draft bytes passed to the signer" {
   let draft = mail_core::DraftPayload::{
     draft_id: "retry", account_id: "acc-1", to: [mail_core::Address::new("Kai", "kai@example.org")],
     cc: [], subject: "Retry", body_text: "Reviewed", in_reply_to: None, references: [], ical_reply: None,
+    attachments: [],
   }
   let sign = fn(raw : String) -> String { "signed:" + raw }
   let verify = fn(raw : String, mac : String) -> Bool { mac == sign(raw) }

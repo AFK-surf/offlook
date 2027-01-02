@@ -428,6 +428,7 @@ test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, mo
         in_reply_to: Some("<g1@example.org>"),
         references: [],
         ical_reply: None,
+        attachments: [],
       }
       let sent = match provider.send_message(draft) {
         Ok(r) => r
@@ -525,6 +526,7 @@ test "build_draft_mime ical_reply rejects CRLF header injection and RFC 2047 enc
     in_reply_to: Some("<ok@example.com>\r\nBcc: evil@example.com"),
     references: [],
     ical_reply: Some(ics),
+    attachments: [],
   }
   expect_test(
     build_draft_mime(from, bad_irt, "<mid@example.com>", 1798761600L) is Err(ProtoError::InvalidInput(_)),
@@ -561,6 +563,7 @@ test "build_draft_mime ical_reply rejects CRLF header injection and RFC 2047 enc
     in_reply_to: Some("<inv@example.org>"),
     references: ["<inv@example.org>"],
     ical_reply: Some(ics),
+    attachments: [],
   }
   let raw = match build_draft_mime(from, ok_cjk, "<mid-cjk@example.com>", 1798761600L) {
     Ok(b) => b.to_string()

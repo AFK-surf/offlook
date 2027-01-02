@@ -1,10 +1,12 @@
 ///| Account onboarding card, full async account-binding state machine, account management dialog,
 ///| Compose dialog (`C`), Keyboard Shortcuts dialog (`?`), and Comma Toaster host.
 
+import "base64"
 import "comma_tokens"
 import "comma_ui"
 import "desktop_ui"
 import "headless"
+import "hostapi"
 import "invar_icons"
 import "mail_core"
 import "ui"
@@ -287,6 +289,7 @@ fn submit_compose(state : MailUiState) -> Unit {
     .Forward(_, _) => (None, [], "")
     .NewMail => (None, [], "")
   }
+  let attached = state.compose_attachments.untracked()
   let draft = mail_core::DraftPayload::{
     draft_id: "compose-\{state.draft_seq.v}",
     account_id: acct_id,
@@ -297,7 +300,9 @@ fn submit_compose(state : MailUiState) -> Unit {
     in_reply_to,
     references,
     ical_reply: None,
+    attachments: attached,
   }
+  state.compose_attachments.set([])
   state.record_pending_send(draft, reply_tid, PendingSendOrigin::ComposeModal(mode))
   match mode {
     .NewMail => {
@@ -581,6 +586,68 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
         lines=7,
       )
 
+      // Attached local files strip (removable chips)
+      body.show(
+        fn() { !state.compose_attachments.get().is_empty() },
+        at_once=true,
+        fn(att_slot : view::View) -> Unit {
+          let _ = att_slot.box(fn(wrap : view::View) -> Unit {
+            let _ = wrap
+            .row(view::Live::Is(true))
+            .wraps(view::Live::Is(Some(6.0)))
+            .fills_across(view::Live::Is(true))
+            .gap(view::Live::Is(6.0))
+            wrap.each(
+              fn() { state.compose_attachments.get() },
+              fn(a : mail_core::DraftAttachment) { a.filename + ":" + a.size_bytes.to_string() },
+              fn(chip_slot : view::View, att_sig : signals::Signal[mail_core::DraftAttachment]) -> Unit {
+                let att = att_sig.untracked()
+                let _ = chip_slot.box(fn(chip : view::View) -> Unit {
+                  let _ = chip
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .height(view::Live::Is(Some(26.0)))
+                  .padding(view::Live::Is((8.0, 0.0, 4.0, 0.0)))
+                  .gap(view::Live::Is(6.0))
+                  .radius(view::Live::Is(comma_tokens::radius_sm))
+                  .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+                  .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+                  let _ = iv_icon_node(chip, invar_icons::paperclip(), 12.0, fn() { comma_ui::colors().text_tertiary })
+                  let _ = comma_ui::text_node(
+                    chip,
+                    fn() { att.filename + " (" + format_size_bytes(att.size_bytes) + ")" },
+                    role=comma_tokens::type_micro,
+                    ink=fn() { comma_ui::colors().text_primary },
+                    one_line=true,
+                  )
+                  let _ = comma_ui::close_button_node(
+                    chip,
+                    fn() { "移除附件 " + att.filename },
+                    fn() {
+                      let cur = state.compose_attachments.untracked()
+                      let next : Array[mail_core::DraftAttachment] = []
+                      let mut removed = false
+                      for x in cur {
+                        if !removed && x.filename == att.filename && x.size_bytes == att.size_bytes {
+                          removed = true
+                        } else {
+                          next.push(x)
+                        }
+                      }
+                      state.compose_attachments.set(next)
+                    },
+                    size=comma_ui::CloseSize::CloseSm,
+                  )
+                })
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        },
+      )
+
       let _ = comma_ui::text_node(
         body,
         fn() {
@@ -595,6 +662,59 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
       )
     },
     actions=fn(f : view::View) -> Unit {
+      let _ = iv_button_node(
+        f,
+        fn() { "添加附件" },
+        fn() {
+          let _ = ui::pick(
+            hostapi::PickKind::Files,
+            on_got=fn(picked : Array[hostapi::Picked]) -> Unit {
+              if picked.is_empty() {
+                return
+              }
+              let next : Array[mail_core::DraftAttachment] = []
+              let mut total : Int64 = 0L
+              for existing in state.compose_attachments.untracked() {
+                next.push(existing)
+                total = total + existing.size_bytes
+              }
+              let max_single : Int64 = 15L * 1024L * 1024L
+              let max_total : Int64 = 20L * 1024L * 1024L
+              for p in picked {
+                let sz = p.bytes.length().to_int64()
+                if sz <= 0L {
+                  continue
+                }
+                if sz > max_single || total + sz > max_total {
+                  state.notices.show(
+                    fn() { "附件过大（单文件上限 15 MB，总计 20 MB）：" + p.name },
+                    intent=comma_ui::Intent::Error,
+                    ms=4000.0,
+                    id="offlook-error",
+                  )
+                  continue
+                }
+                next.push(
+                  mail_core::DraftAttachment::{
+                    filename: if p.name.trim() != "" { p.name.trim() } else { "attachment.bin" },
+                    content_type: "application/octet-stream",
+                    data_b64: base64::encode(p.bytes),
+                    size_bytes: sz,
+                  },
+                )
+                total = total + sz
+              }
+              state.compose_attachments.set(next)
+            },
+          )
+        },
+        invar_icons::paperclip(),
+        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+        size=comma_ui::Size::Xs,
+        height=32.0,
+        icon_side=14.0,
+        words=comma_tokens::type_mini,
+      )
       let _ = comma_ui::dialog_action_node(
         f,
         fn() { "关闭" },
