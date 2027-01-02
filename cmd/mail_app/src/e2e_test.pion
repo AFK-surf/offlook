@@ -2478,7 +2478,7 @@ test "100x e2e: snapshot_delta >20x wire compression, boot_snapshot.json Frame-0
     display_name: "Wire Bench",
     local_label: "",
     status: .Syncing,
-    cursor: Some(.GmailHistory("7618789")),
+    cursor: None,
     muted: false,
   }
   let threads : Array[mail_core::ThreadSummary] = []
