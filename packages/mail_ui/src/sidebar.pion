@@ -188,7 +188,8 @@ pub fn sidebar_pane(
           height=28.0,
           radius=comma_tokens::radius_md,
           fn(b : view::View, btn : headless::Button) -> Unit {
-            let hot_mix = lazy_hover_mix(b, fn() { b.pointed() || b.focus_shown() || btn.pressed() })
+            let is_hot = fn() -> Bool { pointer_hovered(b) || b.focus_shown() }
+            let hot_mix = lazy_hover_mix(b, fn() { is_hot() || btn.pressed() })
             let _ = b.ground(view::Live::By(fn() {
               comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hot_mix())
             }))
@@ -201,7 +202,7 @@ pub fn sidebar_pane(
                   let c = comma_ui::colors()
                   if syncing { c.button_primary_bg } else { comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary) }
                 },
-                hover=fn() { !syncing && (b.pointed() || b.focus_shown()) },
+                hover=fn() { !syncing && is_hot() },
                 press=fn() { !syncing && btn.pressed() },
               )
               if syncing {
@@ -245,7 +246,8 @@ pub fn sidebar_pane(
       fn() { "写邮件" },
       fn(_v : view::View) { state.open_compose() },
       fn(btn : view::View, b : headless::Button) -> Unit {
-        let hot_mix = lazy_hover_mix(btn, fn() { btn.pointed() || btn.focus_shown() || b.pressed() })
+        let is_hot = fn() -> Bool { pointer_hovered(btn) || btn.focus_shown() }
+        let hot_mix = lazy_hover_mix(btn, fn() { is_hot() || b.pressed() })
         comma_ui::press_scale(btn, 0.98)
         let _ = btn
         .fills_across(view::Live::Is(true))
@@ -283,7 +285,7 @@ pub fn sidebar_pane(
           invar_icons::compose(),
           15.0,
           cta_ink,
-          hover=fn() { btn.pointed() || btn.focus_shown() },
+          hover=is_hot,
           press=fn() { b.pressed() },
         )
         let _ = btn.box(fn(lbl : view::View) -> Unit {
@@ -578,7 +580,8 @@ fn sidebar_folder_row(
     fn() { label },
     fn(_v : view::View) { on_press() },
     fn(row : view::View, b : headless::Button) -> Unit {
-      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() || b.pressed() })
+      let is_hot = fn() -> Bool { pointer_hovered(row) || row.focus_shown() }
+      let hot_mix = lazy_hover_mix(row, fn() { is_hot() || b.pressed() })
       comma_ui::press_scale(row, 0.985)
       let _ = row
       .fills_across(view::Live::Is(true))
@@ -619,7 +622,7 @@ fn sidebar_folder_row(
               let c = comma_ui::colors()
               if is_on { c.text_primary } else { comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary) }
             },
-            hover=fn() { row.pointed() || row.focus_shown() },
+            hover=is_hot,
             press=fn() { b.pressed() },
           )
         })
@@ -695,7 +698,8 @@ fn sidebar_account_row(
       }
     },
     fn(row : view::View, b : headless::Button) -> Unit {
-      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() || b.pressed() })
+      let is_hot = fn() -> Bool { pointer_hovered(row) || row.focus_shown() }
+      let hot_mix = lazy_hover_mix(row, fn() { is_hot() || b.pressed() })
       comma_ui::press_scale(row, 0.985)
       let _ = row
       .fills_across(view::Live::Is(true))
@@ -717,7 +721,7 @@ fn sidebar_account_row(
       // Colored provider icon
       let _ = row.box(fn(ic : view::View) -> Unit {
         let _ = ic.fixed(18.0, 18.0).shrink(view::Live::Is(0.0)).center()
-        provider_color_icon_by(ic, fn() { acct_sig.get().provider }, size=15.0, hover=fn() { row.pointed() })
+        provider_color_icon_by(ic, fn() { acct_sig.get().provider }, size=15.0, hover=is_hot)
       })
 
       // Short label + email address

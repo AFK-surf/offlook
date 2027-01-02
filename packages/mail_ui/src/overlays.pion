@@ -373,6 +373,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
     enter_by=fn() { None },
     body=fn(body : view::View) -> Unit {
       let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let from_trigger_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
 
       let _ = body.on_key_first(fn(k : view::Key) -> Bool {
         if k.code == ui::key_escape && k.mods == 0 && state.compose_from_menu_open.untracked() {
@@ -421,35 +422,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
           },
         )
 
-        comma_ui::menu_node(
-          layer,
-          trigger,
-          state.compose_from_menu_open,
-          fn() {
-            let s = state.snapshot.get()
-            let out : Array[comma_ui::MenuRow] = []
-            for a in s.accounts {
-              let aid = a.id
-              let prov = a.provider
-              let short = mail_core::account_short_name(s.accounts, aid)
-              out.push(
-                comma_ui::menu_item(
-                  short,
-                  fn() { state.compose_account_id.set(aid) },
-                  checked=state.compose_account_id.get() == aid,
-                  leading=fn(at : view::View) -> Unit {
-                    provider_color_icon(at, prov, size=14.0, hover=fn() { at.pointed() })
-                  },
-                  detail=a.email,
-                ),
-              )
-            }
-            out
-          },
-          label="选择发件账号",
-          width=260.0,
-          live=true,
-        )
+        from_trigger_ref.v = Some(trigger)
       })
 
       // Recipient field
@@ -660,6 +633,43 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
         role=comma_tokens::type_mini,
         ink=fn() { comma_ui::colors().text_tertiary },
       )
+
+      match from_trigger_ref.v {
+        Some(trigger) => {
+          let dialog_layer = comma_ui::Layer::new()
+          comma_ui::layer_node(body, dialog_layer)
+          comma_ui::menu_node(
+            dialog_layer,
+            trigger,
+            state.compose_from_menu_open,
+            fn() {
+              let s = state.snapshot.get()
+              let out : Array[comma_ui::MenuRow] = []
+              for a in s.accounts {
+                let aid = a.id
+                let prov = a.provider
+                let short = mail_core::account_short_name(s.accounts, aid)
+                out.push(
+                  comma_ui::menu_item(
+                    short,
+                    fn() { state.compose_account_id.set(aid) },
+                    checked=state.compose_account_id.get() == aid,
+                    leading=fn(at : view::View) -> Unit {
+                      provider_color_icon(at, prov, size=14.0)
+                    },
+                    detail=a.email,
+                  ),
+                )
+              }
+              out
+            },
+            label="选择发件账号",
+            width=260.0,
+            live=true,
+          )
+        }
+        None => ()
+      }
     },
     actions=fn(f : view::View) -> Unit {
       let _ = iv_button_node(
@@ -825,7 +835,6 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
         invar_icons::key(),
         14.0,
         fn() { comma_ui::colors().text_tertiary },
-        hover=fn() { note.pointed() },
       )
       let _ = comma_ui::text_node(
         note,
@@ -850,7 +859,7 @@ fn provider_option_row(
     fn() { "\{title} \{desc}" },
     fn(_v : view::View) { on_press() },
     fn(row : view::View, b : headless::Button) -> Unit {
-      let hot = fn() { row.pointed() || row.focus_shown() }
+      let hot = fn() { pointer_hovered(row) || row.focus_shown() }
       let hot_mix = lazy_hover_mix(row, fn() { hot() || b.pressed() })
       comma_ui::press_scale(row, 0.985)
       let _ = row
@@ -924,7 +933,6 @@ fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAc
         invar_icons::key(),
         14.0,
         fn() { comma_ui::colors().text_tertiary },
-        hover=fn() { note.pointed() },
       )
       let _ = comma_ui::text_node(
         note,
@@ -1319,7 +1327,6 @@ fn mount_manage_accounts_dialog(layer : comma_ui::Layer, state : MailUiState) ->
                 row,
                 provider_icon_kind(a0.provider),
                 size=30.0,
-                hover=fn() { card.pointed() },
               )
 
               let _ = row.box(fn(info : view::View) -> Unit {

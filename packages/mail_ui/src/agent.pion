@@ -61,7 +61,6 @@ fn agent_banner(parent : view::View, state : MailUiState) -> Unit {
               invar_icons::terminal(),
               14.0,
               fn() { comma_ui::colors().text_secondary },
-              hover=fn() { row.pointed() },
             )
 
             let _ = row.box(fn(lbl : view::View) -> Unit {
@@ -139,7 +138,6 @@ fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraf
         invar_icons::terminal(),
         14.0,
         fn() { comma_ui::colors().text_secondary },
-        hover=fn() { box.pointed() },
       )
       let _ = comma_ui::text_node(
         head,

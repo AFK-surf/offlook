@@ -2923,12 +2923,13 @@ test "100x UX Phase 3: boot_loading zero onboarding flash, single-scrollbar flex
     invar_icons::alert_triangle(),
     invar_icons::trash(),
   ]
+  let pen_16 = invar_icons::invar_pen(2.0, 16.0)
   for ic in folder_icons {
-    let out_shapes = iv_shapes_at(ic, 16.0)
+    let out_shapes = invar_icons::invar_draw(ic, 16.0 / 24.0, 255L, pen_16, invar_icons::InvarLook::usual(), optical=true)
     assert(!out_shapes.is_empty())
     match ic.filled() {
       Some(solid) => {
-        let solid_shapes = iv_shapes_at(solid, 16.0)
+        let solid_shapes = invar_icons::invar_draw(solid, 16.0 / 24.0, 255L, pen_16, invar_icons::InvarLook::usual(), optical=true)
         assert(!solid_shapes.is_empty())
       }
       None => panic("expected folder icon " + ic.name + " to provide a solid .filled() variant")
@@ -3277,4 +3278,428 @@ test "Zero-flicker HTML reader reuse, atomic uncached thread switch, and session
   assert(async_state.visible_threads_untracked()[0].thread_id == "u-t3")
   assert_comma_clean(ta, "zero-flicker-unread-session")
   ta.dispose()
+}
+
+fn must_drawn(t : ui::Tester, label : String, role? : view::Role) -> view::Drawn {
+  match role {
+    Some(r) =>
+    match t.drawn_by_name(label, role=r) {
+      Some(d) => d
+      None =>
+      match t.drawn_by_name(label) {
+        Some(d) => d
+        None => panic("drawn node '\{label}' not found")
+      }
+    }
+    None =>
+    match t.drawn_by_name(label) {
+      Some(d) => d
+      None => panic("drawn node '\{label}' not found")
+    }
+  }
+}
+
+fn must_tree(r : signals::Ref[Option[view::Tree]]) -> view::Tree {
+  match r.v {
+    Some(tr) => tr
+    None => panic("expected captured view::Tree")
+  }
+}
+
+fn fmt_opt_node_id(opt : Option[view::NodeId]) -> String {
+  match opt {
+    Some(id) => "Some(\{id.at})"
+    None => "None"
+  }
+}
+
+fn must_menu_item_drawn(t : ui::Tester, label : String) -> view::Drawn {
+  match t.drawn_by_name(label, role=view::Role::MenuItem) {
+    Some(d) => d
+    None =>
+    match t.drawn_by_name(label, role=view::Role::MenuItemCheckbox) {
+      Some(d) => d
+      None =>
+      match t.drawn_by_name(label, role=view::Role::MenuItemRadio) {
+        Some(d) => d
+        None => panic("menu item '\{label}' not found in drawn tree")
+      }
+    }
+  }
+}
+
+fn assert_menu_row_sweep(t : ui::Tester, tree : view::Tree, label : String) -> Unit {
+  let d0 = must_menu_item_drawn(t, label)
+  let py = d0.y + d0.h * 0.5
+  let xs = [
+    d0.x + 4.0,
+    d0.x + 18.0,
+    d0.x + d0.w * 0.5,
+    d0.x + d0.w - 6.0,
+  ]
+  for px in xs {
+    t.move_to(px, py)
+    t.advance(200.0)
+    step_frames(t)
+    let pt = tree.pointed_now()
+    if pt != Some(d0.id) {
+      let pt_desc = match pt {
+        Some(pid) =>
+        match tree.said_of(pid) {
+          Some(s) => "Some(\{pid.at} label='\{s.label}')"
+          None => "Some(\{pid.at} unnamed)"
+        }
+        None => "None"
+      }
+      panic("menu row '\{label}' lost tree.pointed at (\{px},\{py}) box=(\{d0.x},\{d0.y},\{d0.w},\{d0.h}) (expected Some(\{d0.id.at}), got \{pt_desc})")
+    }
+    if t.cursor() != view::Cursor::Hand {
+      panic("menu row '\{label}' lost Hand cursor at x=\{px}")
+    }
+    let d_now = must_menu_item_drawn(t, label)
+    if (d_now.ground & 0xFFL) == 0L {
+      panic("menu row '\{label}' lost hover highlight ground at x=\{px}")
+    }
+  }
+}
+
+test "Hover audit: menu full-width pixel sweep never hijacks tree.pointed (settings, context, compose From)" {
+  let prev_ptr = comma_ui::pointer_cursors()
+  comma_ui::set_pointer_cursors(true)
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      MailAppView(root, state)
+    },
+    w=1280.0,
+    h=800.0,
+    time=1000.0,
+    theme=comma_theme,
+    words_over_held=false,
+  )
+  step_frames(t)
+  let tree = must_tree(tree_ref)
+
+  // 1. Settings menu (bottom-left gear): sweep left padding, icon center, label center, right padding
+  t.tap_by_name("更多选项")
+  t.advance(250.0)
+  step_frames(t)
+  assert_menu_row_sweep(t, tree, "添加邮箱…")
+  assert_menu_row_sweep(t, tree, "管理账号…")
+  assert_menu_row_sweep(t, tree, "接入 Agent…")
+  assert_menu_row_sweep(t, tree, "外观")
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+
+  // 2. Thread list right-click context menu
+  let th0 = state.visible_threads_untracked()[0]
+  let row_label = "\{thread_who_label(th0)} \{th0.subject}"
+  let row_d = must_drawn(t, row_label)
+  t.right_click(row_d.x + 80.0, row_d.y + 24.0)
+  t.advance(250.0)
+  step_frames(t)
+  assert_menu_row_sweep(t, tree, "回复")
+  assert_menu_row_sweep(t, tree, if th0.starred { "取消标星" } else { "标星" })
+  assert_menu_row_sweep(t, tree, "归档")
+  assert_menu_row_sweep(t, tree, "移至回收站")
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+
+  // 3. Compose From-account dropdown (provider_color_icon must not hijack `at.pointed()`)
+  state.open_compose()
+  t.advance(250.0)
+  step_frames(t)
+  state.compose_from_menu_open.set(true)
+  t.advance(250.0)
+  step_frames(t)
+  let accts = state.snapshot.untracked().accounts
+  for a in accts {
+    let short = mail_core::account_short_name(accts, a.id)
+    assert_menu_row_sweep(t, tree, short)
+  }
+  t.key(ui::key_escape)
+  t.advance(250.0)
+  step_frames(t)
+  comma_ui::set_pointer_cursors(prev_ptr)
+  t.dispose()
+}
+
+test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0/idle==0, and hidden quick-actions click guard" {
+  let prev_ptr = comma_ui::pointer_cursors()
+  comma_ui::set_pointer_cursors(true)
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      MailAppView(root, state)
+    },
+    w=1280.0,
+    h=800.0,
+    time=1000.0,
+    theme=comma_theme,
+    words_over_held=false,
+  )
+  step_frames(t)
+  let tree = must_tree(tree_ref)
+  let threads = state.visible_threads_untracked()
+  assert(threads.length() >= 2)
+  let th0 = threads[0]
+  let th1 = threads[1]
+  let row1_label = "\{thread_who_label(th1)} \{th1.subject}"
+  let row1_d = must_drawn(t, row1_label)
+
+  // Settle initial state before hover sweep
+  t.move_to(5.0, 5.0)
+  assert_idle_and_laid_zero(t, "thread-row-pre-hover")
+
+  // Move into row1 to locate the 3 quick-action buttons
+  t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+  t.frame()
+  let p_enter = t.frame_perf()
+  let enter_laid = if p_enter.tree_laid > p_enter.laid { p_enter.tree_laid } else { p_enter.laid }
+  if enter_laid != 0 {
+    panic("expected laid == 0 on thread_row hover enter, got \{enter_laid}")
+  }
+  t.advance(200.0)
+  step_frames(t)
+
+  let star_label = if th1.starred { "取消标星" } else { "标星" }
+  let star_d = must_drawn(t, star_label, role=view::Role::Button)
+  let arch_d = must_drawn(t, "归档", role=view::Role::Button)
+  let trash_d = must_drawn(t, "移至回收站", role=view::Role::Button)
+  let gap1_x = (star_d.x + star_d.w + arch_d.x) * 0.5
+  let gap2_x = (arch_d.x + arch_d.w + trash_d.x) * 0.5
+  let act_y = star_d.y + star_d.h * 0.5
+
+  // Sweep across EVERY region of row1: avatar, left padding, avatar-text gap, sender, subject, snippet,
+  // quick actions, and both 2px gaps between quick actions
+  let sweep_pts : Array[(String, Double, Double)] = [
+    ("avatar-center", row1_d.x + 24.0, row1_d.y + 22.0),
+    ("left-pad", row1_d.x + 4.0, row1_d.y + 22.0),
+    ("avatar-text-gap", row1_d.x + 43.0, row1_d.y + 22.0),
+    ("sender-text", row1_d.x + 80.0, row1_d.y + 18.0),
+    ("line-gap", row1_d.x + 80.0, row1_d.y + 34.0),
+    ("snippet-text", row1_d.x + 80.0, row1_d.y + 56.0),
+    ("star-btn", star_d.x + star_d.w * 0.5, act_y),
+    ("gap-star-archive", gap1_x, act_y),
+    ("archive-btn", arch_d.x + arch_d.w * 0.5, act_y),
+    ("gap-archive-trash", gap2_x, act_y),
+    ("trash-btn", trash_d.x + trash_d.w * 0.5, act_y),
+  ]
+  for pt in sweep_pts {
+    let (tag, px, py) = pt
+    t.move_to(px, py)
+    t.frame()
+    let fp = t.frame_perf()
+    let laid = if fp.tree_laid > fp.laid { fp.tree_laid } else { fp.laid }
+    if laid != 0 {
+      panic("expected laid == 0 while sweeping thread_row at \{tag}, got \{laid}")
+    }
+    let pointed = match tree.pointed_now() {
+      Some(id) => id
+      None => panic("expected tree.pointed inside row1 at \{tag}, got None")
+    }
+    if !tree.holds(row1_d.id, pointed) {
+      panic("expected body.pointed_in() continuously true at \{tag} (row=\{row1_d.id.at}, pointed=\{pointed.at})")
+    }
+    if t.cursor() != view::Cursor::Hand {
+      panic("expected Hand cursor at \{tag}")
+    }
+    let cur_row = must_drawn(t, row1_label)
+    if (cur_row.ground & 0xFFL) == 0L {
+      panic("expected hovered row background painted at \{tag}")
+    }
+  }
+
+  // Explicitly dwell on the 2px gap between Star and Archive for 4 frames: zero oscillation, laid == 0,
+  // `body.pointed_in()` stays continuously true with a single stable target, and quick actions stay visible (alpha >= 0.99)
+  t.move_to(gap1_x, act_y)
+  t.frame()
+  let gap_target0 = match tree.pointed_now() {
+    Some(id) => id
+    None => panic("expected 2px gap between quick actions to stay pointed inside row1, got None")
+  }
+  if !tree.holds(row1_d.id, gap_target0) {
+    panic("expected 2px gap target inside row1 (row=\{row1_d.id.at}, pointed=\{gap_target0.at})")
+  }
+  for _ in 0..<4 {
+    t.advance(16.0)
+    t.frame()
+    let fp = t.frame_perf()
+    let laid = if fp.tree_laid > fp.laid { fp.tree_laid } else { fp.laid }
+    if laid != 0 {
+      panic("expected laid == 0 dwelling on 2px action gap, got \{laid}")
+    }
+    if tree.pointed_now() != Some(gap_target0) {
+      panic("expected 2px gap between quick actions to remain stable without oscillation")
+    }
+    let s_now = must_drawn(t, star_label, role=view::Role::Button)
+    if s_now.alpha < 0.99 {
+      panic("expected Star quick action to stay visible at 2px gap, got alpha=\{s_now.alpha}")
+    }
+  }
+
+  // Hover exit must also have laid == 0 and settle to idle == 0
+  t.move_to(5.0, 5.0)
+  t.frame()
+  let fp_out = t.frame_perf()
+  let out_laid = if fp_out.tree_laid > fp_out.laid { fp_out.tree_laid } else { fp_out.laid }
+  if out_laid != 0 {
+    panic("expected laid == 0 on thread_row hover exit, got \{out_laid}")
+  }
+  assert_idle_and_laid_zero(t, "thread-row-post-hover")
+
+  // Clicking the avatar of row1 selects th1 (no dead zone!)
+  assert(state.effective_selected_tid_untracked() == Some(th0.thread_id))
+  t.tap(row1_d.x + 24.0, row1_d.y + 22.0)
+  step_frames(t)
+  assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+
+  // Clicking the Star quick action while hovered toggles star ONLY without double-selecting
+  t.move_to(star_d.x + star_d.w * 0.5, act_y)
+  t.advance(200.0)
+  step_frames(t)
+  let was_starred = state.visible_threads_untracked()[1].starred
+  t.tap(star_d.x + star_d.w * 0.5, act_y)
+  step_frames(t)
+  assert(state.visible_threads_untracked()[1].starred == !was_starred)
+  assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+
+  // Hidden quick-action click guard in narrow window (< 960pt):
+  // quick actions are hidden (`presses == false`), so tapping that exact right-edge spot selects th0 instead of starring!
+  t.resize(800.0, 600.0)
+  step_frames(t)
+  let row0_label = "\{thread_who_label(th0)} \{th0.subject}"
+  let row0_narrow = must_drawn(t, row0_label)
+  let th0_starred_before = state.visible_threads_untracked()[0].starred
+  t.move_to(row0_narrow.x + row0_narrow.w - 50.0, row0_narrow.y + 18.0)
+  step_frames(t)
+  t.tap(row0_narrow.x + row0_narrow.w - 50.0, row0_narrow.y + 18.0)
+  step_frames(t)
+  assert(state.effective_selected_tid_untracked() == Some(th0.thread_id))
+  assert(state.visible_threads_untracked()[0].starred == th0_starred_before)
+  comma_ui::set_pointer_cursors(prev_ptr)
+  t.dispose()
+}
+
+test "Hover audit: static containers never hijack pointed, Finger mode has no sticky hover, and lazy_hover_mix never flashes 1.0" {
+  // 1. Static icon badges without `hover` arg never steal `tree.pointed` from their interactive parent
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t1 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      tree_ref.v = Some(root.tree)
+      let _ = headless::button(
+        root,
+        fn() { "卡片操作" },
+        fn(_v : view::View) {},
+        fn(b : view::View, _hb : headless::Button) -> Unit {
+          btn_ref.v = Some(b)
+          let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          file_type_icon_node(b, "report.pdf", "application/pdf", size=28.0)
+          provider_icon_badge(b, AddAccountKind::Imap, size=28.0)
+        },
+      )
+    },
+    w=320.0,
+    h=120.0,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t1)
+  let tree1 = must_tree(tree_ref)
+  let btn1 = match btn_ref.v {
+    Some(b) => b
+    None => panic("expected captured button view")
+  }
+  let b1 = must_drawn(t1, "卡片操作")
+  // Hover directly over file_type_icon_node center and provider_icon_badge center
+  for px in [b1.x + 26.0, b1.x + 66.0] {
+    t1.move_to(px, b1.y + 26.0)
+    step_frames(t1)
+    if tree1.pointed_now() != Some(btn1.id()) {
+      panic("static badge without hover arg hijacked tree.pointed at x=\{px}")
+    }
+  }
+  t1.dispose()
+
+  // 2. Touch mode (`Pointing::Finger`): `pointer_hovered` stays false (zero sticky hover)
+  let finger_hot : signals::Ref[Bool] = signals::ref_new(false)
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = headless::button(
+        root,
+        fn() { "触控按钮" },
+        fn(_v : view::View) {},
+        fn(b : view::View, _hb : headless::Button) -> Unit {
+          let mix = lazy_hover_mix(b, fn() { pointer_hovered(b) })
+          let _ = b.fixed(120.0, 40.0).ground(view::Live::By(fn() {
+            finger_hot.v = pointer_hovered(b) || mix() > 0.0
+            comma_ui::alpha(comma_ui::colors().bg_secondary, mix())
+          }))
+        },
+      )
+    },
+    w=200.0,
+    h=100.0,
+    pointing=ui::Pointing::Finger,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t2)
+  t2.move_to(60.0, 20.0)
+  t2.advance(200.0)
+  step_frames(t2)
+  if finger_hot.v {
+    panic("expected Pointing::Finger to never produce sticky hover")
+  }
+  t2.dispose()
+
+  // 3. `lazy_hover_mix` never flashes `1.0 -> 0.0 -> ...` on first hover transition
+  let hot_sig = signals::signal(false)
+  let samples : Array[Double] = []
+  let t3 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let mix = lazy_hover_mix(b, fn() { hot_sig.get() })
+        let _ = b.fixed(100.0, 40.0).ground(view::Live::By(fn() {
+          let m = mix()
+          samples.push(m)
+          comma_ui::alpha(comma_ui::colors().bg_secondary, m)
+        }))
+      })
+    },
+    w=200.0,
+    h=100.0,
+    time=1000.0,
+    theme=comma_theme,
+  )
+  step_frames(t3)
+  assert(!samples.is_empty())
+  for v in samples {
+    if v != 0.0 {
+      panic("expected lazy_hover_mix == 0.0 before first hover, got \{v}")
+    }
+  }
+  hot_sig.set(true)
+  t3.frame()
+  for _ in 0..<12 {
+    t3.advance(16.0)
+    t3.frame()
+  }
+  for i in 1..<samples.length() {
+    if samples[i] + 1.0e-6 < samples[i - 1] {
+      panic("lazy_hover_mix jumped backwards on first hover: \{samples[i - 1]} -> \{samples[i]}")
+    }
+  }
+  if samples[samples.length() - 1] < 0.99 {
+    panic("expected lazy_hover_mix to settle at 1.0, got \{samples[samples.length() - 1]}")
+  }
+  assert_idle_and_laid_zero(t3, "lazy-hover-mix-settled")
+  t3.dispose()
 }
