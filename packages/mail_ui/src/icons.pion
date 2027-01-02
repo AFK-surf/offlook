@@ -1,36 +1,200 @@
-///| Crisp native vector icons and provider/file marks for Offlook built on `comma_icons` + `ui_svg` + `paint::Pen`.
-///| Central Icons 1.5px stroke harmony across both light and dark modes.
+///| Native vector iconography and brand/file marks for Offlook built on `invar_icons` + `invar_logos`.
 
 import "comma_icons"
 import "comma_ui"
+import "invar_icons"
+import "invar_logos"
 import "mail_core"
 import "paint"
 import "ui"
 import "ui_svg"
 import "view"
 
-///| Central-style 1.5px outlined star icon (24x24 viewBox, matches `comma_icons` stroke convention).
-pub let icon_star_outlined : comma_icons::Icon = comma_icons::Icon::{
-  view: 24.0,
-  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 3.2L14.68 8.63L20.68 9.5L16.34 13.73L17.36 19.7L12 16.88L6.64 19.7L7.66 13.73L3.32 9.5L9.32 8.63L12 3.2Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+let iv_shape_cache : Map[Int64, Array[paint::Shape]] = Map::new()
+let iv_comma_cache : Map[Int, comma_icons::Icon] = Map::new()
+
+fn iv_shape_cache_key(icon_id : Int, size : Double) -> Int64 {
+  let qs = (size * 100.0 + 0.5).to_int64()
+  (icon_id.to_int64() << 20) | (qs & 0xFFFFFL)
 }
 
-///| Filled star icon (24x24 viewBox) for starred email state.
-pub let icon_star_filled : comma_icons::Icon = comma_icons::Icon::{
-  view: 24.0,
-  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 2.9L14.79 8.55L21.03 9.46L16.51 13.86L17.58 20.07L12 17.14L6.42 20.07L7.49 13.86L2.97 9.46L9.21 8.55L12 2.9Z\" fill=\"currentColor\"/></svg>",
+pub fn iv_shapes_at(icon : invar_icons::Icon, size : Double) -> Array[paint::Shape] {
+  if size <= 0.0 {
+    return []
+  }
+  let key = iv_shape_cache_key(icon.id, size)
+  match iv_shape_cache.get(key) {
+    Some(hit) => hit
+    None => {
+      let pen = invar_icons::invar_pen(2.0, size)
+      let shapes = invar_icons::invar_draw(
+        icon,
+        size / 24.0,
+        255L,
+        pen,
+        invar_icons::InvarLook::usual(),
+        optical=true,
+      )
+      if iv_shape_cache.length() < 1024 {
+        iv_shape_cache.set(key, shapes)
+      }
+      shapes
+    }
+  }
 }
 
-///| Central-style 1.5px outlined reply icon (corner down-left arrow).
-pub let icon_reply : comma_icons::Icon = comma_icons::Icon::{
-  view: 24.0,
-  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9 10L4 15L9 20\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M20 5V11C20 13.2091 18.2091 15 16 15H4\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+///| Renders an `invar_icons::Icon` directly as GPU-tessellated `paint::Shape` outlines tinted by `ink`.
+#render_thread
+pub fn iv_icon_node(
+  parent : view::View,
+  icon : invar_icons::Icon,
+  size : Double,
+  ink : () -> Int64,
+  label~ : String = "",
+) -> view::View {
+  let shapes = iv_shapes_at(icon, size)
+  let mut node : Option[view::View] = None
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .fixed(size, size)
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::Is(shapes))
+    .tint(view::Live::By(ink))
+    if label != "" {
+      let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+    }
+    node = Some(b)
+  })
+  node.unwrap_or(parent)
 }
 
-///| Central-style 1.5px outlined open-envelope icon for marking read.
-pub let icon_mail_open : comma_icons::Icon = comma_icons::Icon::{
-  view: 24.0,
-  svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3 9.5L12 4L21 9.5V18C21 19.1046 20.1046 20 19 20H5C3.89543 20 3 19.1046 3 18V9.5Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M3.5 9.8L12 15L20.5 9.8\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+fn iv_svg_num(v : Double) -> String {
+  let n = (v.abs() * 100.0 + 0.5).to_int()
+  let whole = n / 100
+  let frac = n % 100
+  let sign = if v < 0.0 && n > 0 { "-" } else { "" }
+  if frac == 0 {
+    "\{sign}\{whole}"
+  } else if frac % 10 == 0 {
+    "\{sign}\{whole}.\{frac / 10}"
+  } else if frac < 10 {
+    "\{sign}\{whole}.0\{frac}"
+  } else {
+    "\{sign}\{whole}.\{frac}"
+  }
+}
+
+fn iv_outlines_path_d(outlines : Array[(Array[Double], Bool)]) -> String {
+  let sb = StringBuilder::new()
+  for run in outlines {
+    let pts = run.0
+    let closed = run.1
+    let count = pts.length() / 2
+    if count <= 0 {
+      continue
+    }
+    sb.write_char('M')
+    sb.write_string(iv_svg_num(pts[0]))
+    sb.write_char(' ')
+    sb.write_string(iv_svg_num(pts[1]))
+    if count == 1 {
+      sb.write_string("L")
+      sb.write_string(iv_svg_num(pts[0] + 0.01))
+      sb.write_char(' ')
+      sb.write_string(iv_svg_num(pts[1]))
+    } else {
+      for i in 1..<count {
+        sb.write_char('L')
+        sb.write_string(iv_svg_num(pts[2 * i]))
+        sb.write_char(' ')
+        sb.write_string(iv_svg_num(pts[2 * i + 1]))
+      }
+    }
+    if closed {
+      sb.write_char('Z')
+    }
+  }
+  sb.to_string()
+}
+
+///| Converts an `invar_icons::Icon` into a `24x24` `currentColor` SVG descriptor for `comma_ui` controls
+///| (`button_node`, `menu_item`, `shell_icon_button_node`), cached by `icon.id`.
+pub fn iv_comma_icon(icon : invar_icons::Icon) -> comma_icons::Icon {
+  match iv_comma_cache.get(icon.id) {
+    Some(hit) => hit
+    None => {
+      let shapes = invar_icons::invar_draw(
+        icon,
+        1.0,
+        255L,
+        2.0,
+        invar_icons::InvarLook::usual(),
+        optical=true,
+      )
+      let sb = StringBuilder::new()
+      sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\">")
+      for sh in shapes {
+        let d = iv_outlines_path_d(sh.outlines)
+        if d == "" {
+          continue
+        }
+        if sh.fill != 0L {
+          let alpha = (sh.fill & 255L).to_double() / 255.0
+          sb.write_string("<path d=\"")
+          sb.write_string(d)
+          sb.write_string("\" fill=\"currentColor\"")
+          if sh.even_odd {
+            sb.write_string(" fill-rule=\"evenodd\" clip-rule=\"evenodd\"")
+          }
+          if alpha < 0.995 {
+            sb.write_string(" fill-opacity=\"")
+            sb.write_string(iv_svg_num(alpha))
+            sb.write_string("\"")
+          }
+          sb.write_string("/>")
+        }
+        if sh.stroke != 0L && sh.width > 0.0 {
+          let alpha = (sh.stroke & 255L).to_double() / 255.0
+          sb.write_string("<path d=\"")
+          sb.write_string(d)
+          sb.write_string("\" stroke=\"currentColor\" stroke-width=\"")
+          sb.write_string(iv_svg_num(sh.width))
+          sb.write_string("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+          if alpha < 0.995 {
+            sb.write_string(" stroke-opacity=\"")
+            sb.write_string(iv_svg_num(alpha))
+            sb.write_string("\"")
+          }
+          sb.write_string("/>")
+        }
+      }
+      sb.write_string("</svg>")
+      let res = comma_icons::Icon::{ view: 24.0, svg: sb.to_string() }
+      if iv_comma_cache.length() < 512 {
+        iv_comma_cache.set(icon.id, res)
+      }
+      res
+    }
+  }
+}
+
+///| High-contrast (>= 4.5:1 light & dark) amber ink for starred indicators.
+pub fn starred_amber_ink() -> Int64 {
+  if comma_ui::is_dark() {
+    0xFDB022FFL
+  } else {
+    0xB54708FFL
+  }
+}
+
+///| High-contrast (>= 5.4:1 light & dark) sky ink for IMAP cloud provider icons.
+pub fn imap_cloud_ink() -> Int64 {
+  if comma_ui::is_dark() {
+    0x38BDF8FFL
+  } else {
+    0x0369A1FFL
+  }
 }
 
 ///| Maps domain `ProviderKind` to `AddAccountKind` for shared provider iconography.
@@ -42,11 +206,18 @@ pub fn provider_icon_kind(provider : mail_core::ProviderKind) -> AddAccountKind 
   }
 }
 
-///| Crisp inline colored vector provider mark (`14pt` default) for sidebar accounts, list rows,
-///| account menus, and reading-pane source badge.
-///| - Gmail: official Gmail brand logo from `comma_icons`
-///| - Outlook: official Outlook brand logo from `comma_icons`
-///| - IMAP / Studio / iCloud: crisp sky-blue cloud icon
+#render_thread
+fn iv_logo_node(parent : view::View, logo : invar_logos::Logo, size : Double) -> Unit {
+  let xml = if logo.turns() {
+    view::Live::By(fn() { logo.svg(dark=comma_ui::is_dark()) })
+  } else {
+    view::Live::Is(logo.svg())
+  }
+  let b = ui_svg::svg_node(parent, xml, size=size)
+  let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+}
+
+///| Crisp inline colored vector provider mark (`14pt` default) built on `invar_logos` + `invar_icons`.
 #render_thread
 pub fn provider_color_icon(
   parent : view::View,
@@ -54,45 +225,10 @@ pub fn provider_color_icon(
   size~ : Double = 14.0,
 ) -> Unit {
   match provider {
-    .Gmail =>
-    match comma_ui::brand_logo_node(parent, "GmailProviderLogo", size) {
-      Some(_) => ()
-      None => {
-        let _ = ui::Canvas(
-          parent,
-          width=view::Live::Is(view::Edge::Pt(size)),
-          height=view::Live::Is(view::Edge::Pt(size)),
-          shrink=0.0,
-          clip=false,
-          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-            draw_google_g(pen, w, h)
-          },
-        )
-      }
-    }
-    .Outlook =>
-    match comma_ui::brand_logo_node(parent, "OutlookProviderLogo", size) {
-      Some(_) => ()
-      None => {
-        let _ = ui::Canvas(
-          parent,
-          width=view::Live::Is(view::Edge::Pt(size)),
-          height=view::Live::Is(view::Edge::Pt(size)),
-          shrink=0.0,
-          clip=false,
-          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-            draw_microsoft_squares(pen, w, h)
-          },
-        )
-      }
-    }
+    .Gmail => iv_logo_node(parent, invar_logos::gmail_logo(), size)
+    .Outlook => iv_logo_node(parent, invar_logos::microsoft_outlook_logo(), size)
     .Imap => {
-      let _ = comma_ui::icon_node(
-        parent,
-        comma_icons::outlined_cloud,
-        size,
-        fn() { 0x0EA5E9FFL },
-      )
+      let _ = iv_icon_node(parent, invar_icons::cloud(), size, imap_cloud_ink)
     }
   }
 }
@@ -114,7 +250,86 @@ pub fn provider_color_icon_by(
   )
 }
 
-///| Colored file-type artwork icon (PDF, DOCX, ZIP, etc.) from `comma_icons::file_type_icon_svg`.
+fn ascii_lower_str(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  for i in 0..<s.length() {
+    let b = s[i]
+    if b >= 65 && b <= 90 {
+      sb.write_byte((b + 32).to_byte())
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn file_icon_and_palette(filename : String, mime : String) -> (invar_icons::Icon, Int64, Int64, Int64, Int64) {
+  let low_name = ascii_lower_str(filename)
+  let low_mime = ascii_lower_str(mime)
+  if low_mime.contains("pdf") || low_name.ends_with(".pdf") {
+    (invar_icons::file_pdf(), 0xB91C1CFFL, 0xFCA5A5FFL, 0xFEF2F2FFL, 0x3B1818FFL)
+  } else if low_mime.contains("zip") ||
+  low_mime.contains("compressed") ||
+  low_mime.contains("tar") ||
+  low_name.ends_with(".zip") ||
+  low_name.ends_with(".7z") ||
+  low_name.ends_with(".rar") ||
+  low_name.ends_with(".tar") ||
+  low_name.ends_with(".gz") {
+    (invar_icons::file_zip(), 0xB45309FFL, 0xFCD34DFFL, 0xFFFBEBFFL, 0x382810FFL)
+  } else if low_mime.starts_with("image/") ||
+  low_name.ends_with(".png") ||
+  low_name.ends_with(".jpg") ||
+  low_name.ends_with(".jpeg") ||
+  low_name.ends_with(".webp") ||
+  low_name.ends_with(".gif") ||
+  low_name.ends_with(".svg") {
+    (invar_icons::file_image(), 0x6D28D9FFL, 0xC4B5FDFFL, 0xF5F3FFFFL, 0x291D45FFL)
+  } else if low_mime.starts_with("audio/") ||
+  low_name.ends_with(".mp3") ||
+  low_name.ends_with(".wav") ||
+  low_name.ends_with(".m4a") ||
+  low_name.ends_with(".flac") {
+    (invar_icons::file_audio(), 0xBE185DFFL, 0xF9A8D4FFL, 0xFDF2F8FFL, 0x3A172BFFL)
+  } else if low_mime.starts_with("video/") ||
+  low_name.ends_with(".mp4") ||
+  low_name.ends_with(".mov") ||
+  low_name.ends_with(".webm") ||
+  low_name.ends_with(".mkv") {
+    (invar_icons::file_video(), 0x4338CAFFL, 0xA5B4FCFFL, 0xEEF2FFFFL, 0x1E2046FFL)
+  } else if low_mime.contains("spreadsheet") ||
+  low_mime.contains("excel") ||
+  low_mime.contains("csv") ||
+  low_name.ends_with(".xlsx") ||
+  low_name.ends_with(".xls") ||
+  low_name.ends_with(".csv") ||
+  low_name.ends_with(".tsv") {
+    (invar_icons::file_table(), 0x047857FFL, 0x6EE7B7FFL, 0xECFDF5FFL, 0x133528FFL)
+  } else if low_mime.contains("json") ||
+  low_mime.contains("javascript") ||
+  low_mime.contains("xml") ||
+  low_name.ends_with(".json") ||
+  low_name.ends_with(".py") ||
+  low_name.ends_with(".ts") ||
+  low_name.ends_with(".js") ||
+  low_name.ends_with(".rs") ||
+  low_name.ends_with(".go") ||
+  low_name.ends_with(".html") {
+    (invar_icons::file_code(), 0x0369A1FFL, 0x7DD3FCFFL, 0xF0F9FFFFL, 0x122C3EFFL)
+  } else if low_mime.starts_with("text/") ||
+  low_mime.contains("word") ||
+  low_mime.contains("document") ||
+  low_name.ends_with(".txt") ||
+  low_name.ends_with(".md") ||
+  low_name.ends_with(".doc") ||
+  low_name.ends_with(".docx") {
+    (invar_icons::file_text(), 0x1D4ED8FFL, 0x93C5FDFFL, 0xEFF6FFFFL, 0x172646FFL)
+  } else {
+    (invar_icons::file(), 0x374151FFL, 0xD1D5DBFFL, 0xF3F4F6FFL, 0x26282EFFL)
+  }
+}
+
+///| Colored file-type badge icon (PDF, DOCX, XLSX, ZIP, images, code, etc.) built on `invar_icons`.
 #render_thread
 pub fn file_type_icon_node(
   parent : view::View,
@@ -122,19 +337,25 @@ pub fn file_type_icon_node(
   mime : String,
   size~ : Double = 28.0,
 ) -> Unit {
-  let light_svg = comma_icons::file_type_icon_svg(filename, mime~)
-  let dark_svg = comma_icons::file_type_icon_svg(
-    filename,
-    mime~,
-    page="#26282B",
-    edge="#7E8185",
-  )
-  let b = ui_svg::svg_node(
-    parent,
-    view::Live::By(fn() { if comma_ui::is_dark() { dark_svg } else { light_svg } }),
-    size=size,
-  )
-  let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+  let (ic, light_ink, dark_ink, light_bg, dark_bg) = file_icon_and_palette(filename, mime)
+  let glyph_size = (size * 0.64).round()
+  let corner = if size >= 26.0 { 6.0 } else { 5.0 }
+  let _ = parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .fixed(size, size)
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(corner))
+    .ground(view::Live::By(fn() { if comma_ui::is_dark() { dark_bg } else { light_bg } }))
+    .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+    .center()
+    let _ = iv_icon_node(
+      tile,
+      ic,
+      glyph_size,
+      fn() { if comma_ui::is_dark() { dark_ink } else { light_ink } },
+    )
+  })
 }
 
 ///| Draws the Offlook F1 layered-stack app mark onto `pen` within `(w, h)`.
@@ -292,6 +513,7 @@ pub fn draw_offlook_mark(pen : paint::Pen, w : Double, h : Double, dark : Bool) 
   pen.cubic_to(tray_x1, tray_y_bot - tray_r_bot * (1.0 - k), tray_x1 - tray_r_bot * (1.0 - k), tray_y_bot, tray_x1 - tray_r_bot, tray_y_bot)
   pen.line_to(tray_x0 + tray_r_bot, tray_y_bot)
   pen.cubic_to(tray_x0 + tray_r_bot * (1.0 - k), tray_y_bot, tray_x0, tray_y_bot - tray_r_bot * (1.0 - k), tray_x0, tray_y_bot - tray_r_bot)
+  pen.line_to(tray_x0, tray_y_top)
   pen.close()
   pen.fill_linear(0.0, tray_y_top, 0.0, tray_y_bot, [(0.0, 0x373D47FFL), (0.55, 0x262B34FFL), (1.0, 0x1B1F27FFL)])
 
@@ -337,109 +559,15 @@ pub fn offlook_app_icon(parent : view::View, size~ : Double = 44.0) -> Unit {
   )
 }
 
-///| Draws the official 4-color Google "G" vector mark scaled cleanly inside `(w, h)`.
-fn draw_google_g(pen : paint::Pen, w : Double, h : Double) -> Unit {
-  let s = (if w < h { w } else { h }) / 24.0
-  let ox = (w - 24.0 * s) * 0.5
-  let oy = (h - 24.0 * s) * 0.5
-  pen.save()
-  pen.translate(ox, oy)
-  pen.scale(s, s)
-
-  pen.begin()
-  pen.move_to(22.56, 12.25)
-  pen.cubic_to(22.56, 11.47, 22.49, 10.72, 22.36, 10.0)
-  pen.line_to(12.0, 10.0)
-  pen.line_to(12.0, 14.26)
-  pen.line_to(17.92, 14.26)
-  pen.cubic_to(17.66, 15.63, 16.88, 16.79, 15.71, 17.57)
-  pen.line_to(15.71, 20.34)
-  pen.line_to(19.28, 20.34)
-  pen.cubic_to(21.36, 18.42, 22.56, 15.60, 22.56, 12.25)
-  pen.close()
-  pen.fill(0x4285F4FFL)
-
-  pen.begin()
-  pen.move_to(12.0, 23.0)
-  pen.cubic_to(14.97, 23.0, 17.46, 22.02, 19.28, 20.34)
-  pen.line_to(15.71, 17.57)
-  pen.cubic_to(14.73, 18.23, 13.48, 18.63, 12.0, 18.63)
-  pen.cubic_to(9.14, 18.63, 6.71, 16.70, 5.84, 14.10)
-  pen.line_to(2.18, 14.10)
-  pen.line_to(2.18, 16.94)
-  pen.cubic_to(3.99, 20.53, 7.7, 23.0, 12.0, 23.0)
-  pen.close()
-  pen.fill(0x34A853FFL)
-
-  pen.begin()
-  pen.move_to(5.84, 14.09)
-  pen.cubic_to(5.62, 13.43, 5.49, 12.73, 5.49, 12.0)
-  pen.cubic_to(5.49, 11.27, 5.62, 10.57, 5.84, 9.91)
-  pen.line_to(5.84, 7.07)
-  pen.line_to(2.18, 7.07)
-  pen.cubic_to(1.43, 8.55, 1.0, 10.22, 1.0, 12.0)
-  pen.cubic_to(1.0, 13.78, 1.43, 15.45, 2.18, 16.93)
-  pen.line_to(5.03, 14.71)
-  pen.line_to(5.84, 14.09)
-  pen.close()
-  pen.fill(0xFBBC05FFL)
-
-  pen.begin()
-  pen.move_to(12.0, 5.38)
-  pen.cubic_to(13.62, 5.38, 15.06, 5.94, 16.21, 7.02)
-  pen.line_to(19.36, 3.87)
-  pen.cubic_to(17.45, 2.09, 14.97, 1.0, 12.0, 1.0)
-  pen.cubic_to(7.7, 1.0, 3.99, 3.47, 2.18, 7.07)
-  pen.line_to(5.84, 9.91)
-  pen.cubic_to(6.71, 7.31, 9.14, 5.38, 12.0, 5.38)
-  pen.close()
-  pen.fill(0xEA4335FFL)
-
-  pen.restore()
-}
-
-///| Draws the official 4-square Microsoft vector mark scaled cleanly inside `(w, h)`.
-fn draw_microsoft_squares(pen : paint::Pen, w : Double, h : Double) -> Unit {
-  let s = (if w < h { w } else { h }) / 24.0
-  let ox = (w - 24.0 * s) * 0.5
-  let oy = (h - 24.0 * s) * 0.5
-  pen.save()
-  pen.translate(ox, oy)
-  pen.scale(s, s)
-
-  let pad = 2.5
-  let gap = 1.6
-  let cell = (24.0 - pad * 2.0 - gap) * 0.5
-  let c2 = pad + cell + gap
-
-  pen.begin()
-  pen.rect(pad, pad, cell, cell)
-  pen.fill(0xF25022FFL)
-
-  pen.begin()
-  pen.rect(c2, pad, cell, cell)
-  pen.fill(0x7FBA00FFL)
-
-  pen.begin()
-  pen.rect(pad, c2, cell, cell)
-  pen.fill(0x00A4EFFFL)
-
-  pen.begin()
-  pen.rect(c2, c2, cell, cell)
-  pen.fill(0xFFB900FFL)
-
-  pen.restore()
-}
-
 ///| Provider vector icon inside a clean, theme-aware rounded tray (`36x36` in pickers, `28x28` in
-///| Manage Accounts & OAuth waiting state).
+///| Manage Accounts & OAuth waiting state) built on `invar_logos` + `invar_icons`.
 #render_thread
 pub fn provider_icon_badge(
   parent : view::View,
   kind : AddAccountKind,
   size~ : Double = 36.0,
 ) -> Unit {
-  let glyph_size = (size * 0.54).round()
+  let glyph_size = (size * 0.56).round()
   let corner = if size >= 34.0 { 8.0 } else { 6.0 }
   let _ = parent.box(fn(tray : view::View) -> Unit {
     let _ = tray
@@ -454,37 +582,10 @@ pub fn provider_icon_badge(
     .center()
 
     match kind {
-      .Google => {
-        let _ = ui::Canvas(
-          tray,
-          width=view::Live::Is(view::Edge::Pt(glyph_size)),
-          height=view::Live::Is(view::Edge::Pt(glyph_size)),
-          shrink=0.0,
-          clip=false,
-          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-            draw_google_g(pen, w, h)
-          },
-        )
-      }
-      .Microsoft => {
-        let _ = ui::Canvas(
-          tray,
-          width=view::Live::Is(view::Edge::Pt(glyph_size)),
-          height=view::Live::Is(view::Edge::Pt(glyph_size)),
-          shrink=0.0,
-          clip=false,
-          draw=fn(w : Double, h : Double, pen : paint::Pen) -> Unit {
-            draw_microsoft_squares(pen, w, h)
-          },
-        )
-      }
+      .Google => iv_logo_node(tray, invar_logos::google_logo(), glyph_size)
+      .Microsoft => iv_logo_node(tray, invar_logos::microsoft_logo(), glyph_size)
       .Imap => {
-        let _ = comma_ui::icon_node(
-          tray,
-          comma_icons::outlined_cloud,
-          glyph_size,
-          fn() { 0x0EA5E9FFL },
-        )
+        let _ = iv_icon_node(tray, invar_icons::cloud(), glyph_size, imap_cloud_ink)
       }
     }
   })

@@ -93,3 +93,14 @@ test "render_plain_text handles 20000 invalid mailto tokens in linear time" {
   let doc = render_plain_text(line, .Light)
   assert_eq(strs::index_of_from(doc.html, "<a ", 0), -1)
 }
+
+test "sandbox document CSS enforces 6px buttonless pill scrollbar and 22px header-aligned margin" {
+  let light_doc = render_html_email("<p>Scrollbar check</p>", .Light, false)
+  let dark_doc = render_plain_text("Plain scrollbar check", .Dark)
+  for doc in [light_doc, dark_doc] {
+    assert_eq(strs::index_of_from(doc.html, "::-webkit-scrollbar{width:10px;height:10px;background:transparent}", 0) >= 0, true)
+    assert_eq(strs::index_of_from(doc.html, "::-webkit-scrollbar-button{display:none;width:0;height:0}", 0) >= 0, true)
+    assert_eq(strs::index_of_from(doc.html, "background-clip:content-box", 0) >= 0, true)
+    assert_eq(strs::index_of_from(doc.html, ".offlook-body{max-width:920px;margin:0;padding:6px 22px 28px 22px;", 0) >= 0, true)
+  }
+}

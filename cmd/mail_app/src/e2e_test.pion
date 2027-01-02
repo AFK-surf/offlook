@@ -2468,3 +2468,263 @@ test "R6 e2e: IMAP unsent read-toggle cancellation (0 STORE) and consecutive Arc
     None => ()
   }
 }
+
+test "100x e2e: snapshot_delta >20x wire compression, boot_snapshot.json Frame-0 cache, lazy FTS, and quiet incremental sync" (w : World) {
+  // 1. WireEncodeState / WireDecodeState delta compression property test on a 240-thread snapshot
+  let acc = mail_core::Account::{
+    id: "acc-wire",
+    provider: .Gmail,
+    email: "wire@example.com",
+    display_name: "Wire Bench",
+    local_label: "",
+    status: .Syncing,
+    cursor: None,
+    muted: false,
+  }
+  let threads : Array[mail_core::ThreadSummary] = []
+  for i in 0..<240 {
+    threads.push(
+      mail_core::ThreadSummary::{
+        thread_id: "acc-wire:th-" + i.to_string(),
+        account_id: "acc-wire",
+        folder: .Inbox,
+        subject: "Weekly Engineering Digest #" + i.to_string(),
+        snippet: "Detailed performance numbers and storage layout notes for iteration " + i.to_string(),
+        participants: [mail_core::Address::new("Sender " + i.to_string(), "sender" + i.to_string() + "@example.org")],
+        message_ids: ["msg-" + i.to_string()],
+        message_count: 2,
+        unread_count: if i % 3 == 0 { 1 } else { 0 },
+        has_attachment: i % 5 == 0,
+        has_invite: false,
+        starred: i % 11 == 0,
+        latest_at_ms: 1700000000000L - i.to_int64() * 60000L,
+      },
+    )
+  }
+  let make_msg = fn(tid : String, idx : Int) -> mail_core::Message {
+    mail_core::Message::{
+      id: "msg-" + idx.to_string(),
+      account_id: "acc-wire",
+      folder: .Inbox,
+      message_id: "<msg-" + idx.to_string() + "@example.org>",
+      in_reply_to: None,
+      references: [],
+      from: mail_core::Address::new("Sender", "sender@example.org"),
+      to: [mail_core::Address::new("Wire", "wire@example.com")],
+      cc: [],
+      subject: "Weekly Engineering Digest #" + idx.to_string(),
+      body_text: "Message body " + tid,
+      body_html: Some("<p>HTML body " + tid + "</p>"),
+      sent_at_ms: 1700000000000L,
+      unread: false,
+      starred: false,
+      attachments: [],
+      invite: None,
+      ical_raw: None,
+      is_bulk: false,
+    }
+  }
+  let snap0 = mail_core::MailboxSnapshot::{
+    ..mail_core::MailboxSnapshot::empty(),
+    accounts: [acc],
+    active_account_id: None,
+    active_folder: .Inbox,
+    starred_only: false,
+    search_text: "",
+    threads,
+    selected_thread_id: Some("acc-wire:th-0"),
+    active_messages: [make_msg("acc-wire:th-0", 0)],
+    unread_by_folder: [(.Inbox, 80)],
+    unread_by_account: [("acc-wire", 80)],
+    starred_count: 22,
+    synced_message_count: 240,
+    snapshot_watermark_ms: 1700000000000L,
+  }
+
+  let enc = WireEncodeState::new()
+  let dec = WireDecodeState::new()
+
+  let raw_full = enc.encode(.SnapshotUpdated(snap0))
+  match dec.decode(raw_full) {
+    Some(.SnapshotUpdated(got0)) => {
+      assert(got0 == snap0)
+    }
+    _ => panic("failed to decode initial full snapshot")
+  }
+
+  // Click another thread (`SelectThread`): 0 thread summaries changed -> sparse delta MUST be >20x smaller and exact!
+  let snap1 = mail_core::MailboxSnapshot::{
+    ..snap0,
+    selected_thread_id: Some("acc-wire:th-95"),
+    active_messages: [make_msg("acc-wire:th-95", 95)],
+  }
+  let raw_sel_delta = enc.encode(.SnapshotUpdated(snap1))
+  assert(raw_sel_delta.contains("\"snapshot_delta\""))
+  if raw_sel_delta.length() * 20 >= raw_full.length() {
+    panic(
+      "expected SelectThread delta to shrink wire payload by >20x, got delta=" +
+      raw_sel_delta.length().to_string() +
+      " vs full=" +
+      raw_full.length().to_string(),
+    )
+  }
+  match dec.decode(raw_sel_delta) {
+    Some(.SnapshotUpdated(got1)) => {
+      assert(got1 == snap1)
+    }
+    _ => panic("failed to decode SelectThread snapshot_delta")
+  }
+
+  // Star a single row (`SetStarred`): 1 summary row patched -> sparse delta MUST be >20x smaller and exact!
+  let threads2 = threads.copy()
+  threads2[95] = mail_core::ThreadSummary::{ ..threads2[95], starred: !threads2[95].starred }
+  let snap2 = mail_core::MailboxSnapshot::{ ..snap1, threads: threads2, starred_count: 23 }
+  let raw_star_delta = enc.encode(.SnapshotUpdated(snap2))
+  assert(raw_star_delta.contains("\"snapshot_delta\""))
+  if raw_star_delta.length() * 20 >= raw_full.length() {
+    panic("expected single-row star delta to shrink wire payload by >20x")
+  }
+  match dec.decode(raw_star_delta) {
+    Some(.SnapshotUpdated(got2)) => {
+      assert(got2 == snap2)
+    }
+    _ => panic("failed to decode SetStarred snapshot_delta")
+  }
+
+  // 2. Boot snapshot cache (`boot_snapshot.json`): normalizes `.Syncing -> .Idle`, caps threads, keeps selected index 95
+  let root_dir = e2e_temp_dir("offlook_100x_boot")
+  let data_dir = root_dir + "/data"
+  let kr_dir = root_dir + "/keyring"
+  let _ = fs_ops::mkdir_p(data_dir, mode=448)
+  let _ = fs_ops::mkdir_p(kr_dir, mode=448)
+
+  save_boot_snapshot_file(data_dir, snap1)
+  match load_boot_snapshot_file(data_dir) {
+    Some(boot_snap) => {
+      assert(boot_snap.accounts.length() == 1 && boot_snap.accounts[0].status == .Idle)
+      assert(boot_snap.threads.length() == 41)
+      assert(boot_snap.selected_thread_id == Some("acc-wire:th-95"))
+      assert(boot_snap.active_messages.length() == 1 && boot_snap.active_messages[0].id == "msg-95")
+      let mut has_selected_row = false
+      for th in boot_snap.threads {
+        if th.thread_id == "acc-wire:th-95" {
+          has_selected_row = true
+        }
+      }
+      assert(has_selected_row)
+    }
+    None => {
+      e2e_cleanup(root_dir)
+      panic("expected load_boot_snapshot_file to load saved boot_snapshot.json")
+    }
+  }
+
+  // 3. Lazy FTS on AppBackend::open + quiet incremental periodic sync (0 Syncing flicker, 0 redundant SnapshotUpdated)
+  let imap_ln = tcp_listen(w, "127.0.0.1", 0)
+  let imap_port = tcp_local_port(w, imap_ln)
+  assert(imap_ln >= 0 && imap_port > 0, "imap listen failed")
+  let stop_imap = AtomicInt::new(0)
+  let msg_raw = "From: S1 <s1@example.net>\r\nTo: lin@example.net\r\nSubject: Quiet Poll\r\nMessage-ID: <qp-1@example.net>\r\n\r\nQuiet poll body.\r\n"
+
+  let mut test_err : Option[String] = None
+  scope(w, fn(sc) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while stop_imap.load() == 0 {
+        let fd = tcp_accept(w, imap_ln)
+        if fd < 0 {
+          break
+        }
+        if stop_imap.load() != 0 {
+          let _ = tcp_close(w, fd)
+          break
+        }
+        let reader = StubLineBuf::{ fd, buf: "" }
+        e2e_write_all(w, fd, "* OK [CAPABILITY IMAP4rev1] Offlook Quiet Stub\r\n")
+        while true {
+          let line = match reader.read_line(w) {
+            Some(l) => l
+            None => break
+          }
+          let sp = line.index_of(" ")
+          if sp < 0 {
+            continue
+          }
+          let tag = line.slice(0, sp)
+          let rest = line.slice(sp + 1, line.length())
+          let up = strs::to_ascii_upper(rest)
+          if up.starts_with("LOGIN ") {
+            e2e_write_all(w, fd, tag + " OK LOGIN\r\n")
+          } else if up == "CAPABILITY" {
+            e2e_write_all(w, fd, "* CAPABILITY IMAP4rev1\r\n" + tag + " OK CAPABILITY\r\n")
+          } else if up.starts_with("SELECT ") {
+            e2e_write_all(w, fd, "* OK [UIDVALIDITY 950] UIDs valid\r\n" + tag + " OK [READ-WRITE] SELECT\r\n")
+          } else if up.starts_with("UID SEARCH ") {
+            if up.contains("UID 2:") {
+              e2e_write_all(w, fd, "* SEARCH\r\n" + tag + " OK SEARCH\r\n")
+            } else {
+              e2e_write_all(w, fd, "* SEARCH 1\r\n" + tag + " OK SEARCH\r\n")
+            }
+          } else if up.starts_with("UID FETCH ") {
+            let one = "* 1 FETCH (UID 1 FLAGS () BODY[] {" + msg_raw.to_bytes().length().to_string() + "}\r\n" + msg_raw + ")\r\n" + tag + " OK FETCH\r\n"
+            e2e_write_all(w, fd, one)
+          } else if up.starts_with("LOGOUT") {
+            e2e_write_all(w, fd, "* BYE\r\n" + tag + " OK LOGOUT\r\n")
+            break
+          } else {
+            e2e_write_all(w, fd, tag + " OK\r\n")
+          }
+        }
+        let _ = tcp_close(w, fd)
+      }
+    })
+
+    let run = fn() -> Result[Unit, String] {
+      let creds = mail_proto::CredentialStore::Keyring(
+        mail_proto::KeyringStore::file(kr_dir, service=mail_proto::KEYRING_SERVICE),
+      )
+      let notifier = NoticeSink::new()
+      let tls = mail_proto::TlsOptions::for_loopback_test()
+      let backend = AppBackend::open(data_dir, creds, notifier, tls)?
+      if backend.store.is_fts_hydrated() {
+        return Err("expected AppBackend::open to keep FTS lazy (unhydrated) on cold start")
+      }
+      let events : Array[mail_core::AppEvent] = []
+      let emit = fn(ev : mail_core::AppEvent) -> Unit { events.push(ev) }
+      let imap_addr = "127.0.0.1:" + imap_port.to_string()
+      let bound = backend.bind_imap_account(
+        "lin@example.net",
+        "secret-ok",
+        imap_addr,
+        imap_addr,
+        1000L,
+        emit,
+        tls_override=Some(mail_proto::TlsMode::Plain),
+      )?
+      let _ = bound
+      // Initial sync finished -> now run a quiet periodic poll with 0 new messages
+      events.clear()
+      backend.sync_all(None, 61000L, emit, quiet=true)
+      for ev in events {
+        match ev {
+          .SyncStatusChanged(_, .Syncing) => return Err("quiet periodic sync MUST NOT flip SyncStatus to Syncing")
+          .SnapshotUpdated(_) => return Err("quiet periodic sync with 0 new messages MUST NOT emit redundant SnapshotUpdated")
+          _ => ()
+        }
+      }
+      backend.close()
+      Ok(())
+    }
+
+    match run() {
+      Ok(_) => ()
+      Err(e) => test_err = Some(e)
+    }
+    e2e_stop_listener(w, imap_port, stop_imap)
+  })
+  let _ = tcp_close(w, imap_ln)
+  e2e_cleanup(root_dir)
+  match test_err {
+    Some(e) => panic("100x e2e failed: " + e)
+    None => ()
+  }
+}

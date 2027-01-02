@@ -16,6 +16,8 @@ motion = { workspace = true }
 comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_ui = { workspace = true }
+invar_icons = { workspace = true }
+invar_logos = { workspace = true }
 
 [render_thread]
 enabled = true

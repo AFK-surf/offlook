@@ -4,10 +4,10 @@
 ///| - Quiet update banner (PR #12) & Agent review banner (PR #10)
 ///| - O(1) windowed virtual thread list (only mounts visible window + 2-row overscan above/below)
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "invar_icons"
 import "mail_core"
 import "signals"
 import "ui"
@@ -119,7 +119,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
               fn() { state.sidebar_drawer_open.set(!state.sidebar_drawer_open.untracked()) },
               hierarchy=comma_ui::Hierarchy::SecondaryGray,
               size=comma_ui::Size::Xs,
-              leading=comma_icons::outlined_bars_three_2,
+              leading=iv_comma_icon(invar_icons::menu()),
               icon_only=true,
               height=34.0,
               icon_side=16.0,
@@ -156,9 +156,9 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
             },
           )
 
-          let _ = comma_ui::icon_node(
+          let _ = iv_icon_node(
             frame,
-            comma_icons::outlined_magnifying_glass,
+            invar_icons::search(),
             16.0,
             search_placeholder_ink,
           )
@@ -259,7 +259,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
                   fn() { state.mark_all_read_in_view() },
                   hierarchy=comma_ui::Hierarchy::SecondaryGray,
                   size=comma_ui::Size::Xs,
-                  leading=comma_icons::outlined_checkmark_1_small,
+                  leading=iv_comma_icon(invar_icons::check()),
                   icon_only=ultra_narrow,
                   height=30.0,
                   icon_side=14.0,
@@ -860,11 +860,11 @@ fn thread_row(
                       if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
                     }))
                     let starred = signals::untracked(item).starred
-                    let _ = comma_ui::icon_node(
+                    let _ = iv_icon_node(
                       b,
-                      if starred { icon_star_filled } else { icon_star_outlined },
+                      if starred { invar_icons::star_filled() } else { invar_icons::star() },
                       13.0,
-                      fn() { if starred { 0xF79009FFL } else { comma_ui::colors().fg_tertiary } },
+                      fn() { if starred { starred_amber_ink() } else { comma_ui::colors().fg_tertiary } },
                     )
                   },
                 )
@@ -880,7 +880,7 @@ fn thread_row(
                     let _ = b.ground(view::Live::By(fn() {
                       if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
                     }))
-                    let _ = comma_ui::icon_node(b, comma_icons::outlined_archive_1, 13.0, fn() { comma_ui::colors().fg_tertiary })
+                    let _ = iv_icon_node(b, invar_icons::archive(), 13.0, fn() { comma_ui::colors().fg_tertiary })
                   },
                 )
 
@@ -895,7 +895,7 @@ fn thread_row(
                     let _ = b.ground(view::Live::By(fn() {
                       if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
                     }))
-                    let _ = comma_ui::icon_node(b, comma_icons::outlined_trash_can, 13.0, fn() { comma_ui::colors().fg_tertiary })
+                    let _ = iv_icon_node(b, invar_icons::trash(), 13.0, fn() { comma_ui::colors().fg_tertiary })
                   },
                 )
               })
@@ -947,7 +947,7 @@ fn thread_row(
             fn() { item().starred },
             fn(at : view::View, starred : Bool) -> Unit {
               if starred {
-                let _ = comma_ui::icon_node(at, icon_star_filled, 13.0, fn() { 0xF79009FFL })
+                let _ = iv_icon_node(at, invar_icons::star_filled(), 13.0, starred_amber_ink)
               }
             },
             at_once=true,
@@ -962,9 +962,9 @@ fn thread_row(
             },
             fn(at : view::View, kind : Int) -> Unit {
               if kind == 2 {
-                let _ = comma_ui::icon_node(at, comma_icons::outlined_calendar_days, 13.0, fn() { comma_ui::colors().fg_quaternary })
+                let _ = iv_icon_node(at, invar_icons::calendar(), 13.0, fn() { comma_ui::colors().text_tertiary })
               } else if kind == 1 {
-                let _ = comma_ui::icon_node(at, comma_icons::outlined_paperclip_1, 13.0, fn() { comma_ui::colors().fg_quaternary })
+                let _ = iv_icon_node(at, invar_icons::paperclip(), 13.0, fn() { comma_ui::colors().text_tertiary })
               }
             },
             at_once=true,
@@ -1086,7 +1086,7 @@ fn thread_row(
                 state.select_thread(tid)
                 state.open_reply(reply_all=false)
               },
-              icon=icon_reply,
+              icon=iv_comma_icon(invar_icons::reply()),
               shortcut="R",
             ),
           ),
@@ -1099,6 +1099,7 @@ fn thread_row(
                 state.select_thread(tid)
                 state.open_reply(reply_all=true)
               },
+              icon=iv_comma_icon(invar_icons::reply_all()),
               shortcut="A",
             ),
           ),
@@ -1111,7 +1112,7 @@ fn thread_row(
                 state.select_thread(tid)
                 state.open_forward()
               },
-              icon=comma_icons::outlined_arrow_right,
+              icon=iv_comma_icon(invar_icons::forward()),
               shortcut="F",
             ),
           ),
@@ -1128,7 +1129,7 @@ fn thread_row(
                 state.toggle_read_thread(tid, unread)
               }
             },
-            icon=if unread { icon_mail_open } else { comma_icons::outlined_email_2_unread },
+            icon=iv_comma_icon(if unread { invar_icons::mail_open() } else { invar_icons::mail() }),
             shortcut="U",
             divided=!in_multi,
           ),
@@ -1140,7 +1141,7 @@ fn thread_row(
             comma_ui::menu_item(
               if t.starred { "取消标星" } else { "标星" },
               fn() { state.toggle_star_thread(tid, t.starred) },
-              icon=if t.starred { icon_star_filled } else { icon_star_outlined },
+              icon=iv_comma_icon(if t.starred { invar_icons::star_filled() } else { invar_icons::star() }),
               shortcut="S",
             ),
           ),
@@ -1151,7 +1152,7 @@ fn thread_row(
           comma_ui::menu_item(
             if t.folder == .Archive { "移回收件箱" } else { "归档" },
             fn() { state.archive_thread(tid) },
-            icon=comma_icons::outlined_archive_1,
+            icon=iv_comma_icon(invar_icons::archive()),
             shortcut="E",
             divided=true,
           ),
@@ -1162,7 +1163,7 @@ fn thread_row(
           comma_ui::menu_item(
             if t.folder == .Spam { "非垃圾邮件" } else { "标为垃圾邮件" },
             fn() { state.spam_thread(tid, t.folder != .Spam) },
-            icon=comma_icons::outlined_exclamation_triangle,
+            icon=iv_comma_icon(invar_icons::alert_triangle()),
             shortcut="!",
           ),
         ),
@@ -1172,7 +1173,7 @@ fn thread_row(
           comma_ui::menu_item(
             "移至回收站",
             fn() { state.trash_thread(tid) },
-            icon=comma_icons::outlined_trash_can,
+            icon=iv_comma_icon(invar_icons::trash()),
             shortcut="#",
             danger=true,
           ),

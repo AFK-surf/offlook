@@ -19,7 +19,7 @@ import "strs"
 
 pub let undo_remote_window_ms : Int64 = 5000L
 let max_sync_pages_per_round : Int = 10
-let max_initial_sync_messages : Int = 500
+let max_initial_sync_messages : Int = 300
 let max_send_retries : Int = 3
 let max_pending_action_retries : Int = 5
 let max_remote_image_bytes : Int = 10 * 1024 * 1024
@@ -449,7 +449,7 @@ pub fn AppBackend::open(
 ) -> Result[AppBackend, String] {
   let db_path = mail_core::data_path(data_dir, "offlook.db")
   let cache_dir = mail_core::data_path(data_dir, "attachments")
-  let store = match mail_store::MailStore::open(db_path) {
+  let store = match mail_store::MailStore::open(db_path, hydrate=false) {
     Ok(s) => s
     Err(e) => return Err("无法打开本地邮件数据库：" + e.message())
   }
@@ -627,17 +627,11 @@ pub fn AppBackend::snapshot(self : AppBackend, now_ms : Int64) -> mail_core::Mai
         Some(pid) => {
           self.selected_thread_id = Some(pid)
           self.selected_by_scope.set(self.current_scope_key(), pid)
-          match
-          self.store.query_snapshot(
-            self.active_account_id,
-            self.active_folder,
-            self.search_text,
-            self.selected_thread_id,
-            now_ms,
-            starred_only=self.starred_only,
-          ) {
-            Ok(s2) => snap = s2
-            Err(_) => ()
+          let msgs = self.store.query_thread_messages_scoped(pid, self.active_account_id).unwrap_or([])
+          snap = mail_core::MailboxSnapshot::{
+            ..snap,
+            selected_thread_id: Some(pid),
+            active_messages: msgs,
           }
         }
         None => ()
@@ -1067,6 +1061,7 @@ pub fn AppBackend::sync_account(
   account_id : String,
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
+  quiet~ : Bool = false,
 ) -> Result[Int, String] {
   if self.downloads.contains(account_id) {
     return Ok(0)
@@ -1077,8 +1072,8 @@ pub fn AppBackend::sync_account(
     Ok(None) => return Err("账号不存在：" + account_id)
     Err(e) => return Err(e.message())
   }
-  // Cap initial full-history pagination at `max_initial_sync_messages` (500): if an account already
-  // has >= 500 messages stored locally and is still holding a resumable `full:<hid>|page:<tok>` cursor,
+  // Cap initial full-history pagination at `max_initial_sync_messages` (300): if an account already
+  // has >= 300 messages stored locally and is still holding a resumable `full:<hid>|page:<tok>` cursor,
   // immediately promote it to incremental `GmailHistory(<hid>)` instead of crawling years of archive.
   match extract_gmail_full_cursor_hid(account.cursor) {
     Some(hid) if self.store.count_account_messages(account_id).unwrap_or(0) >= max_initial_sync_messages => {
@@ -1089,8 +1084,15 @@ pub fn AppBackend::sync_account(
     }
     _ => ()
   }
-  let _ = self.store.update_sync_status(account_id, .Syncing, now_ms=now_ms)
-  emit(.SyncStatusChanged(account_id, .Syncing))
+  let initial_done = self.store.get_account_initial_sync_done(account_id).unwrap_or(false)
+  let effective_quiet = quiet &&
+  initial_done &&
+  account.cursor is Some(_) &&
+  extract_gmail_full_cursor_hid(account.cursor) is None
+  if !effective_quiet {
+    let _ = self.store.update_sync_status(account_id, .Syncing, now_ms=now_ms)
+    emit(.SyncStatusChanged(account_id, .Syncing))
+  }
 
   let provider = match self.build_provider(account, now_ms) {
     Ok(p) => p
@@ -1108,7 +1110,13 @@ pub fn AppBackend::sync_account(
       let seq = self.next_download
       self.downloads.set(account_id, seq)
       let job = SyncDownload::{
-        account, seq, base_url, token, limit: if account.cursor is None { 5 } else { 20 }, spam_only: false,
+        account,
+        seq,
+        base_url,
+        token,
+        limit: if account.cursor is None { 5 } else { 20 },
+        spam_only: false,
+        quiet: effective_quiet,
       }
       if start(job) {
         return Ok(0)
@@ -1118,7 +1126,6 @@ pub fn AppBackend::sync_account(
     }
     _ => ()
   }
-  let initial_done = self.store.get_account_initial_sync_done(account_id).unwrap_or(false)
   let mut cur_cursor = account.cursor
   let mut total_hydrated = 0
   let mut page = 0
@@ -1128,7 +1135,7 @@ pub fn AppBackend::sync_account(
       Err(e) => return self.sync_failed(account_id, sync_error(e), now_ms, emit)
     }
     let last = !batch.has_more || page + 1 == max_sync_pages_per_round
-    let n = self.apply_sync_page(account, initial_done, batch, last, now_ms, emit)?
+    let n = self.apply_sync_page(account, initial_done, batch, last, now_ms, emit, quiet=effective_quiet)?
     total_hydrated = total_hydrated + n
     if last { break }
     cur_cursor = batch.next_cursor
@@ -1221,16 +1228,16 @@ fn AppBackend::finish_download(
     }
   }
   let initial_done = self.store.get_account_initial_sync_done(aid).unwrap_or(false)
-  let n = self.apply_sync_page(account, initial_done, batch, !keep_paging, now_ms, emit)?
+  let n = self.apply_sync_page(account, initial_done, batch, !keep_paging, now_ms, emit, quiet=page.quiet)?
   if keep_paging {
-    let _ = self.sync_account(aid, now_ms, emit)
+    let _ = self.sync_account(aid, now_ms, emit, quiet=page.quiet)
   }
   Ok(n)
 }
 
 fn AppBackend::apply_sync_page(
   self : AppBackend, account : mail_core::Account, initial_done : Bool, batch : mail_proto::SyncBatch,
-  last : Bool, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit,
+  last : Bool, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit, quiet~ : Bool = false,
 ) -> Result[Int, String] {
   let account_id = account.id
   let reached_end = !batch.has_more
@@ -1248,6 +1255,9 @@ fn AppBackend::apply_sync_page(
     hydrated.push(m)
   }
 
+  let has_data_changes = !hydrated.is_empty() || !batch.deleted_ids.is_empty()
+  let cursor_changed = batch.next_cursor != account.cursor
+
   if !hydrated.is_empty() {
     match self.store.upsert_messages(hydrated, now_ms=now_ms) {
       Ok(_) => ()
@@ -1264,22 +1274,24 @@ fn AppBackend::apply_sync_page(
       Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
     }
   }
-  match self.store.update_cursor(account_id, batch.next_cursor, now_ms=now_ms) {
-    Ok(_) => ()
-    Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
+  if cursor_changed || !quiet {
+    match self.store.update_cursor(account_id, batch.next_cursor, now_ms=now_ms) {
+      Ok(_) => ()
+      Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
+    }
   }
   if !initial_done && reached_end && !batch.full_reset {
     let _ = self.store.set_account_initial_sync_done(account_id, true, now_ms=now_ms)
   }
   self.sync_retry_at.remove(account_id)
-  if last {
+  if last && (!quiet || account.status != .Idle) {
     let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
     emit(.SyncStatusChanged(account_id, .Idle))
   }
 
-  if reached_end {
-    let _=self.store.put_meta("sync:"+account_id,now_ms.to_string())
-    let _=self.store.put_meta("last_sync_at_ms",now_ms.to_string())
+  if reached_end && (!quiet || has_data_changes || cursor_changed) {
+    let _ = self.store.put_meta("sync:" + account_id, now_ms.to_string())
+    let _ = self.store.put_meta("last_sync_at_ms", now_ms.to_string())
   }
   // Emit OS notifications ONLY for newly arrived non-bulk unread Inbox messages on unmuted accounts
   // after initial sync is complete.
@@ -1294,7 +1306,9 @@ fn AppBackend::apply_sync_page(
     self.notifier.show_notice(tid, title, body, tid, silent=false)
   }
 
-  emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  if !quiet || has_data_changes || account.status != .Idle {
+    emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  }
   Ok(hydrated.length())
 }
 
@@ -1339,7 +1353,7 @@ fn AppBackend::sync_spam_folder(
     let _ = self.store.update_sync_status(acc.id, .Syncing, now_ms=now_ms)
     emit(.SyncStatusChanged(acc.id, .Syncing))
     let job = SyncDownload::{
-      account: acc, seq, base_url, token, limit: 25, spam_only: true,
+      account: acc, seq, base_url, token, limit: 25, spam_only: true, quiet: false,
     }
     if !start(job) {
       self.downloads.remove(acc.id)
@@ -1355,16 +1369,17 @@ pub fn AppBackend::sync_all(
   only_account_id : Option[String],
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
+  quiet~ : Bool = false,
 ) -> Unit {
   match only_account_id {
     Some(aid) => {
-      let _ = self.sync_account(aid, now_ms, emit)
+      let _ = self.sync_account(aid, now_ms, emit, quiet=quiet)
     }
     None =>
     match self.store.list_accounts() {
       Ok(accounts) => {
         for acc in accounts {
-          let _ = self.sync_account(acc.id, now_ms, emit)
+          let _ = self.sync_account(acc.id, now_ms, emit, quiet=quiet)
         }
       }
       Err(_) => ()

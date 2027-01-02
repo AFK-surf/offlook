@@ -1,10 +1,10 @@
 ///| Account onboarding card, full async account-binding state machine, account management dialog,
 ///| Compose dialog (`C`), Keyboard Shortcuts dialog (`?`), and Comma Toaster host.
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "invar_icons"
 import "mail_core"
 import "ui"
 import "view"
@@ -405,7 +405,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
           fn() { state.compose_from_menu_open.set(!state.compose_from_menu_open.untracked()) },
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
           size=comma_ui::Size::Xs,
-          trailing=comma_icons::outlined_chevron_down_small,
+          trailing=iv_comma_icon(invar_icons::chevron_down()),
         )
 
         comma_ui::menu_node(
@@ -695,7 +695,7 @@ fn add_provider_picker(parent : view::View, state : MailUiState) -> Unit {
       .gap(view::Live::Is(6.0))
       .padding(view::Live::Is((2.0, 8.0, 2.0, 0.0)))
 
-      let _ = comma_ui::icon_node(note, comma_icons::outlined_key_2, 14.0, fn() { comma_ui::colors().fg_quaternary })
+      let _ = iv_icon_node(note, invar_icons::key(), 14.0, fn() { comma_ui::colors().text_tertiary })
       let _ = comma_ui::text_node(
         note,
         fn() { "登录令牌仅存入系统钥匙串，不上传至任何第三方服务器。" },
@@ -741,7 +741,7 @@ fn provider_option_row(
         let _ = comma_ui::text_node(copy, fn() { desc }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary }, one_line=true)
       })
 
-      let _ = comma_ui::icon_node(row, comma_icons::outlined_chevron_right_small, 16.0, fn() { comma_ui::colors().fg_quaternary })
+      let _ = iv_icon_node(row, invar_icons::chevron_right(), 16.0, fn() { comma_ui::colors().text_tertiary })
       comma_ui::ring_node(row, ink=comma_ui::focus_ink_brand())
     },
   )
@@ -760,7 +760,7 @@ fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAc
     let _ = col.box(fn(status_row : view::View) -> Unit {
       let _ = status_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
       provider_icon_badge(status_row, kind, size=28.0)
-      let spin = comma_ui::icon_node(status_row, comma_icons::outlined_loader, 16.0, fn() { comma_ui::colors().button_primary_bg })
+      let spin = iv_icon_node(status_row, invar_icons::loader(), 16.0, fn() { comma_ui::colors().button_primary_bg })
       ui::cycle_spin(spin, 1000.0)
       let _ = comma_ui::text_node(
         status_row,
@@ -772,7 +772,7 @@ fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAc
 
     let _ = col.box(fn(note : view::View) -> Unit {
       let _ = note.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
-      let _ = comma_ui::icon_node(note, comma_icons::outlined_key_2, 14.0, fn() { comma_ui::colors().fg_quaternary })
+      let _ = iv_icon_node(note, invar_icons::key(), 14.0, fn() { comma_ui::colors().text_tertiary })
       let _ = comma_ui::text_node(
         note,
         fn() { "授权完成后会自动回到 Offlook，令牌仅存入系统钥匙串。" },
@@ -789,7 +789,7 @@ fn add_oauth_waiting_step(parent : view::View, state : MailUiState, kind : AddAc
         fn() { state.oauth_show_custom.set(!state.oauth_show_custom.untracked()) },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        trailing=comma_icons::outlined_chevron_down_small,
+        trailing=iv_comma_icon(invar_icons::chevron_down()),
         height=28.0,
         words=comma_tokens::type_mini,
       )
@@ -926,7 +926,7 @@ fn add_imap_form(parent : view::View, state : MailUiState) -> Unit {
         fn() { state.imap_show_advanced.set(!state.imap_show_advanced.untracked()) },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        trailing=comma_icons::outlined_chevron_down_small,
+        trailing=iv_comma_icon(invar_icons::chevron_down()),
         height=28.0,
         words=comma_tokens::type_mini,
       )
@@ -1035,7 +1035,7 @@ fn add_connecting_step(parent : view::View, state : MailUiState, email : String)
     let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
     let _ = col.box(fn(row : view::View) -> Unit {
       let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
-      let spin = comma_ui::icon_node(row, comma_icons::outlined_loader, 16.0, fn() { comma_ui::colors().button_primary_bg })
+      let spin = iv_icon_node(row, invar_icons::loader(), 16.0, fn() { comma_ui::colors().button_primary_bg })
       ui::cycle_spin(spin, 1000.0)
       let _ = comma_ui::text_node(row, fn() { "正在连接并验证 \{email}…" }, role=comma_tokens::type_small, ink=fn() { comma_ui::colors().text_primary })
     })

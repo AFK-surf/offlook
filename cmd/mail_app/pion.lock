@@ -149,6 +149,20 @@ rev = "504f476ffed87a2e3307b382f2a0ebd9bf34d75d"
 subdir = "packages/ical"
 
 [[package]]
+name = "invar_icons"
+git = "https://github.com/AFK-surf/invar-ui.git"
+ref = "rev:759cb301a07009874ced3837cb1ab811ed26316a"
+rev = "759cb301a07009874ced3837cb1ab811ed26316a"
+subdir = "packages/invar_icons"
+
+[[package]]
+name = "invar_logos"
+git = "https://github.com/AFK-surf/invar-ui.git"
+ref = "rev:759cb301a07009874ced3837cb1ab811ed26316a"
+rev = "759cb301a07009874ced3837cb1ab811ed26316a"
+subdir = "packages/invar_logos"
+
+[[package]]
 name = "jpeg"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:504f476ffed87a2e3307b382f2a0ebd9bf34d75d"

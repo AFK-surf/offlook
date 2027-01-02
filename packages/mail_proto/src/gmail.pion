@@ -35,7 +35,7 @@ pub fn GmailConfig::new(
   base_url~ : String = GMAIL_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
   max_history_pages~ : Int = GMAIL_MAX_PAGES,
-  initial_sync_days~ : Int = 90,
+  initial_sync_days~ : Int = 30,
 ) -> GmailConfig {
   GmailConfig::{
     account_id,
