@@ -828,8 +828,8 @@ pub fn main(world : World) -> Int {
       }
     })
 
-    // 60-second background incremental sync timer (coalesced with manual sync).
-    schedule_repeating(root, 60000.0, fn() -> Unit {
+    // 15-second quiet background incremental sync timer (coalesced with manual sync).
+    schedule_repeating(root, 15000.0, fn() -> Unit {
       let _ = request_coalesced_sync(tray_rt, send_sync)
     })
 

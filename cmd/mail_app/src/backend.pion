@@ -19,7 +19,7 @@ import "strs"
 
 pub let undo_remote_window_ms : Int64 = 5000L
 let max_sync_pages_per_round : Int = 10
-let max_initial_sync_messages : Int = 300
+let max_initial_sync_messages : Int = 100
 let max_send_retries : Int = 3
 let max_pending_action_retries : Int = 5
 let max_remote_image_bytes : Int = 10 * 1024 * 1024
@@ -1288,7 +1288,7 @@ pub fn AppBackend::sync_account(
         seq,
         base_url,
         token,
-        limit: if account.provider == .Outlook { 50 } else if account.cursor is None { 5 } else { 20 },
+        limit: if account.provider == .Outlook { 50 } else if account.cursor is None { 15 } else { 50 },
         now_ms,
         spam_only: false,
         quiet: effective_quiet,
@@ -1386,6 +1386,7 @@ fn AppBackend::finish_download(
     return Ok(hydrated.length())
   }
   let mut keep_paging = page.more
+  let mut promoted_to_history = false
   if keep_paging {
     let existing = self.store.count_account_messages(aid).unwrap_or(0)
     if existing + batch.messages.length() >= max_initial_sync_messages {
@@ -1397,6 +1398,7 @@ fn AppBackend::finish_download(
             has_more: false,
           }
           keep_paging = false
+          promoted_to_history = true
         }
         None => ()
       }
@@ -1406,6 +1408,8 @@ fn AppBackend::finish_download(
   let n = self.apply_sync_page(account, initial_done, batch, !keep_paging, now_ms, emit, quiet=page.quiet)?
   if keep_paging {
     let _ = self.sync_account(aid, now_ms, emit, quiet=page.quiet)
+  } else if promoted_to_history {
+    let _ = self.sync_account(aid, now_ms, emit, quiet=true)
   } else if account.provider == .Outlook && self.store.timestamp("spam_backfill:" + aid) == 0L {
     self.sync_spam_folder(Some(aid), false, now_ms, emit)
   }
