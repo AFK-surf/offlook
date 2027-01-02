@@ -936,12 +936,28 @@ pub fn ImapSmtpProvider::archive_message(
   self.imap_move_to_folder(remote_id, self.config.archive_folder)
 }
 
+///| Restores an archived IMAP message back to `inbox_folder`.
+pub fn ImapSmtpProvider::unarchive_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.imap_move_to_folder(remote_id, self.config.inbox_folder)
+}
+
 ///| Moves an IMAP message into `trash_folder` via `UID MOVE` (or safe `UID COPY` + `\Deleted` + `UID EXPUNGE`).
 pub fn ImapSmtpProvider::trash_message(
   self : ImapSmtpProvider,
   remote_id : String,
 ) -> Result[Unit, ProtoError] {
   self.imap_move_to_folder(remote_id, self.config.trash_folder)
+}
+
+///| Restores a trashed IMAP message back to `inbox_folder`.
+pub fn ImapSmtpProvider::untrash_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.imap_move_to_folder(remote_id, self.config.inbox_folder)
 }
 
 ///| Moves an IMAP message into `spam_folder` via `UID MOVE` (or safe `UID COPY` + `\Deleted` + `UID EXPUNGE`).

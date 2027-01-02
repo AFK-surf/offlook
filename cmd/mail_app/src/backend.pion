@@ -1379,7 +1379,7 @@ fn AppBackend::finish_download(
     if !hydrated.is_empty() {
       let _ = self.store.upsert_messages(hydrated, now_ms=now_ms)
     }
-    let _ = self.store.put_meta("spam_backfill:" + aid, now_ms.to_string())
+    let _ = self.store.put_meta("secondary_backfill_v2:" + aid, now_ms.to_string())
     let _ = self.store.update_sync_status(aid, .Idle, now_ms=now_ms)
     emit(.SyncStatusChanged(aid, .Idle))
     emit(.SnapshotUpdated(self.snapshot(now_ms)))
@@ -1410,7 +1410,7 @@ fn AppBackend::finish_download(
     let _ = self.sync_account(aid, now_ms, emit, quiet=page.quiet)
   } else if promoted_to_history {
     let _ = self.sync_account(aid, now_ms, emit, quiet=true)
-  } else if account.provider == .Outlook && self.store.timestamp("spam_backfill:" + aid) == 0L {
+  } else if account.provider == .Outlook && self.store.timestamp("secondary_backfill_v2:" + aid) == 0L {
     self.sync_spam_folder(Some(aid), false, now_ms, emit)
   }
   Ok(n)
@@ -1520,7 +1520,7 @@ fn AppBackend::sync_spam_folder(
     if acc.provider == .Imap || self.downloads.contains(acc.id) {
       continue
     }
-    if !force && self.store.timestamp("spam_backfill:" + acc.id) > 0L {
+    if !force && self.store.timestamp("secondary_backfill_v2:" + acc.id) > 0L {
       continue
     }
     let provider = match self.build_provider(acc, now_ms) {
@@ -1955,7 +1955,9 @@ pub fn AppBackend::tick(
             for mid in pa.remote_ids {
               let res = match pa.action {
                 "archive" => prov.archive_message(mid)
+                "unarchive" => prov.unarchive_message(mid)
                 "trash" => prov.trash_message(mid)
+                "untrash" => prov.untrash_message(mid)
                 "spam" => prov.spam_message(mid)
                 "unspam" => prov.unspam_message(mid)
                 "star" | "unstar" => prov.set_starred(mid, pa.action == "star")
@@ -2135,16 +2137,17 @@ pub fn AppBackend::handle_command(
       self.active_folder = folder
       self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
-      if folder == .Spam {
+      if folder == .Spam || folder == .Sent || folder == .Archive || folder == .Drafts || folder == .Trash {
         self.sync_spam_folder(self.active_account_id, false, now_ms, emit)
-      } else if folder == .Sent || folder == .Archive || folder == .Drafts {
-        self.sync_spam_folder(self.active_account_id, false, now_ms, emit, only_outlook=true)
       }
     }
     .SelectStarred(on) => {
       self.starred_only = on
       self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
+      if on {
+        self.sync_spam_folder(self.active_account_id, false, now_ms, emit)
+      }
     }
     .SelectThread(tid) => {
       self.selected_thread_id = Some(tid)
@@ -2174,7 +2177,7 @@ pub fn AppBackend::handle_command(
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SyncNow(aid) => {
-      if self.active_folder == .Spam {
+      if self.active_folder == .Spam || self.active_folder == .Sent || self.active_folder == .Archive || self.active_folder == .Drafts || self.active_folder == .Trash || self.starred_only {
         self.sync_spam_folder(aid, true, now_ms, emit)
       } else {
         self.sync_all(aid, now_ms, emit)
@@ -2182,8 +2185,18 @@ pub fn AppBackend::handle_command(
     }
     .ArchiveThreads(tids) => {
       let targets : Array[(String, String)] = []
+      let mut all_archive = !tids.is_empty()
+      let mut all_trash = !tids.is_empty()
       for tid in tids {
         self.notifier.cancel_notice(tid)
+        match self.store.get_thread_folder(tid) {
+          Ok(Some(.Archive)) => all_trash = false
+          Ok(Some(.Trash)) => all_archive = false
+          _ => {
+            all_archive = false
+            all_trash = false
+          }
+        }
         match self.store.get_thread_message_ids(tid) {
           Ok(pairs) => {
             for p in pairs {
@@ -2193,8 +2206,15 @@ pub fn AppBackend::handle_command(
           Err(_) => ()
         }
       }
+      let (remote_act, res) = if all_archive {
+        ("unarchive", self.store.restore_threads_to_inbox(tids, "unarchive", now_ms=now_ms, undo_ttl_ms=undo_remote_window_ms))
+      } else if all_trash {
+        ("untrash", self.store.restore_threads_to_inbox(tids, "untrash", now_ms=now_ms, undo_ttl_ms=undo_remote_window_ms))
+      } else {
+        ("archive", self.store.archive_threads(tids, now_ms=now_ms, undo_ttl_ms=undo_remote_window_ms))
+      }
       // 5000ms undo_log TTL aligns 1:1 with 5000ms persistent pending_actions deadline (P0-4).
-      match self.store.archive_threads(tids, now_ms=now_ms, undo_ttl_ms=undo_remote_window_ms) {
+      match res {
         Ok(uid) =>
         if uid > 0L {
           let grouped = group_targets_by_account(targets)
@@ -2204,7 +2224,7 @@ pub fn AppBackend::handle_command(
                 let _ = self.store.enqueue_pending_action(
                   uid,
                   aid,
-                  "archive",
+                  remote_act,
                   mids,
                   now_ms + undo_remote_window_ms,
                   now_ms,
@@ -2214,7 +2234,7 @@ pub fn AppBackend::handle_command(
             }
           }
         }
-        Err(e) => emit(.ErrorRaised("归档失败：" + e.message()))
+        Err(e) => emit(.ErrorRaised((if all_archive || all_trash { "移回收件箱失败：" } else { "归档失败：" }) + e.message()))
       }
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }

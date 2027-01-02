@@ -90,6 +90,18 @@ pub fn MailProvider::archive_message(
   }
 }
 
+///| Restores an archived remote message back to Inbox.
+pub fn MailProvider::unarchive_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.unarchive_message(remote_id)
+    Graph(p) => p.unarchive_message(remote_id)
+    ImapSmtp(p) => p.unarchive_message(remote_id)
+  }
+}
+
 ///| Moves or flags the remote message as Trash.
 pub fn MailProvider::trash_message(
   self : MailProvider,
@@ -99,6 +111,18 @@ pub fn MailProvider::trash_message(
     Gmail(p) => p.trash_message(remote_id)
     Graph(p) => p.trash_message(remote_id)
     ImapSmtp(p) => p.trash_message(remote_id)
+  }
+}
+
+///| Restores a trashed remote message back to Inbox.
+pub fn MailProvider::untrash_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.untrash_message(remote_id)
+    Graph(p) => p.untrash_message(remote_id)
+    ImapSmtp(p) => p.untrash_message(remote_id)
   }
 }
 

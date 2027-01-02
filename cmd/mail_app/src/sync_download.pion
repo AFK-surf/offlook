@@ -44,7 +44,7 @@ fn SyncDownload::fetch(self : SyncDownload, tls : mail_proto::TlsOptions) -> Syn
         let cfg = mail_proto::GmailConfig::new(
           a.id, a.email, self.token, tls, account_name=a.display_name, base_url=self.base_url,
         )
-        mail_proto::GmailProvider::new(cfg).fetch_spam_messages(self.limit)
+        mail_proto::GmailProvider::new(cfg).fetch_secondary_folders(self.limit)
       }
       .Outlook => {
         let cfg = mail_proto::GraphConfig::new(
@@ -213,7 +213,9 @@ fn RemoteActionJob::run(self : RemoteActionJob, tls : mail_proto::TlsOptions) ->
     for mid in remote_ids {
       let res = match self.action {
         "archive" => prov.archive_message(mid)
+        "unarchive" => prov.unarchive_message(mid)
         "trash" => prov.trash_message(mid)
+        "untrash" => prov.untrash_message(mid)
         "spam" => prov.spam_message(mid)
         "unspam" => prov.unspam_message(mid)
         "star" | "unstar" => prov.set_starred(mid, self.action == "star")
