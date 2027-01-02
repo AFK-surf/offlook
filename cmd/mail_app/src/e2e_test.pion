@@ -1026,12 +1026,22 @@ test "R2 regression scenarios A-G: paginated initial sync, 5s undo TTL, restart-
       if visible.active_messages.is_empty() || !visible.active_messages[0].body_text.contains("historic unread mail") {
         return Err("local selection blocked by pending second page")
       }
-      let mut job_idx = 1
-      while job_idx < jobs.length() && job_idx < 5 {
+      let interrupted = SyncPage::{
+        ..first_page, seq: jobs[1].seq, data: Err(sync_error(.Http(403, "rateLimitExceeded"))),
+      }
+      if backend.finish_download(interrupted, 1310L, emit) is Ok(_) {
+        return Err("rate-limited page accepted")
+      }
+      backend.sync_all(None, 1320L, emit)
+      if jobs.length() != 3 || jobs[2].account.cursor != jobs[1].account.cursor {
+        return Err("retry did not resume from the last saved cursor")
+      }
+      let mut job_idx = 2
+      while job_idx < jobs.length() && job_idx < 6 {
         let _ = backend.finish_download(jobs[job_idx].fetch(tls), 1350L, emit)?
         job_idx = job_idx + 1
       }
-      if jobs.length() != 4 || backend.snapshot(1360L).active_messages.is_empty() {
+      if jobs.length() != 5 || backend.snapshot(1360L).active_messages.is_empty() {
         return Err("loading more pages lost selection")
       }
       backend.download = None

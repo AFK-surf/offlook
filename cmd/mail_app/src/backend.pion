@@ -1042,35 +1042,35 @@ fn AppBackend::apply_sync_page(
   let account_id = account.id
   let reached_end = !batch.has_more
   let new_notify_candidates : Array[mail_core::Message] = []
-    let may_notify = initial_done && !batch.full_reset && !account.muted
-    let hydrated : Array[mail_core::Message] = []
-    for raw_msg in batch.messages {
-      let m = hydrate_message_invite(raw_msg, account.email)
-      if may_notify && m.folder == .Inbox && m.unread && !m.is_bulk {
-        let existed = self.store.has_message(account_id, m.id).unwrap_or(false)
-        if !existed {
-          new_notify_candidates.push(m)
-        }
+  let may_notify = initial_done && !batch.full_reset && !account.muted
+  let hydrated : Array[mail_core::Message] = []
+  for raw_msg in batch.messages {
+    let m = hydrate_message_invite(raw_msg, account.email)
+    if may_notify && m.folder == .Inbox && m.unread && !m.is_bulk {
+      let existed = self.store.has_message(account_id, m.id).unwrap_or(false)
+      if !existed {
+        new_notify_candidates.push(m)
       }
-      hydrated.push(m)
     }
+    hydrated.push(m)
+  }
 
-    if !hydrated.is_empty() {
-      match self.store.upsert_messages(hydrated, now_ms=now_ms) {
-        Ok(_) => ()
-        Err(e) => {
-          let _ = self.store.update_sync_status(account_id, .Error(e.message()), now_ms=now_ms)
-          emit(.SyncStatusChanged(account_id, .Error(e.message())))
-          return Err(e.message())
-        }
+  if !hydrated.is_empty() {
+    match self.store.upsert_messages(hydrated, now_ms=now_ms) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = self.store.update_sync_status(account_id, .Error(e.message()), now_ms=now_ms)
+        emit(.SyncStatusChanged(account_id, .Error(e.message())))
+        return Err(e.message())
       }
     }
-    if !batch.deleted_ids.is_empty() {
-      match self.store.delete_messages(batch.deleted_ids, account_id=Some(account_id)) {
-        Ok(_) => ()
-        Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
-      }
+  }
+  if !batch.deleted_ids.is_empty() {
+    match self.store.delete_messages(batch.deleted_ids, account_id=Some(account_id)) {
+      Ok(_) => ()
+      Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
     }
+  }
   match self.store.update_cursor(account_id, batch.next_cursor, now_ms=now_ms) {
     Ok(_) => ()
     Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
@@ -1079,8 +1079,8 @@ fn AppBackend::apply_sync_page(
     let _ = self.store.set_account_initial_sync_done(account_id, true, now_ms=now_ms)
   }
   if last {
-  let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
-  emit(.SyncStatusChanged(account_id, .Idle))
+    let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
+    emit(.SyncStatusChanged(account_id, .Idle))
   }
 
   if reached_end {

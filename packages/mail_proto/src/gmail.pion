@@ -66,11 +66,12 @@ fn validate_gmail_remote_id(remote_id : String) -> Result[String, ProtoError] {
 ///| Gmail REST API v1 client implementing the `MailProvider` contract.
 pub struct GmailProvider {
   pub config : GmailConfig
+  mut next_full_read_ms : Int64
 }
 
 ///|
 pub fn GmailProvider::new(config : GmailConfig) -> GmailProvider {
-  GmailProvider::{ config }
+  GmailProvider::{ config, next_full_read_ms: 0L }
 }
 
 fn GmailProvider::gmail_request(
@@ -425,12 +426,22 @@ fn gmail_max_history_id(cur : Option[String], cand : Option[String]) -> Option[S
   }
 }
 
+// Full reads cost 60 of 6000 units per user per minute. Leave room for interactive requests.
+fn gmail_read_delay(next_ms : Int64, now_ms : Int64) -> Int {
+  if next_ms > now_ms { (next_ms - now_ms).to_int() } else { 0 }
+}
+
 fn GmailProvider::gmail_fetch_message(
   self : GmailProvider,
   remote_id : String,
 ) -> Result[Option[(mail_core::Message, Option[String])], ProtoError] {
   let safe_id = validate_gmail_remote_id(remote_id)?
   let path = "/gmail/v1/users/me/messages/" + url::percent_encode(safe_id, url::EncodeSet::Component) + "?format=full"
+  if self.config.base_url == GMAIL_DEFAULT_BASE_URL && self.config.tls.source is .OsWorld(w) {
+    let delay = gmail_read_delay(self.next_full_read_ms, monotonic_ms())
+    if delay > 0 { sleep_ms(w, delay) }
+    self.next_full_read_ms = monotonic_ms() + 800L
+  }
   let resp = self.gmail_request("GET", path, "")?
   if resp.status == 404 {
     return Ok(None)

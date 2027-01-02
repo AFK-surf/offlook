@@ -388,6 +388,33 @@ test "oauth2 pkce exchange_code, refresh-only keyring (<2560B), cold restart ref
   let _ = url::EncodeSet::Component
 }
 
+test "retry an interrupted GET once within its deadline without replaying writes or auth errors" {
+  let mut attempts = 0
+  let read = fn(ms : Int) -> Result[Int, ProtoError] {
+    assert(ms > 0 && ms <= 5000)
+    attempts = attempts + 1
+    if attempts == 1 { Err(.Transport("tls13 handshake unexpected EOF")) } else { Ok(200) }
+  }
+  assert(http_with_eof_retry("GET", 5000, read) == Ok(200))
+  assert(attempts == 2)
+  for method in ["GET", "POST", "PATCH", "DELETE"] {
+    attempts = 0
+    let fail = fn(_ms : Int) -> Result[Int, ProtoError] {
+      attempts = attempts + 1
+      Err(.Transport("unexpected EOF"))
+    }
+    assert(http_with_eof_retry(method, 5000, fail) is Err(_))
+    assert(attempts == (if method == "GET" { 2 } else { 1 }))
+  }
+  attempts = 0
+  let denied = fn(_ms : Int) -> Result[Int, ProtoError] {
+    attempts = attempts + 1
+    Err(.Auth("unauthorized"))
+  }
+  assert(http_with_eof_retry("GET", 5000, denied) is Err(_))
+  assert(attempts == 1)
+}
+
 test "decode_body_bytes sniffs GBK without explicit charset header" {
   // Real GBK bytes for "你好，离线邮件客户端！"
   let gbk_bytes = match base64::decode("xOO6w6OswOvP39PKvP6/zbuntsujoQ==") {
