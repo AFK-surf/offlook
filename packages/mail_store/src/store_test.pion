@@ -1576,7 +1576,7 @@ test "mark_all_read_in_scope enforces updated_at watermark, is:read guard, cross
     _ => panic("missing acc-1 after clear")
   }
   assert(store.rename_account("nonexistent", "X", now_ms=2100L) is Err(StoreError::NotFound(_)))
-  assert(store.schema_version() == Ok(3L))
+  assert(store.schema_version() == Ok(current_schema_version))
 
   let _ = store.close()
 }
@@ -2041,32 +2041,33 @@ test "PR13 R3 P1-1: starred MarkAllRead matches visible scope across (a) read st
   // Unstarred unread Inbox thread D (must NEVER be touched by starred mark-all-read)
   assert(store.upsert_messages([mk("d1", "<d1@ex>", None, .Inbox, "kenji@example.com", "Thread D", true, false, 1500L)], now_ms=1500L).is_ok())
 
-  // --- Verify (a) & (b): Inbox + starred_only=true ---
-  let snap_inbox = match store.query_snapshot(Some("acc-p1"), .Inbox, "", None, 2000L) {
+  // --- Verify (a) & (b): Global cross-folder starred_only=true includes Thread C (starred archived parent + unread inbox reply) ---
+  let snap_starred = match store.query_snapshot(Some("acc-p1"), .Inbox, "", None, 2000L, starred_only=true) {
     Ok(s) => s
     Err(e) => panic(e.message())
   }
   let mut visible_starred_unread = 0
-  for th in snap_inbox.threads {
+  for th in snap_starred.threads {
     if th.starred && th.unread_count > 0 {
       visible_starred_unread = visible_starred_unread + 1
     }
   }
-  assert(visible_starred_unread == 2)
+  assert(visible_starred_unread == 3)
 
   let (uid_ab, ch_ab) = match
-  store.mark_all_read_in_scope(.Inbox, Some("acc-p1"), "", snap_inbox.snapshot_watermark_ms, now_ms=2000L, undo_ttl_ms=5000L, starred_only=true) {
+  store.mark_all_read_in_scope(.Inbox, Some("acc-p1"), "", snap_starred.snapshot_watermark_ms, now_ms=2000L, undo_ttl_ms=5000L, starred_only=true) {
     Ok(r) => r
     Err(e) => panic(e.message())
   }
-  assert(ch_ab.length() == 2)
+  assert(ch_ab.length() == 3)
   assert(!is_msg_unread(store, "acc-p1", "a2"))
   assert(!is_msg_unread(store, "acc-p1", "b1"))
-  assert(is_msg_unread(store, "acc-p1", "c2"))
+  assert(!is_msg_unread(store, "acc-p1", "c2"))
   assert(is_msg_unread(store, "acc-p1", "d1"))
   assert(store.undo_by_id(uid_ab, 2500L) == Ok(true))
   assert(is_msg_unread(store, "acc-p1", "a2"))
   assert(is_msg_unread(store, "acc-p1", "b1"))
+  assert(is_msg_unread(store, "acc-p1", "c2"))
 
   // --- Verify (c): Search `from:kenji` + starred_only=true ---
   let snap_kenji = match store.query_snapshot(Some("acc-p1"), .Inbox, "from:kenji", None, 3000L) {
@@ -2195,5 +2196,80 @@ test "PR13 R4 P1-1: starred mark_all_read ignores late-synced starred reply past
   assert(!is_msg_unread(store, "acc-r4", "s1"))
   assert(is_msg_unread(store, "acc-r4", "u1"))
   assert(is_msg_unread(store, "acc-r4", "u2"))
+  let _ = store.close()
+}
+
+test "Migration v4 covering index list queries, global cross-folder starred, and SyncStatus::Retrying codec" {
+  let store = match MailStore::open_in_memory() {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  let acc = mail_core::Account::{
+    id: "acc-cov",
+    provider: .Gmail,
+    email: "cov@example.com",
+    display_name: "Cov",
+    local_label: "",
+    status: .Retrying("已达邮箱每分钟同步配额，后台稍后自动续传"),
+    cursor: None,
+    muted: false,
+  }
+  assert(store.upsert_account(acc).is_ok())
+  let loaded_acc = match store.get_account("acc-cov") {
+    Ok(Some(a)) => a
+    _ => panic("missing acc-cov")
+  }
+  assert(loaded_acc.status == .Retrying("已达邮箱每分钟同步配额，后台稍后自动续传"))
+
+  let m_inbox = mail_core::Message::{
+    id: "m-in",
+    account_id: "acc-cov",
+    folder: .Inbox,
+    message_id: "<m-in@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: mail_core::Address::new("Alice", "alice@example.org"),
+    to: [mail_core::Address::new("Cov", "cov@example.com")],
+    cc: [],
+    subject: "Inbox Thread",
+    body_text: "First inbox message snippet check",
+    body_html: Some("<p>Large HTML payload</p>"),
+    sent_at_ms: 1000L,
+    unread: true,
+    starred: false,
+    attachments: [],
+    invite: None,
+    ical_raw: None,
+    is_bulk: false,
+  }
+  let m_arch_star = mail_core::Message::{
+    ..m_inbox,
+    id: "m-arch",
+    folder: .Archive,
+    message_id: "<m-arch@example.com>",
+    subject: "Archived Starred Contract",
+    body_text: "Important archived starred body",
+    sent_at_ms: 2000L,
+    unread: true,
+    starred: true,
+  }
+  assert(store.upsert_messages([m_inbox, m_arch_star], now_ms=2000L).is_ok())
+
+  let inbox_snap = match store.query_snapshot(None, .Inbox, "", None, 2000L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  assert(inbox_snap.threads.length() == 1)
+  assert(inbox_snap.starred_count == 1)
+  assert(inbox_snap.synced_message_count == 2)
+
+  let star_snap = match store.query_snapshot(None, .Inbox, "", None, 2000L, starred_only=true) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  assert(star_snap.starred_only)
+  assert(star_snap.threads.length() == 1)
+  assert(star_snap.threads[0].folder == .Archive)
+  assert(star_snap.threads[0].subject == "Archived Starred Contract")
   let _ = store.close()
 }

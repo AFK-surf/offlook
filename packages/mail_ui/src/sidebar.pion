@@ -27,13 +27,7 @@ fn folder_unread_count(snap : mail_core::MailboxSnapshot, folder : mail_core::Fo
 }
 
 fn starred_thread_count(snap : mail_core::MailboxSnapshot) -> Int {
-  let mut n = 0
-  for t in snap.threads {
-    if t.starred {
-      n = n + 1
-    }
-  }
-  n
+  snap.starred_count
 }
 
 fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
@@ -113,6 +107,16 @@ pub fn sidebar_pane(
     }
     false
   })
+  let any_retrying = signals::broadcast_computed(fn(_) {
+    for a in state.snapshot.get().accounts {
+      match a.status {
+        .Retrying(_) => return true
+        .Error(msg) if mail_core::sync_error_is_transient(msg) => return true
+        _ => ()
+      }
+    }
+    false
+  })
 
   let _ = parent.box(fn(side : view::View) -> Unit {
     let _ = side
@@ -160,17 +164,33 @@ pub fn sidebar_pane(
         .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
       })
 
-      let sync_btn = comma_ui::button_node(
+      let sync_btn = comma_ui::icon_button_control_node(
         brand,
         fn() { if any_syncing.get() { "正在同步" } else { "同步邮件" } },
-        fn() { state.emit(.SyncNow(state.snapshot.untracked().active_account_id)) },
-        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-        size=comma_ui::Size::Xs,
-        leading=comma_icons::outlined_arrow_rotate_clockwise,
-        icon_only=true,
+        fn(_v : view::View) { state.emit(.SyncNow(state.effective_account_id_untracked())) },
+        width=28.0,
         height=28.0,
-        icon_side=15.0,
-        hover_ground=fn() { comma_ui::colors().sidebar_bg_item },
+        radius=comma_tokens::radius_md,
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let _ = b.ground(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if btn.pressed() || b.pointed() { c.sidebar_bg_item } else { 0L }
+          }))
+          b.switch_by(fn() { any_syncing.get() }, fn(slot : view::View, syncing : Bool) -> Unit {
+            let ic = comma_ui::icon_node(
+              slot,
+              comma_icons::outlined_arrow_rotate_clockwise,
+              15.0,
+              fn() {
+                let c = comma_ui::colors()
+                if syncing { c.button_primary_bg } else { c.sidebar_icon_secondary }
+              },
+            )
+            if syncing {
+              ui::cycle_spin(ic, 950.0)
+            }
+          })
+        },
       )
       comma_ui::tooltip_node(
         layer,
@@ -209,14 +229,8 @@ pub fn sidebar_pane(
             folders,
             "收件箱",
             comma_icons::outlined_arrow_inbox,
-            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Inbox },
-            fn() {
-              state.set_filter_starred(false)
-              state.sidebar_drawer_open.set(false)
-              if state.snapshot.untracked().active_folder != .Inbox {
-                state.emit(.SelectFolder(.Inbox))
-              }
-            },
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Inbox },
+            fn() { state.select_folder(.Inbox) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
             brand_badge=true,
           )
@@ -226,14 +240,8 @@ pub fn sidebar_pane(
             folders,
             "已加星",
             icon_star_outlined,
-            fn() { state.filter_starred.get() },
-            fn() {
-              state.set_filter_starred(true)
-              state.sidebar_drawer_open.set(false)
-              if state.snapshot.untracked().active_folder != .Inbox {
-                state.emit(.SelectFolder(.Inbox))
-              }
-            },
+            fn() { state.effective_starred_only() },
+            fn() { state.select_starred() },
             count=fn() { starred_thread_count(state.snapshot.get()) },
             brand_badge=false,
           )
@@ -243,12 +251,8 @@ pub fn sidebar_pane(
             folders,
             "草稿",
             comma_icons::outlined_file_text,
-            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Drafts },
-            fn() {
-              state.set_filter_starred(false)
-              state.sidebar_drawer_open.set(false)
-              state.emit(.SelectFolder(.Drafts))
-            },
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Drafts },
+            fn() { state.select_folder(.Drafts) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Drafts) },
           )
 
@@ -257,12 +261,8 @@ pub fn sidebar_pane(
             folders,
             "已发送",
             comma_icons::outlined_send,
-            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Sent },
-            fn() {
-              state.set_filter_starred(false)
-              state.sidebar_drawer_open.set(false)
-              state.emit(.SelectFolder(.Sent))
-            },
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Sent },
+            fn() { state.select_folder(.Sent) },
           )
 
           // 归档
@@ -270,12 +270,8 @@ pub fn sidebar_pane(
             folders,
             "归档",
             comma_icons::outlined_archive_1,
-            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Archive },
-            fn() {
-              state.set_filter_starred(false)
-              state.sidebar_drawer_open.set(false)
-              state.emit(.SelectFolder(.Archive))
-            },
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Archive },
+            fn() { state.select_folder(.Archive) },
           )
 
           // 回收站
@@ -283,12 +279,8 @@ pub fn sidebar_pane(
             folders,
             "回收站",
             comma_icons::outlined_trash_can,
-            fn() { !state.filter_starred.get() && state.snapshot.get().active_folder == .Trash },
-            fn() {
-              state.set_filter_starred(false)
-              state.sidebar_drawer_open.set(false)
-              state.emit(.SelectFolder(.Trash))
-            },
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Trash },
+            fn() { state.select_folder(.Trash) },
           )
         })
 
@@ -319,11 +311,11 @@ pub fn sidebar_pane(
             })
 
             // Show subtle "全部" reset link only when filtered to a single account
-            hdr.show(fn() { state.snapshot.get().active_account_id is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+            hdr.show(fn() { state.effective_account_id() is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
               let _ = comma_ui::button_node(
                 slot,
                 fn() { "全部" },
-                fn() { state.emit(.SelectAccount(None)) },
+                fn() { state.select_account(None) },
                 hierarchy=comma_ui::Hierarchy::LinkColor,
                 size=comma_ui::Size::Xs,
                 words=comma_tokens::type_mini,
@@ -348,6 +340,57 @@ pub fn sidebar_pane(
       },
       label="文件夹与账号",
       by_hand=true,
+    )
+
+    // Quiet live background sync progress strip (shown when syncing or waiting on rate-limit backoff)
+    side.pick(
+      fn() {
+        if any_syncing.get() {
+          1
+        } else if any_retrying.get() {
+          2
+        } else {
+          0
+        }
+      },
+      fn(sync_slot : view::View, mode : Int) -> Unit {
+        if mode > 0 {
+          let _ = sync_slot.box(fn(strip : view::View) -> Unit {
+            let _ = strip
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .shrink(view::Live::Is(0.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
+            .gap(view::Live::Is(6.0))
+
+            if mode == 1 {
+              let sp = comma_ui::icon_node(strip, comma_icons::outlined_loader, 12.0, fn() { comma_ui::colors().button_primary_bg })
+              ui::cycle_spin(sp, 1000.0)
+            }
+
+            let _ = strip.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = comma_ui::text_node(
+                lbl,
+                fn() {
+                  let n = state.snapshot.get().synced_message_count
+                  if mode == 1 {
+                    if n > 0 { "正在同步  已收 \{n} 封" } else { "正在后台同步邮件…" }
+                  } else {
+                    if n > 0 { "同步稍后继续  已收 \{n} 封" } else { "同步稍后自动继续" }
+                  }
+                },
+                role=comma_tokens::type_micro,
+                ink=fn() { comma_ui::colors().text_tertiary },
+                one_line=true,
+              )
+            })
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
     )
 
     // Quiet bottom footer bar: manage accounts, light/dark toggle, settings menu
@@ -429,7 +472,7 @@ fn sidebar_folder_row(
     parent,
     fn() { label },
     fn(_v : view::View) { on_press() },
-    fn(row : view::View, _b : headless::Button) -> Unit {
+    fn(row : view::View, b : headless::Button) -> Unit {
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -441,7 +484,7 @@ fn sidebar_folder_row(
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .ground(view::Live::By(fn() {
         let c = comma_ui::colors()
-        if active() {
+        if active() || b.pressed() {
           if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
         } else if row.pointed() {
           comma_ui::alpha(c.sidebar_bg_item, 0.45)
@@ -526,7 +569,7 @@ fn sidebar_account_row(
   aid : String,
   acct_sig : signals::Signal[mail_core::Account],
 ) -> Unit {
-  let is_active = fn() -> Bool { state.snapshot.get().active_account_id == Some(aid) }
+  let is_active = fn() -> Bool { state.effective_account_id() == Some(aid) }
   let unread = fn() -> Int { account_unread_count(state.snapshot.get(), aid) }
   let short_name_fn = fn() -> String {
     mail_core::account_short_name(state.snapshot.get().accounts, aid)
@@ -536,15 +579,14 @@ fn sidebar_account_row(
     parent,
     fn() { "\{short_name_fn()} \{acct_sig.get().email}" },
     fn(_v : view::View) {
-      let cur = state.snapshot.untracked().active_account_id
+      let cur = state.effective_account_id_untracked()
       if cur == Some(aid) {
-        state.emit(.SelectAccount(None))
+        state.select_account(None)
       } else {
-        state.emit(.SelectAccount(Some(aid)))
+        state.select_account(Some(aid))
       }
-      state.sidebar_drawer_open.set(false)
     },
-    fn(row : view::View, _b : headless::Button) -> Unit {
+    fn(row : view::View, b : headless::Button) -> Unit {
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -555,7 +597,7 @@ fn sidebar_account_row(
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .ground(view::Live::By(fn() {
         let c = comma_ui::colors()
-        if is_active() {
+        if is_active() || b.pressed() {
           if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
         } else if row.pointed() {
           comma_ui::alpha(c.sidebar_bg_item, 0.45)
@@ -601,17 +643,19 @@ fn sidebar_account_row(
         })
       })
 
-      // Right unread pill or error dot
+      // Right unread pill or genuine auth/permanent error dot (never mark rate-limit backoff as re-auth error)
       row.pick(
         fn() {
           match acct_sig.get().status {
-            .Error(_) => -1
+            .Error(msg) if !mail_core::sync_error_is_transient(msg) =>
+            if mail_core::sync_error_needs_reauth(msg) { -2 } else { -1 }
             _ => unread()
           }
         },
         fn(slot : view::View, badge_val : Int) -> Unit {
           if badge_val < 0 {
-            let _ = comma_ui::indicator_node(slot, comma_ui::Signal::Bad, label="需重新授权", size=1)
+            let err_label = if badge_val == -2 { "需重新授权" } else { "同步遇到问题" }
+            let _ = comma_ui::indicator_node(slot, comma_ui::Signal::Bad, label=err_label, size=1)
           } else if badge_val > 0 {
             let _ = slot.box(fn(pill : view::View) -> Unit {
               let _ = pill

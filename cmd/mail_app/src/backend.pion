@@ -420,8 +420,11 @@ pub struct AppBackend {
   pub microsoft_client_secret : String
   pub mut active_account_id : Option[String]
   pub mut active_folder : mail_core::FolderKind
+  pub mut starred_only : Bool
   pub mut search_text : String
   pub mut selected_thread_id : Option[String]
+  selected_by_scope : Map[String, String]
+  sync_retry_at : Map[String, (Int64, Int)]
   outbox_key:Option[Bytes]
   mut last_heartbeat:Int64
   mut last_external:Int64
@@ -456,6 +459,22 @@ pub fn AppBackend::open(
       return Err("无法初始化附件缓存目录：" + e.message())
     }
   }
+  // Normalize any legacy persisted transient/rate-limit errors (e.g. raw HTTP 403 rateLimitExceeded JSON)
+  // so reopening an existing DB never displays a false re-auth error before sync resumes.
+  match store.list_accounts() {
+    Ok(accts) => {
+      for acc in accts {
+        match acc.status {
+          .Error(raw) if mail_core::sync_error_is_transient(raw) => {
+            let clean = mail_core::format_sync_error_summary(raw)
+            let _ = store.update_sync_status(acc.id, .Retrying(clean), now_ms=0L)
+          }
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
   Ok(AppBackend::{
     outbox_key:load_outbox_key(creds),
     last_heartbeat:0L,
@@ -470,8 +489,11 @@ pub fn AppBackend::open(
     microsoft_client_secret: microsoft_client_secret.trim(),
     active_account_id: None,
     active_folder: .Inbox,
+    starred_only: false,
     search_text: "",
     selected_thread_id: None,
+    selected_by_scope: Map::new(),
+    sync_retry_at: Map::new(),
     pending_sends: [],
     delivered_notices: Map::new(),
     next_send_undo_id: -1L,
@@ -513,6 +535,22 @@ fn AppBackend::record_delivered_notice(self : AppBackend, account_id : String, t
   }
 }
 
+fn AppBackend::current_scope_key(self : AppBackend) -> String {
+  let f = if self.starred_only {
+    "starred"
+  } else {
+    match self.active_folder {
+      .Inbox => "inbox"
+      .Sent => "sent"
+      .Drafts => "drafts"
+      .Archive => "archive"
+      .Trash => "trash"
+    }
+  }
+  let a = self.active_account_id.unwrap_or("")
+  f + "|" + a
+}
+
 ///| Projects the current `MailboxSnapshot` and updates the OS unread badge.
 pub fn AppBackend::snapshot(self : AppBackend, now_ms : Int64) -> mail_core::MailboxSnapshot {
   let mut snap = match
@@ -522,9 +560,67 @@ pub fn AppBackend::snapshot(self : AppBackend, now_ms : Int64) -> mail_core::Mai
     self.search_text,
     self.selected_thread_id,
     now_ms,
+    starred_only=self.starred_only,
   ) {
     Ok(s) => s
     Err(_) => mail_core::MailboxSnapshot::empty()
+  }
+  // If current selection is empty or no longer visible in this scope (and not an agent draft review),
+  // restore per-scope selection or safely preview the top already-read thread without mutating unread state.
+  let is_agent_sel = match self.selected_thread_id {
+    Some(sid) => sid.starts_with("agent-")
+    None => false
+  }
+  if !is_agent_sel && !snap.threads.is_empty() {
+    let mut sel_in_threads = false
+    match self.selected_thread_id {
+      Some(sid) => {
+        for th in snap.threads {
+          if th.thread_id == sid {
+            sel_in_threads = true
+            break
+          }
+        }
+      }
+      None => ()
+    }
+    if !sel_in_threads {
+      let remembered = self.selected_by_scope.get(self.current_scope_key())
+      let mut picked : Option[String] = None
+      match remembered {
+        Some(rem_id) => {
+          for th in snap.threads {
+            if th.thread_id == rem_id {
+              picked = Some(rem_id)
+              break
+            }
+          }
+        }
+        None => ()
+      }
+      if picked is None && snap.threads[0].unread_count == 0 {
+        picked = Some(snap.threads[0].thread_id)
+      }
+      match picked {
+        Some(pid) => {
+          self.selected_thread_id = Some(pid)
+          self.selected_by_scope.set(self.current_scope_key(), pid)
+          match
+          self.store.query_snapshot(
+            self.active_account_id,
+            self.active_folder,
+            self.search_text,
+            self.selected_thread_id,
+            now_ms,
+            starred_only=self.starred_only,
+          ) {
+            Ok(s2) => snap = s2
+            Err(_) => ()
+          }
+        }
+        None => ()
+      }
+    }
   }
   self.previews=snap.pending_drafts
   // Overlay the newest active pending send ONLY if it is newer than the newest undo_log entry
@@ -927,6 +1023,7 @@ pub fn AppBackend::remove_account(
     Err(e) => return Err("移除本地账号数据失败：" + e.message())
   }
   self.downloads.remove(account_id)
+  self.sync_retry_at.remove(account_id)
   // 5. Delete on-disk attachment cache directory.
   let _ = self.cache.delete_account(account_id)
   if self.active_account_id == Some(account_id) {
@@ -952,6 +1049,7 @@ pub fn AppBackend::sync_account(
   if self.downloads.contains(account_id) {
     return Ok(0)
   }
+  self.sync_retry_at.remove(account_id)
   let account = match self.store.get_account(account_id) {
     Ok(Some(a)) => a
     Ok(None) => return Err("账号不存在：" + account_id)
@@ -1005,9 +1103,39 @@ pub fn AppBackend::sync_account(
   Ok(total_hydrated)
 }
 
+fn sync_retry_delay_ms(is_rate_limit : Bool, attempts : Int) -> Int64 {
+  if is_rate_limit {
+    let base = 15000L
+    let capped = if attempts <= 0 { 0 } else if attempts > 2 { 2 } else { attempts }
+    let mut mult = 1L
+    let mut i = 0
+    while i < capped {
+      mult = mult * 2L
+      i = i + 1
+    }
+    base * mult
+  } else {
+    let raw = backoff_delay_ms(attempts)
+    if raw > 60000L { 60000L } else { raw }
+  }
+}
+
 fn AppBackend::sync_failed(
   self : AppBackend, account_id : String, msg : String, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit,
 ) -> Result[Int, String] {
+  if mail_core::sync_error_is_transient(msg) {
+    let prev_attempts = match self.sync_retry_at.get(account_id) {
+      Some((_, att)) => att
+      None => 0
+    }
+    let delay = sync_retry_delay_ms(mail_core::sync_error_is_rate_limit(msg), prev_attempts)
+    self.sync_retry_at.set(account_id, (now_ms + delay, prev_attempts + 1))
+    let clean = mail_core::format_sync_error_summary(msg)
+    let _ = self.store.update_sync_status(account_id, .Retrying(clean), now_ms=now_ms)
+    emit(.SyncStatusChanged(account_id, .Retrying(clean)))
+    return Err(msg)
+  }
+  self.sync_retry_at.remove(account_id)
   let _ = self.store.update_sync_status(account_id, .Error(msg), now_ms=now_ms)
   emit(.SyncStatusChanged(account_id, .Error(msg)))
   Err(msg)
@@ -1078,6 +1206,7 @@ fn AppBackend::apply_sync_page(
   if !initial_done && reached_end && !batch.full_reset {
     let _ = self.store.set_account_initial_sync_done(account_id, true, now_ms=now_ms)
   }
+  self.sync_retry_at.remove(account_id)
   if last {
     let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
     emit(.SyncStatusChanged(account_id, .Idle))
@@ -1269,6 +1398,7 @@ pub fn AppBackend::open_notification_thread(
     _ => ()
   }
   self.active_folder = .Inbox
+  self.starred_only = false
   self.search_text = ""
   self.handle_command(.SelectThread(tid), now_ms, emit)
   true
@@ -1293,6 +1423,17 @@ pub fn AppBackend::tick(
   emit : (mail_core::AppEvent) -> Unit,
 ) -> Unit {
   self.poll_external(now_ms, emit)
+  // 0. Automatically resume accounts whose rate-limit / transient network backoff window elapsed.
+  let due_sync_aids : Array[String] = []
+  for aid in self.sync_retry_at.keys() {
+    match self.sync_retry_at.get(aid) {
+      Some((due_ms, _)) if now_ms >= due_ms && !self.downloads.contains(aid) => due_sync_aids.push(aid)
+      _ => ()
+    }
+  }
+  for aid in due_sync_aids {
+    let _ = self.sync_account(aid, now_ms, emit)
+  }
   // 1a. Pass 1: flush due read/unread actions first (single canonical read pipeline).
   // Any terminal read failure is reconciled persistently in SQLite (restores local unread state
   // and splits/cancels any pending IMAP archive/trash moves for the failed IDs), surviving
@@ -1646,16 +1787,23 @@ pub fn AppBackend::handle_command(
   match cmd {
     .SelectAccount(aid) => {
       self.active_account_id = aid
-      self.selected_thread_id = None
+      self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SelectFolder(folder) => {
+      self.starred_only = false
       self.active_folder = folder
-      self.selected_thread_id = None
+      self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    }
+    .SelectStarred(on) => {
+      self.starred_only = on
+      self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
     .SelectThread(tid) => {
       self.selected_thread_id = Some(tid)
+      self.selected_by_scope.set(self.current_scope_key(), tid)
       // Atomically mark read locally + prune superseded pending actions + enqueue immediate remote batch.
       // Auto mark-read on select NEVER writes to undo_log (P1-1).
       match
@@ -1850,18 +1998,15 @@ pub fn AppBackend::handle_command(
     }
     .SetStarred(tid, starred) => {
       let _ = self.store.set_starred(tid, starred, now_ms=now_ms)
-      // Local-first: emit SnapshotUpdated immediately before remote network calls (P1-7).
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
       match self.store.get_thread_message_ids(tid) {
         Ok(pairs) => {
-          for pair in pairs {
-            match self.store.get_account(pair.0) {
-              Ok(Some(acc)) =>
-              match self.build_provider(acc, now_ms) {
-                Ok(prov) => {
-                  let _ = prov.set_starred(pair.1, starred)
-                }
-                Err(_) => ()
+          let grouped = group_targets_by_account(pairs)
+          let act = if starred { "star" } else { "unstar" }
+          for aid in grouped.keys() {
+            match grouped.get(aid) {
+              Some(mids) if !mids.is_empty() => {
+                let _ = self.store.enqueue_pending_action(0L, aid, act, mids, now_ms, now_ms)
               }
               _ => ()
             }
@@ -1893,6 +2038,7 @@ pub fn AppBackend::handle_command(
             }
           }
           self.active_account_id=Some(a.draft.account_id)
+          self.starred_only=false
           self.search_text=""
           self.selected_thread_id=Some(if a.thread_id==""{id}else{a.thread_id})
           emit(.SnapshotUpdated(self.snapshot(now_ms)))

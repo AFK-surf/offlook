@@ -317,9 +317,9 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
         .fills_across(view::Live::Is(true))
         .padding(view::Live::Is((8.0, 8.0, 8.0, 12.0)))
 
-        let is_row_selected = list.selected(fn() { state.snapshot.get().selected_thread_id })
-        let show_all_accounts = signals::broadcast_computed(fn(_) { state.snapshot.get().active_account_id is None })
-        let is_searching = signals::broadcast_computed(fn(_) { state.snapshot.get().search_text.trim() != "" })
+        let is_row_selected = list.selected(fn() { state.effective_selected_tid() })
+        let show_all_accounts = signals::broadcast_computed(fn(_) { state.effective_account_id() is None })
+        let is_searching = signals::broadcast_computed(fn(_) { state.snapshot.get().search_text.trim() != "" || state.effective_starred_only() })
         let accounts_list = signals::broadcast_computed(fn(_) { state.snapshot.get().accounts })
 
         list.pick(
@@ -425,10 +425,13 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
 
 ///| Quiet empty state for search, filters, or empty folders.
 fn inbox_syncing(s : mail_core::MailboxSnapshot) -> Bool {
-  if s.active_folder != .Inbox { return false }
+  if s.active_folder != .Inbox && !s.starred_only { return false }
   for a in s.accounts {
-    if (s.active_account_id is None || s.active_account_id == Some(a.id)) && a.status == .Syncing {
-      return true
+    if s.active_account_id is None || s.active_account_id == Some(a.id) {
+      match a.status {
+        .Syncing | .Retrying(_) => return true
+        _ => ()
+      }
     }
   }
   false
@@ -542,7 +545,7 @@ fn thread_row(
 ) -> Unit {
   let tid = signals::untracked(item).thread_id
   let is_selected = fn() -> Bool { is_row_selected(tid) }
-  let is_unread = fn() -> Bool { item().unread_count > 0 }
+  let is_unread = fn() -> Bool { state.is_thread_unread(item()) }
 
   let row_box = parent.box(fn(body : view::View) -> Unit {
     let _ = body

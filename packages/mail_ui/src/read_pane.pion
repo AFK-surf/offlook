@@ -107,9 +107,10 @@ pub fn read_pane(
     panel.pick(
       fn() {
         let snap = state.snapshot.get()
+        let msgs = state.effective_active_messages()
         match cur_thread.get() {
           Some(t) if !t.thread_id.starts_with("agent-") &&
-          !snap.active_messages.is_empty() &&
+          !msgs.is_empty() &&
           (pending_for(snap, t.thread_id) is None || state.reply_override_agent.get() == Some(t.thread_id)) =>
           Some((t.account_id, t.thread_id))
           _ => None
@@ -155,7 +156,7 @@ fn read_top_bar(
 
     let has_sel = fn() -> Bool { cur_thread.get() is Some(_) }
     let can_quick_reply = fn() -> Bool {
-      has_sel() && !state.snapshot.get().active_messages.is_empty()
+      has_sel() && !state.effective_active_messages().is_empty()
     }
     let sel_is_archive = fn() -> Bool {
       match cur_thread.get() {
@@ -441,7 +442,7 @@ fn thread_content(
       match cur_thread.get() {
         Some(t) => t.subject
         None => {
-          let msgs = state.snapshot.get().active_messages
+          let msgs = state.effective_active_messages()
           if msgs.length() > 0 { msgs[0].subject } else { "" }
         }
       }
@@ -461,11 +462,12 @@ fn thread_content(
 
     let acct_of_thread = fn() -> Option[mail_core::Account] {
       let s = state.snapshot.get()
+      let msgs = state.effective_active_messages()
       match cur_thread.get() {
         Some(t) => find_account(s, t.account_id)
         None =>
-        if s.active_messages.length() > 0 {
-          find_account(s, s.active_messages[0].account_id)
+        if msgs.length() > 0 {
+          find_account(s, msgs[0].account_id)
         } else {
           None
         }
@@ -549,7 +551,7 @@ fn thread_content(
   // Folded earlier messages container (when there are collapsed earlier messages, render them cleanly
   // in a soft rounded card with 0.5pt dividers matching `2-invar-comma.png`)
   let is_msg_expanded = fn(mid : String, msg : mail_core::Message) -> Bool {
-    let msgs = state.snapshot.get().active_messages
+    let msgs = state.effective_active_messages()
     let is_last = msgs.length() > 0 && msgs[msgs.length() - 1].id == mid
     is_last ||
     state.expanded_messages.get().contains(mid) ||
@@ -557,7 +559,7 @@ fn thread_content(
   }
 
   let has_folded = fn() -> Bool {
-    let msgs = state.snapshot.get().active_messages
+    let msgs = state.effective_active_messages()
     for m in msgs {
       if !is_msg_expanded(m.id, m) {
         return true
@@ -589,7 +591,7 @@ fn thread_content(
             card.each(
               fn() {
                 let out : Array[mail_core::Message] = []
-                for m in state.snapshot.get().active_messages {
+                for m in state.effective_active_messages() {
                   if !is_msg_expanded(m.id, m) {
                     out.push(m)
                   }
@@ -602,7 +604,7 @@ fn thread_content(
                 // Hairline divider before every folded row except the first
                 row_slot.show(
                   fn() {
-                    let msgs = state.snapshot.get().active_messages
+                    let msgs = state.effective_active_messages()
                     let mut first_folded = ""
                     for m in msgs {
                       if !is_msg_expanded(m.id, m) {
@@ -634,7 +636,7 @@ fn thread_content(
   parent.each(
     fn() {
       let out : Array[mail_core::Message] = []
-      for m in state.snapshot.get().active_messages {
+      for m in state.effective_active_messages() {
         if is_msg_expanded(m.id, m) {
           out.push(m)
         }
@@ -646,7 +648,7 @@ fn thread_content(
       let mid = msg_sig.untracked().id
       slot.show(
         fn() {
-          let msgs = state.snapshot.get().active_messages
+          let msgs = state.effective_active_messages()
           let mut first_exp = ""
           for m in msgs {
             if is_msg_expanded(m.id, m) {

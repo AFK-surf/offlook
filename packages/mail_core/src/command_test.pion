@@ -9,15 +9,25 @@ test "MailboxSnapshot::empty initializes all standard folders" {
 
 test "AppCommand and AppEvent variants preserve values" {
   let cmd : AppCommand = .SelectFolder(.Sent)
+  let star_cmd : AppCommand = .SelectStarred(true)
   let mute_cmd : AppCommand = .SetAccountMuted("acc-1", true)
   let mark_all_cmd : AppCommand = .MarkAllRead(.Inbox, Some("acc-1"), "is:unread", 1700000000000L)
   let rename_cmd : AppCommand = .RenameAccount("acc-1", "工作")
   let ev : AppEvent = .SyncStatusChanged("acc-1", .Syncing)
+  let retry_ev : AppEvent = .SyncStatusChanged("acc-1", .Retrying("已达邮箱每分钟同步配额"))
   assert_eq(cmd, .SelectFolder(.Sent))
+  assert_eq(star_cmd, .SelectStarred(true))
   assert_eq(mute_cmd, .SetAccountMuted("acc-1", true))
   assert_eq(mark_all_cmd, .MarkAllRead(.Inbox, Some("acc-1"), "is:unread", 1700000000000L))
   assert_eq(rename_cmd, .RenameAccount("acc-1", "工作"))
   assert_eq(ev, .SyncStatusChanged("acc-1", .Syncing))
+  assert_eq(retry_ev, .SyncStatusChanged("acc-1", .Retrying("已达邮箱每分钟同步配额")))
+  let raw_403 = "http 403: {\n  \"error\": { \"reason\": \"rateLimitExceeded\", \"message\": \"Quota exceeded\" }\n}"
+  assert_eq(sync_error_is_rate_limit(raw_403), true)
+  assert_eq(sync_error_needs_reauth(raw_403), false)
+  assert_eq(sync_error_is_transient(raw_403), true)
+  assert_eq(sync_error_needs_reauth("授权已失效，请重新授权"), true)
+  assert_eq(format_sync_error_summary(raw_403), "已达邮箱每分钟同步配额，后台稍后自动续传")
 }
 
 test "account_short_name respects local_label and auto-derives ignoring display_name real name" {

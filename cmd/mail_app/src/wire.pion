@@ -204,6 +204,11 @@ fn enc_sync_status(s : mail_core::SyncStatus) -> json::JsonValue {
   match s {
     .Idle => json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("idle"))])
     .Syncing => json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("syncing"))])
+    .Retrying(msg) =>
+    json::JsonValue::JObj([
+      json::field("kind", json::JsonValue::JStr("retrying")),
+      json::field("msg", json::JsonValue::JStr(msg)),
+    ])
     .Error(msg) =>
     json::JsonValue::JObj([
       json::field("kind", json::JsonValue::JStr("error")),
@@ -216,6 +221,8 @@ fn dec_sync_status(v : json::JsonValue) -> mail_core::SyncStatus {
   let k = j_str(v, "kind")
   if k == "syncing" {
     .Syncing
+  } else if k == "retrying" {
+    .Retrying(j_str(v, "msg"))
   } else if k == "error" {
     .Error(j_str(v, "msg"))
   } else {
@@ -263,6 +270,11 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("select_folder")),
       json::field("f", json::JsonValue::JStr(folder_str(f))),
+    ])
+    .SelectStarred(on) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("select_starred")),
+      json::field("v", json::JsonValue::JBool(on)),
     ])
     .SelectThread(tid) =>
     json::JsonValue::JObj([
@@ -370,6 +382,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.SelectAccount(j_opt_str(doc, "id")))
   } else if t == "select_folder" {
     Some(.SelectFolder(str_folder(j_str(doc, "f"))))
+  } else if t == "select_starred" {
+    Some(.SelectStarred(j_bool(doc, "v")))
   } else if t == "select_thread" {
     Some(.SelectThread(j_str(doc, "tid")))
   } else if t == "set_search" {
@@ -615,6 +629,9 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     json::field("accounts", json::JsonValue::JArr(accts)),
     json::field("active_account_id", enc_opt_str(s.active_account_id)),
     json::field("active_folder", json::JsonValue::JStr(folder_str(s.active_folder))),
+    json::field("starred_only", json::JsonValue::JBool(s.starred_only)),
+    json::field("starred_count", json::JsonValue::JInt(s.starred_count.to_int64())),
+    json::field("synced_message_count", json::JsonValue::JInt(s.synced_message_count.to_int64())),
     json::field("search_text", json::JsonValue::JStr(s.search_text)),
     json::field("threads", json::JsonValue::JArr(threads)),
     json::field("selected_thread_id", enc_opt_str(s.selected_thread_id)),
@@ -717,9 +734,13 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     pending_drafts.push(mail_core::AgentDraft::{thread_id:j_str(a,"tid"),actor:j_str(a,"actor"),draft:dec_draft(json::obj_get(a,"draft").unwrap_or(.JNull))})
   }
   mail_core::MailboxSnapshot::{
-    accounts,pending_drafts,
+    accounts,
+    pending_drafts,
     active_account_id: j_opt_str(v, "active_account_id"),
     active_folder: str_folder(j_str(v, "active_folder")),
+    starred_only: j_bool(v, "starred_only"),
+    starred_count: j_i64(v, "starred_count").to_int(),
+    synced_message_count: j_i64(v, "synced_message_count").to_int(),
     search_text: j_str(v, "search_text"),
     threads,
     selected_thread_id: j_opt_str(v, "selected_thread_id"),

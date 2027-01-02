@@ -1107,6 +1107,18 @@ fn bind_and_step_upsert_message(
     Ok(_) => ()
     Err(e) => return Err(map_sql_err(e))
   }
+  match stmt.bind_text(23, mail_core::truncate_snippet(msg.body_text, 120)) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(24, if !msg.attachments.is_empty() { 1L } else { 0L }) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
+  match stmt.bind_int64(25, if msg.invite is Some(_) { 1L } else { 0L }) {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql_err(e))
+  }
   match stmt.step() {
     Ok(_) => Ok(())
     Err(e) => Err(map_sql_err(e))
@@ -1397,8 +1409,9 @@ pub fn MailStore::upsert_messages(
         "INSERT INTO messages(" +
         "id, account_id, thread_id, folder, message_id, in_reply_to, references_json, " +
         "from_name, from_email, to_json, cc_json, subject, body_text, body_html, " +
-        "sent_at_ms, unread, starred, attachments_json, invite_json, ical_raw, is_bulk, updated_at_ms" +
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "sent_at_ms, unread, starred, attachments_json, invite_json, ical_raw, is_bulk, updated_at_ms, " +
+        "snippet, has_att, has_inv" +
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(account_id, id) DO UPDATE SET " +
         "folder=excluded.folder, message_id=excluded.message_id, " +
         "in_reply_to=excluded.in_reply_to, references_json=excluded.references_json, " +
@@ -1407,6 +1420,7 @@ pub fn MailStore::upsert_messages(
         "body_html=excluded.body_html, sent_at_ms=excluded.sent_at_ms, unread=excluded.unread, " +
         "starred=excluded.starred, attachments_json=excluded.attachments_json, " +
         "invite_json=excluded.invite_json, ical_raw=excluded.ical_raw, is_bulk=excluded.is_bulk, " +
+        "snippet=excluded.snippet, has_att=excluded.has_att, has_inv=excluded.has_inv, " +
         "updated_at_ms=CASE WHEN messages.folder = excluded.folder AND messages.unread = 1 AND excluded.unread = 1 THEN messages.updated_at_ms ELSE excluded.updated_at_ms END;",
       ) {
         Ok(s) => s
@@ -3305,9 +3319,16 @@ pub fn MailStore::mark_all_read_in_scope(
       //   starred read parents inside the matched scope mark their visible unread replies!)
       let matched_rows : Array[(mail_core::Message, String)] = []
       if query.is_empty() {
-        let rows = match load_folder_list_rows(tx, account_id, folder) {
-          Ok(xs) => xs
-          Err(e) => return Err(e)
+        let rows = if starred_only {
+          match load_search_candidate_rows(tx, account_id, .Inbox, None, "") {
+            Ok(xs) => xs
+            Err(e) => return Err(e)
+          }
+        } else {
+          match load_folder_list_rows(tx, account_id, folder) {
+            Ok(xs) => xs
+            Err(e) => return Err(e)
+          }
         }
         for pair in rows {
           matched_rows.push(pair)
@@ -4462,6 +4483,392 @@ fn query_unread_by_folder(
   }
 }
 
+struct LightListRow {
+  id : String
+  account_id : String
+  thread_id : String
+  folder : mail_core::FolderKind
+  from_name : String
+  from_email : String
+  subject : String
+  snippet : String
+  sent_at_ms : Int64
+  unread : Bool
+  starred : Bool
+  has_att : Bool
+  has_inv : Bool
+}
+
+let message_light_cols : String =
+"id, account_id, thread_id, folder, from_name, from_email, subject, snippet, sent_at_ms, unread, starred, has_att, has_inv"
+
+fn sql_text(stmt : sqlite::Stmt, idx : Int) -> Result[String, StoreError] {
+  match stmt.column_text(idx) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn sql_i64(stmt : sqlite::Stmt, idx : Int) -> Result[Int64, StoreError] {
+  match stmt.column_int64(idx) {
+    Ok(n) => Ok(n)
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn sql_prep(db : sqlite::Db, sql : String) -> Result[sqlite::Stmt, StoreError] {
+  match db.prepare(sql) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(map_sql_err(e))
+  }
+}
+
+fn decode_light_row(stmt : sqlite::Stmt) -> Result[LightListRow, StoreError] {
+  let id = sql_text(stmt, 0)?
+  let account_id = sql_text(stmt, 1)?
+  let thread_id = sql_text(stmt, 2)?
+  let folder_str = sql_text(stmt, 3)?
+  let folder = folder_from_str(folder_str)?
+  let from_name = sql_text(stmt, 4)?
+  let from_email = sql_text(stmt, 5)?
+  let subject = sql_text(stmt, 6)?
+  let snippet = sql_text(stmt, 7)?
+  let sent_at_ms = sql_i64(stmt, 8)?
+  let unread = sql_i64(stmt, 9)? != 0L
+  let starred = sql_i64(stmt, 10)? != 0L
+  let has_att = sql_i64(stmt, 11)? != 0L
+  let has_inv = sql_i64(stmt, 12)? != 0L
+  Ok(LightListRow::{
+    id,
+    account_id,
+    thread_id,
+    folder,
+    from_name,
+    from_email,
+    subject,
+    snippet,
+    sent_at_ms,
+    unread,
+    starred,
+    has_att,
+    has_inv,
+  })
+}
+
+fn collect_light_rows(stmt : sqlite::Stmt) -> Result[Array[LightListRow], StoreError] {
+  let out : Array[LightListRow] = []
+  let mut err : Option[StoreError] = None
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match decode_light_row(stmt) {
+        Ok(r) => out.push(r)
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+fn sort_light_rows_asc(rows : Array[LightListRow]) -> Unit {
+  let n = rows.length()
+  let mut i = 1
+  while i < n {
+    let key = rows[i]
+    let mut j = i - 1
+    while j >= 0 &&
+    (rows[j].sent_at_ms > key.sent_at_ms ||
+      (rows[j].sent_at_ms == key.sent_at_ms && rows[j].id > key.id)) {
+      rows[j + 1] = rows[j]
+      j = j - 1
+    }
+    rows[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn summarize_light_rows(rows : Array[LightListRow]) -> Array[mail_core::ThreadSummary] {
+  if rows.is_empty() {
+    return []
+  }
+  let groups : Map[String, Array[LightListRow]] = Map::new()
+  let order : Array[String] = []
+  for r in rows {
+    match groups.get(r.thread_id) {
+      Some(arr) => arr.push(r)
+      None => {
+        groups.set(r.thread_id, [r])
+        order.push(r.thread_id)
+      }
+    }
+  }
+  let summaries : Array[mail_core::ThreadSummary] = []
+  for tid in order {
+    match groups.get(tid) {
+      Some(group) => {
+        sort_light_rows_asc(group)
+        let first = group[0]
+        let latest = group[group.length() - 1]
+        let participants : Array[mail_core::Address] = []
+        let seen_emails : Map[String, Bool] = Map::new()
+        let msg_ids : Array[String] = []
+        let mut unread_count = 0
+        let mut has_attachment = false
+        let mut has_invite = false
+        let mut starred = false
+        for m in group {
+          msg_ids.push(m.id)
+          if m.unread {
+            unread_count = unread_count + 1
+          }
+          if m.has_att {
+            has_attachment = true
+          }
+          if m.has_inv {
+            has_invite = true
+          }
+          if m.starred {
+            starred = true
+          }
+          let email_key = ascii_lower_email(m.from_email.trim())
+          if email_key != "" && !seen_emails.contains(email_key) {
+            seen_emails.set(email_key, true)
+            participants.push(mail_core::Address::{ name: m.from_name, email: m.from_email })
+          }
+        }
+        let clean_subj = mail_core::strip_subject_prefixes(first.subject)
+        let subject = if clean_subj != "" { clean_subj } else { latest.subject }
+        summaries.push(
+          mail_core::ThreadSummary::{
+            thread_id: tid,
+            account_id: latest.account_id,
+            folder: latest.folder,
+            subject,
+            snippet: mail_core::truncate_snippet(latest.snippet, 120),
+            participants,
+            message_ids: msg_ids,
+            message_count: group.length(),
+            unread_count,
+            has_attachment,
+            has_invite,
+            starred,
+            latest_at_ms: latest.sent_at_ms,
+          },
+        )
+      }
+      None => ()
+    }
+  }
+  sort_threads_by_time_desc(summaries)
+  summaries
+}
+
+fn load_folder_light_rows(
+  db : sqlite::Db,
+  active_account_id : Option[String],
+  active_folder : mail_core::FolderKind,
+) -> Result[Array[LightListRow], StoreError] {
+  let folder_str = folder_to_str(active_folder)
+  let sql = match active_account_id {
+    Some(_) =>
+    "SELECT " +
+    message_light_cols +
+    " FROM messages WHERE account_id = ? AND folder = ? ORDER BY sent_at_ms DESC, id ASC;"
+    None =>
+    "SELECT " +
+    message_light_cols +
+    " FROM messages WHERE folder = ? ORDER BY sent_at_ms DESC, id ASC;"
+  }
+  let stmt = match db.prepare(sql) {
+    Ok(s) => s
+    Err(e) => return Err(map_sql_err(e))
+  }
+  let bind_res = match active_account_id {
+    Some(aid) =>
+    match stmt.bind_text(1, aid) {
+      Ok(_) => stmt.bind_text(2, folder_str)
+      Err(e) => Err(e)
+    }
+    None => stmt.bind_text(1, folder_str)
+  }
+  let res = match bind_res {
+    Ok(_) => collect_light_rows(stmt)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+fn load_starred_light_rows(
+  db : sqlite::Db,
+  active_account_id : Option[String],
+) -> Result[Array[LightListRow], StoreError] {
+  let tid_sql = match active_account_id {
+    Some(_) => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash' AND account_id = ?;"
+    None => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash';"
+  }
+  let tid_stmt = sql_prep(db, tid_sql)?
+  match active_account_id {
+    Some(aid) =>
+    match tid_stmt.bind_text(1, aid) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = tid_stmt.finalize()
+        return Err(map_sql_err(e))
+      }
+    }
+    None => ()
+  }
+  let tids : Array[String] = []
+  let mut tid_err : Option[StoreError] = None
+  while true {
+    match tid_stmt.step() {
+      Ok(sqlite::StepResult::Row) =>
+      match tid_stmt.column_text(0) {
+        Ok(t) => tids.push(t)
+        Err(e) => {
+          tid_err = Some(map_sql_err(e))
+          break
+        }
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        tid_err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = tid_stmt.finalize()
+  match tid_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if tids.is_empty() {
+    return Ok([])
+  }
+  let row_sql = match active_account_id {
+    Some(_) =>
+    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND account_id = ? AND folder != 'trash' ORDER BY sent_at_ms ASC, id ASC;"
+    None =>
+    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND folder != 'trash' ORDER BY sent_at_ms ASC, id ASC;"
+  }
+  let row_stmt = sql_prep(db, row_sql)?
+  let out : Array[LightListRow] = []
+  let mut row_err : Option[StoreError] = None
+  for tid in tids {
+    let _ = row_stmt.reset()
+    let _ = row_stmt.clear_bindings()
+    let b_res = match active_account_id {
+      Some(aid) =>
+      match row_stmt.bind_text(1, tid) {
+        Ok(_) => row_stmt.bind_text(2, aid)
+        Err(e) => Err(e)
+      }
+      None => row_stmt.bind_text(1, tid)
+    }
+    match b_res {
+      Ok(_) =>
+      match collect_light_rows(row_stmt) {
+        Ok(xs) => {
+          for r in xs {
+            out.push(r)
+          }
+        }
+        Err(e) => {
+          row_err = Some(e)
+          break
+        }
+      }
+      Err(e) => {
+        row_err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = row_stmt.finalize()
+  match row_err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+fn query_starred_thread_count(
+  db : sqlite::Db,
+  active_account_id : Option[String],
+) -> Result[Int, StoreError] {
+  let sql = match active_account_id {
+    Some(_) => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash' AND account_id = ?;"
+    None => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash';"
+  }
+  let stmt = sql_prep(db, sql)?
+  match active_account_id {
+    Some(aid) =>
+    match stmt.bind_text(1, aid) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err(map_sql_err(e))
+      }
+    }
+    None => ()
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(n) => Ok(n.to_int())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+fn query_total_message_count(
+  db : sqlite::Db,
+  active_account_id : Option[String],
+) -> Result[Int, StoreError] {
+  let sql = match active_account_id {
+    Some(_) => "SELECT COUNT(*) FROM messages WHERE account_id = ?;"
+    None => "SELECT COUNT(*) FROM messages;"
+  }
+  let stmt = sql_prep(db, sql)?
+  match active_account_id {
+    Some(aid) =>
+    match stmt.bind_text(1, aid) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err(map_sql_err(e))
+      }
+    }
+    None => ()
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(n) => Ok(n.to_int())
+      Err(e) => Err(map_sql_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0)
+    Err(e) => Err(map_sql_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
 fn load_folder_list_rows(
   db : sqlite::Db,
   active_account_id : Option[String],
@@ -4720,6 +5127,7 @@ pub fn MailStore::query_snapshot(
   search_text : String,
   selected_thread_id : Option[String],
   now_ms : Int64,
+  starred_only~ : Bool = false,
 ) -> Result[mail_core::MailboxSnapshot, StoreError] {
   let accounts = match self.list_accounts() {
     Ok(xs) => xs
@@ -4733,13 +5141,23 @@ pub fn MailStore::query_snapshot(
     Ok(xs) => xs
     Err(e) => return Err(e)
   }
+  let starred_count = query_starred_thread_count(self.db, active_account_id)?
+  let synced_message_count = query_total_message_count(self.db, active_account_id)?
   let query = mail_core::parse_query(search_text)
   let scoped_account : Option[String] = if query.accounts.is_empty() {
     active_account_id
   } else {
     None
   }
-  let threads=self.matching_threads(active_account_id,active_folder,query,"",false)?
+  let threads = if query.is_empty() {
+    if starred_only {
+      summarize_light_rows(load_starred_light_rows(self.db, active_account_id)?)
+    } else {
+      summarize_light_rows(load_folder_light_rows(self.db, active_account_id, active_folder)?)
+    }
+  } else {
+    self.matching_threads(active_account_id, active_folder, query, "", false)?
+  }
   let active_messages = match selected_thread_id {
     Some(tid) =>
     match load_thread_messages(self.db, tid, scoped_account) {
@@ -4780,9 +5198,13 @@ pub fn MailStore::query_snapshot(
   }
   Ok(
     mail_core::MailboxSnapshot::{
-      accounts, pending_drafts:self.pending_drafts()?,
+      accounts,
+      pending_drafts: self.pending_drafts()?,
       active_account_id,
       active_folder,
+      starred_only,
+      starred_count,
+      synced_message_count,
       search_text,
       threads,
       selected_thread_id,
