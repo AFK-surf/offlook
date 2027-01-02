@@ -38,11 +38,11 @@ test "graph_resolve_url rejects cross-host, scheme downgrade, and protocol-relat
     epoch_ms_to_utc_date_iso(1798872000000L - 30L * 86400000L) == "2026-12-03T00:00:00Z",
     "30-day Graph sync window cutoff formats as 2026-12-03T00:00:00Z",
   )
+  let path_30d = graph_initial_delta_path(50, 1798872000000L)
   expect_test(
-    graph_initial_delta_path(50, 1798872000000L).contains(
-      "$filter=receivedDateTime%20ge%202026-12-03T00:00:00Z&$orderby=receivedDateTime%20desc&$top=50",
-    ),
-    "30-day Graph initial delta path includes $filter and $orderby desc",
+    path_30d.contains("$filter=receivedDateTime%20ge%202026-12-03T00:00:00Z&$orderby=receivedDateTime%20desc&$select=") &&
+    !path_30d.contains("$top="),
+    "30-day Graph initial delta path omits $top so Prefer odata.maxpagesize=50 paginates @odata.nextLink across full 30d window",
   )
 }
 

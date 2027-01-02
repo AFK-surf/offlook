@@ -463,7 +463,7 @@ pub fn AppBackend::open(
   // Normalize any legacy persisted transient/rate-limit errors (e.g. raw HTTP 403 rateLimitExceeded JSON)
   // so reopening an existing DB never displays a false re-auth error before sync resumes, and run a one-time
   // 30-day Graph backfill reset for existing Outlook accounts whose initial sync previously skipped to latest delta.
-  let need_outlook_30d_backfill = store.timestamp("outlook_30d_backfill_v1") == 0L
+  let need_outlook_30d_backfill = store.timestamp("outlook_30d_backfill_v2") == 0L
   match store.list_accounts() {
     Ok(accts) => {
       for acc in accts {
@@ -484,7 +484,7 @@ pub fn AppBackend::open(
     Err(_) => ()
   }
   if need_outlook_30d_backfill {
-    let _ = store.put_meta("outlook_30d_backfill_v1", "1")
+    let _ = store.put_meta("outlook_30d_backfill_v2", "1")
   }
   Ok(AppBackend::{
     outbox_key:load_outbox_key(creds),

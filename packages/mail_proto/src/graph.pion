@@ -508,9 +508,7 @@ fn graph_initial_delta_path(limit : Int, now_ms : Int64) -> String {
     let cutoff = epoch_ms_to_utc_date_iso(now_ms - GRAPH_SYNC_WINDOW_MS)
     "/me/mailFolders/inbox/messages/delta?$filter=receivedDateTime%20ge%20" +
     cutoff +
-    "&$orderby=receivedDateTime%20desc&$top=" +
-    limit.to_string() +
-    "&$select=" +
+    "&$orderby=receivedDateTime%20desc&$select=" +
     GRAPH_DELTA_SELECT
   } else {
     "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
@@ -709,13 +707,20 @@ pub fn GraphProvider::fetch_folder_messages(
   max_results : Int,
 ) -> Result[Array[mail_core::Message], ProtoError] {
   let limit = if max_results > 0 { max_results } else { 50 }
-  let path = if self.config.now_ms > GRAPH_SYNC_WINDOW_MS && folder != .Drafts {
+  let path = if self.config.now_ms > GRAPH_SYNC_WINDOW_MS && folder == .Spam {
     let cutoff = epoch_ms_to_utc_date_iso(self.config.now_ms - GRAPH_SYNC_WINDOW_MS)
     "/me/mailFolders/" +
     well_known +
     "/messages?$filter=receivedDateTime%20ge%20" +
     cutoff +
     "&$orderby=receivedDateTime%20desc&$top=" +
+    limit.to_string() +
+    "&$select=" +
+    GRAPH_DELTA_SELECT
+  } else if folder == .Sent || folder == .Archive {
+    "/me/mailFolders/" +
+    well_known +
+    "/messages?$orderby=receivedDateTime%20desc&$top=" +
     limit.to_string() +
     "&$select=" +
     GRAPH_DELTA_SELECT
