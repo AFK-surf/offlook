@@ -577,9 +577,51 @@ fn dec_messages(v : json::JsonValue) -> Array[mail_core::Message] {
   active_messages
 }
 
-fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
-  let drafts:Array[json::JsonValue]=[]
-  for a in s.pending_drafts{drafts.push(.JObj([json::field("tid",.JStr(a.thread_id)),json::field("actor",.JStr(a.actor)),json::field("draft",enc_draft(a.draft))]))}
+fn enc_thread_summary(th : mail_core::ThreadSummary) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("thread_id", json::JsonValue::JStr(th.thread_id)),
+    json::field("account_id", json::JsonValue::JStr(th.account_id)),
+    json::field("folder", json::JsonValue::JStr(folder_str(th.folder))),
+    json::field("subject", json::JsonValue::JStr(th.subject)),
+    json::field("snippet", json::JsonValue::JStr(th.snippet)),
+    json::field("participants", enc_addrs(th.participants)),
+    json::field("message_ids", enc_strs(th.message_ids)),
+    json::field("message_count", json::JsonValue::JInt(th.message_count.to_int64())),
+    json::field("unread_count", json::JsonValue::JInt(th.unread_count.to_int64())),
+    json::field("has_attachment", json::JsonValue::JBool(th.has_attachment)),
+    json::field("has_invite", json::JsonValue::JBool(th.has_invite)),
+    json::field("starred", json::JsonValue::JBool(th.starred)),
+    json::field("latest_at_ms", json::JsonValue::JInt(th.latest_at_ms)),
+  ])
+}
+
+fn dec_thread_summary(item : json::JsonValue) -> mail_core::ThreadSummary {
+  mail_core::ThreadSummary::{
+    thread_id: j_str(item, "thread_id"),
+    account_id: j_str(item, "account_id"),
+    folder: str_folder(j_str(item, "folder")),
+    subject: j_str(item, "subject"),
+    snippet: j_str(item, "snippet"),
+    participants: dec_addrs(item, "participants"),
+    message_ids: j_strs(item, "message_ids"),
+    message_count: j_i64(item, "message_count").to_int(),
+    unread_count: j_i64(item, "unread_count").to_int(),
+    has_attachment: j_bool(item, "has_attachment"),
+    has_invite: j_bool(item, "has_invite"),
+    starred: j_bool(item, "starred"),
+    latest_at_ms: j_i64(item, "latest_at_ms"),
+  }
+}
+
+fn enc_snapshot_fields(
+  s : mail_core::MailboxSnapshot,
+  threads_field : json::JsonField,
+  extra_fields : Array[json::JsonField],
+) -> json::JsonValue {
+  let drafts : Array[json::JsonValue] = []
+  for a in s.pending_drafts {
+    drafts.push(.JObj([json::field("tid", .JStr(a.thread_id)), json::field("actor", .JStr(a.actor)), json::field("draft", enc_draft(a.draft))]))
+  }
   let accts : Array[json::JsonValue] = []
   for a in s.accounts {
     accts.push(
@@ -591,26 +633,6 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
         json::field("provider", json::JsonValue::JStr(provider_str(a.provider))),
         json::field("status", enc_sync_status(a.status)),
         json::field("muted", json::JsonValue::JBool(a.muted)),
-      ]),
-    )
-  }
-  let threads : Array[json::JsonValue] = []
-  for th in s.threads {
-    threads.push(
-      json::JsonValue::JObj([
-        json::field("thread_id", json::JsonValue::JStr(th.thread_id)),
-        json::field("account_id", json::JsonValue::JStr(th.account_id)),
-        json::field("folder", json::JsonValue::JStr(folder_str(th.folder))),
-        json::field("subject", json::JsonValue::JStr(th.subject)),
-        json::field("snippet", json::JsonValue::JStr(th.snippet)),
-        json::field("participants", enc_addrs(th.participants)),
-        json::field("message_ids", enc_strs(th.message_ids)),
-        json::field("message_count", json::JsonValue::JInt(th.message_count.to_int64())),
-        json::field("unread_count", json::JsonValue::JInt(th.unread_count.to_int64())),
-        json::field("has_attachment", json::JsonValue::JBool(th.has_attachment)),
-        json::field("has_invite", json::JsonValue::JBool(th.has_invite)),
-        json::field("starred", json::JsonValue::JBool(th.starred)),
-        json::field("latest_at_ms", json::JsonValue::JInt(th.latest_at_ms)),
       ]),
     )
   }
@@ -636,8 +658,8 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     Some(n) => json::JsonValue::JInt(n)
     None => json::JsonValue::JNull
   }
-  json::JsonValue::JObj([
-    json::field("drafts",.JArr(drafts)),
+  let fields : Array[json::JsonField] = [
+    json::field("drafts", .JArr(drafts)),
     json::field("accounts", json::JsonValue::JArr(accts)),
     json::field("active_account_id", enc_opt_str(s.active_account_id)),
     json::field("active_folder", json::JsonValue::JStr(folder_str(s.active_folder))),
@@ -645,7 +667,7 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     json::field("starred_count", json::JsonValue::JInt(s.starred_count.to_int64())),
     json::field("synced_message_count", json::JsonValue::JInt(s.synced_message_count.to_int64())),
     json::field("search_text", json::JsonValue::JStr(s.search_text)),
-    json::field("threads", json::JsonValue::JArr(threads)),
+    threads_field,
     json::field("selected_thread_id", enc_opt_str(s.selected_thread_id)),
     json::field("active_messages", enc_messages(s.active_messages)),
     json::field("pending_undo_id", undo_id_v),
@@ -653,10 +675,25 @@ fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
     json::field("unread_by_folder", json::JsonValue::JArr(unread_arr)),
     json::field("unread_by_account", json::JsonValue::JArr(unread_acct_arr)),
     json::field("snapshot_watermark_ms", json::JsonValue::JInt(s.snapshot_watermark_ms)),
-  ])
+  ]
+  for ef in extra_fields {
+    fields.push(ef)
+  }
+  json::JsonValue::JObj(fields)
 }
 
-fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
+fn enc_snapshot(s : mail_core::MailboxSnapshot) -> json::JsonValue {
+  let threads : Array[json::JsonValue] = Array::with_capacity(s.threads.length())
+  for th in s.threads {
+    threads.push(enc_thread_summary(th))
+  }
+  enc_snapshot_fields(s, json::field("threads", json::JsonValue::JArr(threads)), [])
+}
+
+fn dec_snapshot_with_threads(
+  v : json::JsonValue,
+  threads : Array[mail_core::ThreadSummary],
+) -> mail_core::MailboxSnapshot {
   let accounts : Array[mail_core::Account] = []
   match json::obj_get(v, "accounts") {
     Some(x) =>
@@ -676,33 +713,6 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
             cursor: None,
             status: st,
             muted: j_bool(item, "muted"),
-          })
-        }
-      }
-      None => ()
-    }
-    None => ()
-  }
-  let threads : Array[mail_core::ThreadSummary] = []
-  match json::obj_get(v, "threads") {
-    Some(x) =>
-    match json::as_arr(x) {
-      Some(xs) => {
-        for item in xs {
-          threads.push(mail_core::ThreadSummary::{
-            thread_id: j_str(item, "thread_id"),
-            account_id: j_str(item, "account_id"),
-            folder: str_folder(j_str(item, "folder")),
-            subject: j_str(item, "subject"),
-            snippet: j_str(item, "snippet"),
-            participants: dec_addrs(item, "participants"),
-            message_ids: j_strs(item, "message_ids"),
-            message_count: j_i64(item, "message_count").to_int(),
-            unread_count: j_i64(item, "unread_count").to_int(),
-            has_attachment: j_bool(item, "has_attachment"),
-            has_invite: j_bool(item, "has_invite"),
-            starred: j_bool(item, "starred"),
-            latest_at_ms: j_i64(item, "latest_at_ms"),
           })
         }
       }
@@ -741,9 +751,13 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     Some(json::JsonValue::JInt(n)) => Some(n)
     _ => None
   }
-  let pending_drafts:Array[mail_core::AgentDraft]=[]
-  for a in json::as_arr(json::obj_get(v,"drafts").unwrap_or(.JNull)).unwrap_or([]){
-    pending_drafts.push(mail_core::AgentDraft::{thread_id:j_str(a,"tid"),actor:j_str(a,"actor"),draft:dec_draft(json::obj_get(a,"draft").unwrap_or(.JNull))})
+  let pending_drafts : Array[mail_core::AgentDraft] = []
+  for a in json::as_arr(json::obj_get(v, "drafts").unwrap_or(.JNull)).unwrap_or([]) {
+    pending_drafts.push(mail_core::AgentDraft::{
+      thread_id: j_str(a, "tid"),
+      actor: j_str(a, "actor"),
+      draft: dec_draft(json::obj_get(a, "draft").unwrap_or(.JNull)),
+    })
   }
   mail_core::MailboxSnapshot::{
     accounts,
@@ -763,6 +777,23 @@ fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
     unread_by_account,
     snapshot_watermark_ms: j_i64(v, "snapshot_watermark_ms"),
   }
+}
+
+fn dec_snapshot(v : json::JsonValue) -> mail_core::MailboxSnapshot {
+  let threads : Array[mail_core::ThreadSummary] = []
+  match json::obj_get(v, "threads") {
+    Some(x) =>
+    match json::as_arr(x) {
+      Some(xs) => {
+        for item in xs {
+          threads.push(dec_thread_summary(item))
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  dec_snapshot_with_threads(v, threads)
 }
 
 ///| Serializes `AppEvent` into a `Send`-clean JSON string.
@@ -857,5 +888,219 @@ pub fn wire_to_provider(s : String) -> mail_core::ProviderKind {
     .Outlook
   } else {
     .Imap
+  }
+}
+
+///| Worker-side delta encoder eliminating O(N) `ThreadSummary` JSON re-serialization on
+///| `SelectThread`, `SetRead`, `SetStarred`, `SetAccountMuted`, `RenameAccount`, and idle ticks.
+pub struct WireEncodeState {
+  mut gen : Int64
+  mut threads : Array[mail_core::ThreadSummary]
+}
+
+pub fn WireEncodeState::new() -> WireEncodeState {
+  WireEncodeState::{ gen: 0L, threads: [] }
+}
+
+pub fn WireEncodeState::encode(self : WireEncodeState, ev : mail_core::AppEvent) -> String {
+  match ev {
+    .SnapshotUpdated(snap) => {
+      let n = snap.threads.length()
+      let prev_n = self.threads.length()
+      let mut same_order = self.gen > 0L && n > 0 && n == prev_n
+      let mut diff_count = 0
+      if same_order {
+        let max_diffs = n / 4
+        let mut i = 0
+        while i < n {
+          if snap.threads[i].thread_id != self.threads[i].thread_id {
+            same_order = false
+            break
+          }
+          if snap.threads[i] != self.threads[i] {
+            diff_count = diff_count + 1
+            if diff_count > max_diffs {
+              same_order = false
+              break
+            }
+          }
+          i = i + 1
+        }
+      }
+      let base_gen = self.gen
+      let next_gen = self.gen + 1L
+      if same_order {
+        let patches : Array[json::JsonValue] = Array::with_capacity(diff_count)
+        let mut i = 0
+        while i < n {
+          if snap.threads[i] != self.threads[i] {
+            patches.push(
+              json::JsonValue::JObj([
+                json::field("i", json::JsonValue::JInt(i.to_int64())),
+                json::field("th", enc_thread_summary(snap.threads[i])),
+              ]),
+            )
+          }
+          i = i + 1
+        }
+        self.gen = next_gen
+        self.threads = snap.threads
+        let snap_obj = enc_snapshot_fields(
+          snap,
+          json::field("threads_patch", json::JsonValue::JArr(patches)),
+          [
+            json::field("base_gen", json::JsonValue::JInt(base_gen)),
+            json::field("next_gen", json::JsonValue::JInt(next_gen)),
+          ],
+        )
+        return json::stringify(
+          json::JsonValue::JObj([
+            json::field("t", json::JsonValue::JStr("snapshot_delta")),
+            json::field("s", snap_obj),
+          ]),
+        )
+      }
+      self.gen = next_gen
+      self.threads = snap.threads
+      let threads_json : Array[json::JsonValue] = Array::with_capacity(n)
+      for th in snap.threads {
+        threads_json.push(enc_thread_summary(th))
+      }
+      let snap_obj = enc_snapshot_fields(
+        snap,
+        json::field("threads", json::JsonValue::JArr(threads_json)),
+        [json::field("next_gen", json::JsonValue::JInt(next_gen))],
+      )
+      json::stringify(
+        json::JsonValue::JObj([
+          json::field("t", json::JsonValue::JStr("snapshot")),
+          json::field("s", snap_obj),
+        ]),
+      )
+    }
+    _ => encode_event(ev)
+  }
+}
+
+///| Render-thread delta decoder paired 1:1 with `WireEncodeState`.
+pub struct WireDecodeState {
+  mut gen : Int64
+  mut threads : Array[mail_core::ThreadSummary]
+}
+
+pub fn WireDecodeState::new() -> WireDecodeState {
+  WireDecodeState::{ gen: 0L, threads: [] }
+}
+
+pub fn WireDecodeState::decode(self : WireDecodeState, raw : String) -> Option[mail_core::AppEvent] {
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let t = j_str(doc, "t")
+  if t == "snapshot" {
+    match json::obj_get(doc, "s") {
+      Some(sv) => {
+        let snap = dec_snapshot(sv)
+        let next_gen = j_i64(sv, "next_gen")
+        if next_gen > 0L {
+          self.gen = next_gen
+          self.threads = snap.threads
+        }
+        Some(.SnapshotUpdated(snap))
+      }
+      None => None
+    }
+  } else if t == "snapshot_delta" {
+    match json::obj_get(doc, "s") {
+      Some(sv) => {
+        let base_gen = j_i64(sv, "base_gen")
+        let next_gen = j_i64(sv, "next_gen")
+        if base_gen <= 0L || base_gen != self.gen {
+          return None
+        }
+        let next_threads : Array[mail_core::ThreadSummary] = Array::with_capacity(self.threads.length())
+        for th in self.threads {
+          next_threads.push(th)
+        }
+        match json::obj_get(sv, "threads_patch") {
+          Some(px) =>
+          match json::as_arr(px) {
+            Some(ps) => {
+              for p in ps {
+                let idx = j_i64(p, "i").to_int()
+                if idx >= 0 && idx < next_threads.length() {
+                  match json::obj_get(p, "th") {
+                    Some(thv) => next_threads[idx] = dec_thread_summary(thv)
+                    None => ()
+                  }
+                }
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+        self.gen = next_gen
+        self.threads = next_threads
+        Some(.SnapshotUpdated(dec_snapshot_with_threads(sv, next_threads)))
+      }
+      None => None
+    }
+  } else {
+    decode_event(raw)
+  }
+}
+
+///| Encodes a compact `< 30 KB` Frame-0 cold-start boot cache snapshot (`boot_snapshot.json`).
+///| Normalizes transient `Syncing` spinners to `Idle` and caps the preloaded list to `max_threads`
+///| (preserving the selected thread summary if below `max_threads`).
+pub fn encode_boot_snapshot(
+  snap : mail_core::MailboxSnapshot,
+  max_threads~ : Int = 40,
+) -> String {
+  let clean_accounts : Array[mail_core::Account] = Array::with_capacity(snap.accounts.length())
+  for a in snap.accounts {
+    let clean_st = match a.status {
+      .Syncing => mail_core::SyncStatus::Idle
+      other => other
+    }
+    clean_accounts.push(mail_core::Account::{ ..a, status: clean_st })
+  }
+  let cap = if max_threads > 0 { max_threads } else { 40 }
+  let capped_threads : Array[mail_core::ThreadSummary] = []
+  let mut sel_included = snap.selected_thread_id is None
+  for th in snap.threads {
+    if capped_threads.length() < cap {
+      capped_threads.push(th)
+      if snap.selected_thread_id == Some(th.thread_id) {
+        sel_included = true
+      }
+    } else if !sel_included && snap.selected_thread_id == Some(th.thread_id) {
+      capped_threads.push(th)
+      sel_included = true
+      break
+    }
+  }
+  let boot_snap = mail_core::MailboxSnapshot::{
+    ..snap,
+    accounts: clean_accounts,
+    pending_drafts: [],
+    search_text: "",
+    threads: capped_threads,
+    pending_undo_id: None,
+    pending_undo_label: None,
+  }
+  json::stringify(enc_snapshot(boot_snap))
+}
+
+///| Decodes a Frame-0 cold-start boot cache snapshot (`boot_snapshot.json`).
+pub fn decode_boot_snapshot(raw : String) -> Option[mail_core::MailboxSnapshot] {
+  if raw.trim() == "" {
+    return None
+  }
+  match json::parse(raw) {
+    Ok(v) => Some(dec_snapshot(v))
+    Err(_) => None
   }
 }

@@ -5,10 +5,10 @@
 ///| - Accounts section with colored provider icons, short names, emails, and unread counts
 ///| - Quiet footer utility bar (manage accounts, light/dark toggle, settings menu with Add/Agent/Shortcuts/Updates)
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "invar_icons"
 import "mail_core"
 import "signals"
 import "ui"
@@ -35,17 +35,17 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
     comma_ui::menu_item(
       "添加邮箱…",
       fn() { state.open_add_account() },
-      icon=comma_icons::outlined_plus_large,
+      icon=iv_comma_icon(invar_icons::plus()),
     ),
     comma_ui::menu_item(
       "管理账号…",
       fn() { state.open_manage_accounts() },
-      icon=comma_icons::outlined_key_2,
+      icon=iv_comma_icon(invar_icons::key()),
     ),
     comma_ui::menu_item(
       "接入 Agent…",
       fn() { show_agent_dialog(state) },
-      icon=comma_icons::outlined_sparkles_two,
+      icon=iv_comma_icon(invar_icons::sparkles()),
       divided=true,
     ),
     comma_ui::menu_item(
@@ -73,7 +73,7 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
         ),
       ],
       divided=true,
-      icon=if state.is_dark() { comma_icons::outlined_moon } else { comma_icons::outlined_sun },
+      icon=iv_comma_icon(if state.is_dark() { invar_icons::moon() } else { invar_icons::sun() }),
     ),
   ]
   match state.on_update.v {
@@ -82,7 +82,7 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
       comma_ui::menu_item(
         "检查更新",
         fn() { send(.Check) },
-        icon=comma_icons::outlined_arrow_rotate_clockwise,
+        icon=iv_comma_icon(invar_icons::refresh()),
         divided=true,
       ),
     )
@@ -185,9 +185,9 @@ pub fn sidebar_pane(
             if btn.pressed() || b.pointed() { c.sidebar_bg_item } else { 0L }
           }))
           b.switch_by(fn() { any_syncing.get() }, fn(slot : view::View, syncing : Bool) -> Unit {
-            let ic = comma_ui::icon_node(
+            let ic = iv_icon_node(
               slot,
-              comma_icons::outlined_arrow_rotate_clockwise,
+              invar_icons::refresh(),
               15.0,
               fn() {
                 let c = comma_ui::colors()
@@ -215,7 +215,7 @@ pub fn sidebar_pane(
       fn() { state.open_compose() },
       hierarchy=comma_ui::Hierarchy::Primary,
       size=comma_ui::Size::Sm,
-      leading=comma_icons::outlined_edit_big,
+      leading=iv_comma_icon(invar_icons::compose()),
       full_width=true,
       height=38.0,
       icon_side=16.0,
@@ -236,7 +236,7 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "收件箱",
-            comma_icons::outlined_arrow_inbox,
+            invar_icons::inbox(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Inbox },
             fn() { state.select_folder(.Inbox) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
@@ -247,7 +247,7 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "已加星",
-            icon_star_outlined,
+            invar_icons::star(),
             fn() { state.effective_starred_only() },
             fn() { state.select_starred() },
             count=fn() { starred_thread_count(state.snapshot.get()) },
@@ -258,17 +258,18 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "草稿",
-            comma_icons::outlined_file_text,
+            invar_icons::file_text(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Drafts },
             fn() { state.select_folder(.Drafts) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Drafts) },
+            active_icon=invar_icons::file_filled(),
           )
 
           // 已发送
           sidebar_folder_row(
             folders,
             "已发送",
-            comma_icons::outlined_send,
+            invar_icons::send(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Sent },
             fn() { state.select_folder(.Sent) },
           )
@@ -277,7 +278,7 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "归档",
-            comma_icons::outlined_archive_1,
+            invar_icons::archive(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Archive },
             fn() { state.select_folder(.Archive) },
           )
@@ -286,7 +287,7 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "垃圾邮件",
-            comma_icons::outlined_exclamation_triangle,
+            invar_icons::alert_triangle(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Spam },
             fn() { state.select_folder(.Spam) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Spam) },
@@ -296,7 +297,7 @@ pub fn sidebar_pane(
           sidebar_folder_row(
             folders,
             "回收站",
-            comma_icons::outlined_trash_can,
+            invar_icons::trash(),
             fn() { !state.effective_starred_only() && state.effective_folder() == .Trash },
             fn() { state.select_folder(.Trash) },
           )
@@ -383,7 +384,7 @@ pub fn sidebar_pane(
             .gap(view::Live::Is(6.0))
 
             if mode == 1 {
-              let sp = comma_ui::icon_node(strip, comma_icons::outlined_loader, 12.0, fn() { comma_ui::colors().button_primary_bg })
+              let sp = iv_icon_node(strip, invar_icons::loader(), 12.0, fn() { comma_ui::colors().button_primary_bg })
               ui::cycle_spin(sp, 1000.0)
             }
 
@@ -428,7 +429,7 @@ pub fn sidebar_pane(
         fn() { state.open_manage_accounts() },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=comma_icons::outlined_key_2,
+        leading=iv_comma_icon(invar_icons::key()),
         height=30.0,
         icon_side=15.0,
         words=comma_tokens::type_mini,
@@ -441,8 +442,8 @@ pub fn sidebar_pane(
       // Theme toggle button (light / dark)
       let theme_btn = comma_ui::shell_icon_button_node_toggle(
         foot,
-        comma_icons::outlined_moon,
-        comma_icons::outlined_sun,
+        iv_comma_icon(invar_icons::moon()),
+        iv_comma_icon(invar_icons::sun()),
         fn() { state.is_dark() },
         fn() { if state.is_dark() { "切换浅色" } else { "切换深色" } },
         fn() { state.toggle_theme() },
@@ -457,7 +458,7 @@ pub fn sidebar_pane(
       // More / Settings menu (Add account, Manage accounts, Agent MCP, Shortcuts, Appearance, Check updates)
       let more_btn = comma_ui::shell_icon_button_node(
         foot,
-        comma_icons::outlined_settings_gear_2,
+        iv_comma_icon(invar_icons::settings()),
         fn() { "更多选项" },
         fn() { state.settings_menu_open.set(!state.settings_menu_open.untracked()) },
       )
@@ -480,12 +481,17 @@ pub fn sidebar_pane(
 fn sidebar_folder_row(
   parent : view::View,
   label : String,
-  icon : comma_icons::Icon,
+  icon : invar_icons::Icon,
   active : () -> Bool,
   on_press : () -> Unit,
   count~ : () -> Int = fn() { 0 },
   brand_badge~ : Bool = false,
+  active_icon? : invar_icons::Icon,
 ) -> Unit {
+  let solid_icon = match active_icon {
+    Some(ic) => ic
+    None => icon.filled().unwrap_or(icon)
+  }
   let _ = headless::button(
     parent,
     fn() { label },
@@ -511,15 +517,17 @@ fn sidebar_folder_row(
         }
       }))
 
-      let _ = comma_ui::icon_node(
-        row,
-        icon,
-        16.0,
-        fn() {
-          let c = comma_ui::colors()
-          if active() { c.text_primary } else { c.sidebar_icon_secondary }
-        },
-      )
+      row.switch_by(active, fn(ic_slot : view::View, is_on : Bool) -> Unit {
+        let _ = iv_icon_node(
+          ic_slot,
+          if is_on { solid_icon } else { icon },
+          16.0,
+          fn() {
+            let c = comma_ui::colors()
+            if is_on { c.text_primary } else { c.sidebar_icon_secondary }
+          },
+        )
+      })
 
       let _ = row.box(fn(lbl : view::View) -> Unit {
         let _ = lbl

@@ -9,6 +9,7 @@ struct SyncDownload {
   token : String
   limit : Int
   spam_only : Bool
+  quiet : Bool
 }
 
 struct SyncPage {
@@ -19,6 +20,7 @@ struct SyncPage {
   more : Bool
   reset : Bool
   spam_only : Bool
+  quiet : Bool
 }
 
 fn sync_error(e : mail_proto::ProtoError) -> String {
@@ -52,7 +54,7 @@ fn SyncDownload::fetch(self : SyncDownload, tls : mail_proto::TlsOptions) -> Syn
       .Imap => Ok([])
     }
     let page = SyncPage::{
-      account_id: a.id, seq: self.seq, data: Ok(""), cursor: a.cursor, more: false, reset: false, spam_only: true,
+      account_id: a.id, seq: self.seq, data: Ok(""), cursor: a.cursor, more: false, reset: false, spam_only: true, quiet: self.quiet,
     }
     return match spam_res {
       Err(e) => SyncPage::{ ..page, data: Err(sync_error(e)) }
@@ -81,7 +83,7 @@ fn SyncDownload::fetch(self : SyncDownload, tls : mail_proto::TlsOptions) -> Syn
     .Imap => Err(mail_proto::ProtoError::InvalidConfig("Expected OAuth account"))
   }
   let page = SyncPage::{
-    account_id: a.id, seq: self.seq, data: Ok(""), cursor: None, more: false, reset: false, spam_only: false,
+    account_id: a.id, seq: self.seq, data: Ok(""), cursor: None, more: false, reset: false, spam_only: false, quiet: self.quiet,
   }
   match result {
     Err(e) => SyncPage::{ ..page, data: Err(sync_error(e)) }

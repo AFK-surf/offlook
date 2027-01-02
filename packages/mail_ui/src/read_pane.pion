@@ -6,26 +6,41 @@
 ///|   quoted history toggle, `.ics` RSVP card, `attachment_pill_node` PDF cards, and 5s undo-send bar
 ///| - Bottom pinned `ai_input_node`-style quick reply composer (send or expand to full compose dialog)
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "invar_icons"
 import "mail_core"
 import "signals"
 import "ui"
 import "view"
 
 ///| Reactive pluggable message body renderer slot (`NativeView::site` HTML sandbox injected by `cmd/mail_app`).
-///| Parameters: `(parent_view, reactive_message, reactive_images_allowed, on_open_link)`.
+///| `render_fill` optionally mounts a flex-growing viewport body (`grow(1.0)`) so single-expanded-HTML threads
+///| bypass any outer `scroll_area_node` and expose exactly one scrollbar flush at the window's right edge.
 pub struct MessageBodySlot {
   pub render : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit
+  pub render_fill : Option[(view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit]
 }
 
 ///| Constructs a custom `MessageBodySlot`.
 pub fn MessageBodySlot::new(
   render : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit,
+  render_fill? : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit,
 ) -> MessageBodySlot {
-  MessageBodySlot::{ render }
+  MessageBodySlot::{ render, render_fill }
+}
+
+fn is_message_expanded_in_thread(
+  state : MailUiState,
+  msgs : Array[mail_core::Message],
+  mid : String,
+  msg : mail_core::Message,
+) -> Bool {
+  let is_last = msgs.length() > 0 && msgs[msgs.length() - 1].id == mid
+  is_last ||
+  state.expanded_messages.get().contains(mid) ||
+  state.pending_send_for_message(msg) is Some(_)
 }
 
 ///| Renders the right reading column inside the Comma workbench surface.
@@ -53,6 +68,46 @@ pub fn read_pane(
     }
   })
 
+  let has_fill_renderer = match body_slot {
+    Some(bs) => bs.render_fill is Some(_)
+    None => false
+  }
+
+  let single_html_tid = signals::broadcast_computed(fn(_) {
+    if !has_fill_renderer {
+      return None
+    }
+    match visible_active_tid.get() {
+      Some(tid) if !tid.starts_with("agent-") => {
+        let snap = state.snapshot.get()
+        if pending_for(snap, tid) is Some(_) {
+          return None
+        }
+        let msgs = state.effective_active_messages()
+        let mut exp_count = 0
+        let mut folded_count = 0
+        let mut exp_has_html = false
+        for m in msgs {
+          if is_message_expanded_in_thread(state, msgs, m.id, m) {
+            exp_count = exp_count + 1
+            match m.body_html {
+              Some(h) if h.trim() != "" => exp_has_html = true
+              _ => ()
+            }
+          } else {
+            folded_count = folded_count + 1
+          }
+        }
+        if exp_count == 1 && exp_has_html && folded_count <= 3 {
+          Some(tid)
+        } else {
+          None
+        }
+      }
+      _ => None
+    }
+  })
+
   let _ = parent.box(fn(panel : view::View) -> Unit {
     let _ = panel
     .grow(view::Live::Is(1.0))
@@ -64,41 +119,61 @@ pub fn read_pane(
     read_top_bar(panel, layer, state, cur_thread)
     let _ = comma_ui::divider_node(panel)
 
-    // Scrollable thread reading body
-    let _ = comma_ui::scroll_area_node(
-      panel,
-      fn(scroll_body : view::View) -> Unit {
-        let _ = scroll_body
-        .fills_across(view::Live::Is(true))
-        .padding(view::Live::By(fn() {
-          if is_narrow_window() {
-            (14.0, 10.0, 14.0, 14.0)
-          } else {
-            (22.0, 12.0, 22.0, 16.0)
+    // Single-scrollbar flex mode for single-expanded-HTML threads; outer ScrollArea only for plain-text / multi-expanded threads
+    panel.pick(
+      fn() { single_html_tid.get() },
+      fn(mode_slot : view::View, fill_tid_opt : Option[String]) -> Unit {
+        match fill_tid_opt {
+          Some(tid) =>
+          match body_slot {
+            Some(bs) =>
+            match bs.render_fill {
+              Some(fill_fn) => single_html_thread_reader(mode_slot, state, tid, cur_thread, fill_fn)
+              None => ()
+            }
+            None => ()
           }
-        }))
+          None => {
+            let _ = comma_ui::scroll_area_node(
+              mode_slot,
+              fn(scroll_body : view::View) -> Unit {
+                let _ = scroll_body
+                .fills_across(view::Live::Is(true))
+                .padding(view::Live::By(fn() {
+                  if is_narrow_window() {
+                    (14.0, 10.0, 14.0, 14.0)
+                  } else {
+                    (22.0, 12.0, 22.0, 16.0)
+                  }
+                }))
 
-        let _ = scroll_body.box(fn(col : view::View) -> Unit {
-          let _ = col
-          .fills_across(view::Live::Is(true))
-          .max_width(view::Live::Is(Some(920.0)))
+                let _ = scroll_body.box(fn(col : view::View) -> Unit {
+                  let _ = col
+                  .fills_across(view::Live::Is(true))
+                  .max_width(view::Live::Is(Some(920.0)))
 
-          col.pick(
-            fn() { visible_active_tid.get() },
-            fn(slot : view::View, sel : Option[String]) -> Unit {
-              match sel {
-                None => read_empty_state(slot)
-                Some(tid) => thread_content(slot, state, tid, cur_thread, body_slot?=body_slot)
-              }
-            },
-            at_once=true,
-            contents=true,
-          )
-        })
+                  col.pick(
+                    fn() { visible_active_tid.get() },
+                    fn(slot : view::View, sel : Option[String]) -> Unit {
+                      match sel {
+                        None => read_empty_state(slot)
+                        Some(tid) => thread_content(slot, state, tid, cur_thread, body_slot?=body_slot)
+                      }
+                    },
+                    at_once=true,
+                    contents=true,
+                  )
+                })
+              },
+              label="邮件正文",
+              scroll=state.read_scroll,
+              by_hand=true,
+            )
+          }
+        }
       },
-      label="邮件正文",
-      scroll=state.read_scroll,
-      by_hand=true,
+      at_once=true,
+      contents=true,
     )
 
     // Bottom quick reply composer: hidden by default (`reply_open_for == None`), opened only on explicit
@@ -206,7 +281,7 @@ fn read_top_bar(
             fn() { state.open_reply(reply_all=false) },
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
-            leading=icon_reply,
+            leading=iv_comma_icon(invar_icons::reply()),
             icon_only=tight,
             height=26.0,
             icon_side=14.0,
@@ -241,7 +316,7 @@ fn read_top_bar(
             fn() { state.open_forward() },
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
-            leading=comma_icons::outlined_arrow_right,
+            leading=iv_comma_icon(invar_icons::forward()),
             icon_only=tight,
             height=26.0,
             icon_side=14.0,
@@ -303,16 +378,16 @@ fn read_top_bar(
             if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
           }))
           b.switch_by(sel_is_starred, fn(slot : view::View, on : Bool) -> Unit {
-            let _ = comma_ui::icon_node(
+            let _ = iv_icon_node(
               slot,
-              if on { icon_star_filled } else { icon_star_outlined },
+              if on { invar_icons::star_filled() } else { invar_icons::star() },
               15.0,
               fn() {
                 let c = comma_ui::colors()
                 if !has_sel() {
                   c.fg_disabled
                 } else if on {
-                  0xF79009FFL
+                  starred_amber_ink()
                 } else {
                   c.fg_tertiary
                 }
@@ -336,7 +411,7 @@ fn read_top_bar(
         fn() { state.archive_selected() },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=comma_icons::outlined_archive_1,
+        leading=iv_comma_icon(invar_icons::archive()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -359,7 +434,7 @@ fn read_top_bar(
         fn() { state.spam_selected() },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=comma_icons::outlined_exclamation_triangle,
+        leading=iv_comma_icon(invar_icons::alert_triangle()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -389,9 +464,9 @@ fn read_top_bar(
             if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
           }))
           b.switch_by(sel_is_unread, fn(slot : view::View, unread : Bool) -> Unit {
-            let _ = comma_ui::icon_node(
+            let _ = iv_icon_node(
               slot,
-              if unread { icon_mail_open } else { comma_icons::outlined_email_2_unread },
+              if unread { invar_icons::mail_open() } else { invar_icons::mail() },
               15.0,
               fn() {
                 let c = comma_ui::colors()
@@ -416,7 +491,7 @@ fn read_top_bar(
         fn() { state.trash_selected() },
         hierarchy=comma_ui::Hierarchy::TertiaryGray,
         size=comma_ui::Size::Xs,
-        leading=comma_icons::outlined_trash_can,
+        leading=iv_comma_icon(invar_icons::trash()),
         icon_only=true,
         height=26.0,
         icon_side=15.0,
@@ -442,6 +517,371 @@ fn read_top_bar(
       },
     )
   })
+}
+
+///| Single-scrollbar direct flex reader for single-expanded-HTML threads:
+///| - Shrink-0 compact metadata header (`22pt` horizontal grid)
+///| - Flex-1 full-width `NativeView::site` (`grow(1.0)`, zero outer `ScrollArea`, scrollbar flush at window right edge)
+///| - Optional shrink-0 bottom `.ics` / file attachments strip
+#render_thread
+fn single_html_thread_reader(
+  parent : view::View,
+  state : MailUiState,
+  tid : String,
+  cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
+  fill_fn : (view::View, () -> mail_core::Message, () -> Bool, (String) -> Unit) -> Unit,
+) -> Unit {
+  let active_html_msg = fn() -> mail_core::Message {
+    let msgs = state.effective_active_messages()
+    for m in msgs {
+      if is_message_expanded_in_thread(state, msgs, m.id, m) {
+        return m
+      }
+    }
+    if msgs.length() > 0 {
+      msgs[msgs.length() - 1]
+    } else {
+      mail_core::Message::{
+        id: "",
+        account_id: "",
+        folder: .Inbox,
+        message_id: "",
+        in_reply_to: None,
+        references: [],
+        from: mail_core::Address::new("", ""),
+        to: [],
+        cc: [],
+        subject: "",
+        body_text: "",
+        body_html: None,
+        sent_at_ms: 0L,
+        unread: false,
+        starred: false,
+        attachments: [],
+        invite: None,
+        ical_raw: None,
+        is_bulk: false,
+      }
+    }
+  }
+  let images_allowed = fn() -> Bool { state.allowed_images.get().contains(tid) }
+  let on_open_link = fn(href : String) -> Unit { state.open_link(href) }
+
+  let _ = parent.box(fn(stage : view::View) -> Unit {
+    let _ = stage
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .min_height(view::Live::Is(Some(0.0)))
+    .fills_across(view::Live::Is(true))
+
+    let _ = stage.box(fn(top_pad : view::View) -> Unit {
+      let _ = top_pad
+      .fills_across(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .padding(view::Live::By(fn() {
+        if is_narrow_window() {
+          (14.0, 10.0, 14.0, 6.0)
+        } else {
+          (22.0, 12.0, 22.0, 8.0)
+        }
+      }))
+
+      let _ = top_pad.box(fn(hdr_col : view::View) -> Unit {
+        let _ = hdr_col
+        .fills_across(view::Live::Is(true))
+        .max_width(view::Live::Is(Some(920.0)))
+        .gap(view::Live::Is(8.0))
+
+        thread_subject_header(hdr_col, state, cur_thread)
+        thread_folded_history_card(hdr_col, state)
+        message_sender_header(hdr_col, state, active_html_msg, fn() { false })
+
+        hdr_col.pick(
+          fn() {
+            let (imgs, pixels) = remote_image_counts(active_html_msg())
+            imgs > 0 || pixels > 0
+          },
+          fn(slot : view::View, has_remote : Bool) -> Unit {
+            if has_remote {
+              remote_image_banner(slot, state, tid, active_html_msg)
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
+
+        hdr_col.pick(
+          fn() { state.pending_send_for_message(active_html_msg()) },
+          fn(slot : view::View, pending : Option[PendingSendRecord]) -> Unit {
+            match pending {
+              Some(rec) => undo_send_inline_bar(slot, state, rec)
+              None => ()
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
+      })
+    })
+
+    // Direct flex-1 full-width HTML NativeView::site (zero outer ScrollArea!)
+    let _ = stage.box(fn(body_viewport : view::View) -> Unit {
+      let _ = body_viewport
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .min_height(view::Live::Is(Some(0.0)))
+      .fills_across(view::Live::Is(true))
+
+      fill_fn(body_viewport, active_html_msg, images_allowed, on_open_link)
+    })
+
+    // Compact bottom invite / attachments bar when present
+    stage.pick(
+      fn() {
+        let m = active_html_msg()
+        m.invite is Some(_) || non_ics_attachments(m).length() > 0
+      },
+      fn(foot_slot : view::View, has_foot : Bool) -> Unit {
+        if has_foot {
+          let _ = comma_ui::divider_node(foot_slot)
+          let _ = foot_slot.box(fn(foot_wrap : view::View) -> Unit {
+            let _ = foot_wrap
+            .fills_across(view::Live::Is(true))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::By(fn() {
+              if is_narrow_window() {
+                (14.0, 8.0, 14.0, 10.0)
+              } else {
+                (22.0, 8.0, 22.0, 12.0)
+              }
+            }))
+
+            let _ = foot_wrap.box(fn(foot_col : view::View) -> Unit {
+              let _ = foot_col
+              .fills_across(view::Live::Is(true))
+              .max_width(view::Live::Is(Some(920.0)))
+              .gap(view::Live::Is(8.0))
+
+              foot_col.pick(
+                fn() { active_html_msg().invite is Some(_) },
+                fn(inv_slot : view::View, has_inv : Bool) -> Unit {
+                  if has_inv {
+                    calendar_invite_card(inv_slot, state, active_html_msg)
+                  }
+                },
+                at_once=true,
+                contents=true,
+              )
+
+              foot_col.pick(
+                fn() { non_ics_attachments(active_html_msg()).length() > 0 },
+                fn(att_slot : view::View, has_atts : Bool) -> Unit {
+                  if has_atts {
+                    message_attachments_section(att_slot, state, active_html_msg)
+                  }
+                },
+                at_once=true,
+                contents=true,
+              )
+            })
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+  })
+}
+
+#render_thread
+fn thread_subject_header(
+  parent : view::View,
+  state : MailUiState,
+  cur_thread : signals::Computed[Option[mail_core::ThreadSummary]],
+) -> Unit {
+  let acct_of_thread = fn() -> Option[mail_core::Account] {
+    let s = state.snapshot.get()
+    let msgs = state.effective_active_messages()
+    match cur_thread.get() {
+      Some(t) => find_account(s, t.account_id)
+      None =>
+      if msgs.length() > 0 {
+        find_account(s, msgs[0].account_id)
+      } else {
+        None
+      }
+    }
+  }
+
+  let _ = parent.box(fn(title_row : view::View) -> Unit {
+    let _ = title_row
+    .row(view::Live::Is(true))
+    .fills_across(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .gap(view::Live::Is(10.0))
+    .padding(view::Live::Is((0.0, 0.0, 0.0, 6.0)))
+
+    let _ = title_row.box(fn(subj_wrap : view::View) -> Unit {
+      let _ = subj_wrap
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      let _ = comma_ui::text_node(
+        subj_wrap,
+        fn() {
+          match cur_thread.get() {
+            Some(t) => t.subject
+            None => {
+              let msgs = state.effective_active_messages()
+              if msgs.length() > 0 { msgs[0].subject } else { "" }
+            }
+          }
+        },
+        role=comma_tokens::type_title3,
+        weight=comma_tokens::weight_semibold,
+        ink=fn() { comma_ui::colors().text_primary },
+      )
+    })
+
+    let _ = title_row.box(fn(badge : view::View) -> Unit {
+      let _ = badge
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(0.0))
+      .padding(view::Live::Is((7.0, 2.0, 7.0, 2.0)))
+      .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+      .gap(view::Live::Is(4.0))
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        match acct_of_thread() {
+          Some(a) =>
+          match a.provider {
+            .Outlook => if comma_ui::is_dark() { c.utility_blue_50 } else { 0xEBF3FFFFL }
+            .Gmail => if comma_ui::is_dark() { c.utility_error_50 } else { 0xFEF2F2FFL }
+            .Imap => if comma_ui::is_dark() { c.utility_gray_50 } else { c.bg_quaternary }
+          }
+          None => c.bg_quaternary
+        }
+      }))
+
+      provider_color_icon_by(
+        badge,
+        fn() {
+          match acct_of_thread() {
+            Some(a) => a.provider
+            None => .Imap
+          }
+        },
+        size=12.0,
+      )
+
+      let _ = comma_ui::text_node(
+        badge,
+        fn() {
+          let s = state.snapshot.get()
+          match acct_of_thread() {
+            Some(a) => mail_core::account_short_name(s.accounts, a.id)
+            None => "Mail"
+          }
+        },
+        role=comma_tokens::type_micro,
+        weight=comma_tokens::weight_medium,
+        ink=fn() {
+          let c = comma_ui::colors()
+          match acct_of_thread() {
+            Some(a) =>
+            match a.provider {
+              .Outlook => if comma_ui::is_dark() { c.utility_blue_700 } else { 0x175CD3FFL }
+              .Gmail => if comma_ui::is_dark() { c.utility_error_700 } else { 0xB42318FFL }
+              .Imap => c.text_secondary
+            }
+            None => c.text_secondary
+          }
+        },
+        one_line=true,
+      )
+    })
+  })
+}
+
+#render_thread
+fn thread_folded_history_card(parent : view::View, state : MailUiState) -> Unit {
+  let has_folded = fn() -> Bool {
+    let msgs = state.effective_active_messages()
+    for m in msgs {
+      if !is_message_expanded_in_thread(state, msgs, m.id, m) {
+        return true
+      }
+    }
+    false
+  }
+
+  parent.pick(
+    has_folded,
+    fn(slot : view::View, show_folded : Bool) -> Unit {
+      if show_folded {
+        let _ = slot.box(fn(card_wrap : view::View) -> Unit {
+          let _ = card_wrap
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((0.0, 0.0, 0.0, 12.0)))
+
+          let _ = card_wrap.box(fn(card : view::View) -> Unit {
+            let _ = card
+            .fills_across(view::Live::Is(true))
+            .radius(view::Live::Is(comma_tokens::radius_xl))
+            .clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              if comma_ui::is_dark() { c.bg_tertiary } else { 0xF8F8F9FFL }
+            }))
+            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+            card.each(
+              fn() {
+                let msgs = state.effective_active_messages()
+                let out : Array[mail_core::Message] = []
+                for m in msgs {
+                  if !is_message_expanded_in_thread(state, msgs, m.id, m) {
+                    out.push(m)
+                  }
+                }
+                out
+              },
+              fn(m : mail_core::Message) { m.id },
+              fn(row_slot : view::View, msg_sig : signals::Signal[mail_core::Message]) -> Unit {
+                let mid = msg_sig.untracked().id
+                row_slot.show(
+                  fn() {
+                    let msgs = state.effective_active_messages()
+                    let mut first_folded = ""
+                    for m in msgs {
+                      if !is_message_expanded_in_thread(state, msgs, m.id, m) {
+                        first_folded = m.id
+                        break
+                      }
+                    }
+                    first_folded != "" && first_folded != mid
+                  },
+                  at_once=true,
+                  fn(div_slot : view::View) -> Unit {
+                    let _ = comma_ui::divider_node(div_slot)
+                  },
+                )
+                folded_message(row_slot, state, fn() { msg_sig.get() })
+              },
+              at_once=true,
+              contents=true,
+            )
+          })
+        })
+      }
+    },
+    at_once=true,
+    contents=true,
+  )
 }
 
 ///| Empty state when no thread is selected.
@@ -506,203 +946,16 @@ fn thread_content(
     return
   }
 
-  // Compact unified header row: Subject + inline colored account source badge
-  let acct_of_thread = fn() -> Option[mail_core::Account] {
-    let s = state.snapshot.get()
-    let msgs = state.effective_active_messages()
-    match cur_thread.get() {
-      Some(t) => find_account(s, t.account_id)
-      None =>
-      if msgs.length() > 0 {
-        find_account(s, msgs[0].account_id)
-      } else {
-        None
-      }
-    }
-  }
-
-  let _ = parent.box(fn(title_row : view::View) -> Unit {
-    let _ = title_row
-    .row(view::Live::Is(true))
-    .fills_across(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Start)))
-    .gap(view::Live::Is(10.0))
-    .padding(view::Live::Is((0.0, 0.0, 0.0, 10.0)))
-
-    let _ = title_row.box(fn(subj_wrap : view::View) -> Unit {
-      let _ = subj_wrap
-      .grow(view::Live::Is(1.0))
-      .shrink(view::Live::Is(1.0))
-      .min_width(view::Live::Is(Some(0.0)))
-      let _ = comma_ui::text_node(
-        subj_wrap,
-        fn() {
-          match cur_thread.get() {
-            Some(t) => t.subject
-            None => {
-              let msgs = state.effective_active_messages()
-              if msgs.length() > 0 { msgs[0].subject } else { "" }
-            }
-          }
-        },
-        role=comma_tokens::type_title3,
-        weight=comma_tokens::weight_semibold,
-        ink=fn() { comma_ui::colors().text_primary },
-      )
-    })
-
-    // Compact right-aligned source badge (`[icon] Gmail`)
-    let _ = title_row.box(fn(badge : view::View) -> Unit {
-      let _ = badge
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .shrink(view::Live::Is(0.0))
-      .padding(view::Live::Is((7.0, 2.0, 7.0, 2.0)))
-      .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
-      .gap(view::Live::Is(4.0))
-      .radius(view::Live::Is(comma_tokens::radius_sm))
-      .ground(view::Live::By(fn() {
-        let c = comma_ui::colors()
-        match acct_of_thread() {
-          Some(a) =>
-          match a.provider {
-            .Outlook => if comma_ui::is_dark() { c.utility_blue_50 } else { 0xEBF3FFFFL }
-            .Gmail => if comma_ui::is_dark() { c.utility_error_50 } else { 0xFEF2F2FFL }
-            .Imap => if comma_ui::is_dark() { c.utility_gray_50 } else { c.bg_quaternary }
-          }
-          None => c.bg_quaternary
-        }
-      }))
-
-      provider_color_icon_by(
-        badge,
-        fn() {
-          match acct_of_thread() {
-            Some(a) => a.provider
-            None => .Imap
-          }
-        },
-        size=12.0,
-      )
-
-      let _ = comma_ui::text_node(
-        badge,
-        fn() {
-          let s = state.snapshot.get()
-          match acct_of_thread() {
-            Some(a) => mail_core::account_short_name(s.accounts, a.id)
-            None => "Mail"
-          }
-        },
-        role=comma_tokens::type_micro,
-        weight=comma_tokens::weight_medium,
-        ink=fn() {
-          let c = comma_ui::colors()
-          match acct_of_thread() {
-            Some(a) =>
-            match a.provider {
-              .Outlook => if comma_ui::is_dark() { c.utility_blue_700 } else { 0x175CD3FFL }
-              .Gmail => if comma_ui::is_dark() { c.utility_error_700 } else { 0xB42318FFL }
-              .Imap => c.text_secondary
-            }
-            None => c.text_secondary
-          }
-        },
-        one_line=true,
-      )
-    })
-  })
-
-  // Folded earlier messages container (when there are collapsed earlier messages, render them cleanly
-  // in a soft rounded card with 0.5pt dividers matching `2-invar-comma.png`)
-  let is_msg_expanded = fn(mid : String, msg : mail_core::Message) -> Bool {
-    let msgs = state.effective_active_messages()
-    let is_last = msgs.length() > 0 && msgs[msgs.length() - 1].id == mid
-    is_last ||
-    state.expanded_messages.get().contains(mid) ||
-    state.pending_send_for_message(msg) is Some(_)
-  }
-
-  let has_folded = fn() -> Bool {
-    let msgs = state.effective_active_messages()
-    for m in msgs {
-      if !is_msg_expanded(m.id, m) {
-        return true
-      }
-    }
-    false
-  }
-
-  parent.pick(
-    has_folded,
-    fn(slot : view::View, show_folded : Bool) -> Unit {
-      if show_folded {
-        let _ = slot.box(fn(card_wrap : view::View) -> Unit {
-          let _ = card_wrap
-          .fills_across(view::Live::Is(true))
-          .padding(view::Live::Is((0.0, 0.0, 0.0, 20.0)))
-
-          let _ = card_wrap.box(fn(card : view::View) -> Unit {
-            let _ = card
-            .fills_across(view::Live::Is(true))
-            .radius(view::Live::Is(comma_tokens::radius_xl))
-            .clips(view::Live::Is(true))
-            .ground(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if comma_ui::is_dark() { c.bg_tertiary } else { 0xF8F8F9FFL }
-            }))
-            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-
-            card.each(
-              fn() {
-                let out : Array[mail_core::Message] = []
-                for m in state.effective_active_messages() {
-                  if !is_msg_expanded(m.id, m) {
-                    out.push(m)
-                  }
-                }
-                out
-              },
-              fn(m : mail_core::Message) { m.id },
-              fn(row_slot : view::View, msg_sig : signals::Signal[mail_core::Message]) -> Unit {
-                let mid = msg_sig.untracked().id
-                // Hairline divider before every folded row except the first
-                row_slot.show(
-                  fn() {
-                    let msgs = state.effective_active_messages()
-                    let mut first_folded = ""
-                    for m in msgs {
-                      if !is_msg_expanded(m.id, m) {
-                        first_folded = m.id
-                        break
-                      }
-                    }
-                    first_folded != "" && first_folded != mid
-                  },
-                  at_once=true,
-                  fn(div_slot : view::View) -> Unit {
-                    let _ = comma_ui::divider_node(div_slot)
-                  },
-                )
-                folded_message(row_slot, state, fn() { msg_sig.get() })
-              },
-              at_once=true,
-              contents=true,
-            )
-          })
-        })
-      }
-    },
-    at_once=true,
-    contents=true,
-  )
+  thread_subject_header(parent, state, cur_thread)
+  thread_folded_history_card(parent, state)
 
   // Expanded messages (latest + any unfolded earlier messages)
   parent.each(
     fn() {
+      let msgs = state.effective_active_messages()
       let out : Array[mail_core::Message] = []
-      for m in state.effective_active_messages() {
-        if is_msg_expanded(m.id, m) {
+      for m in msgs {
+        if is_message_expanded_in_thread(state, msgs, m.id, m) {
           out.push(m)
         }
       }
@@ -716,7 +969,7 @@ fn thread_content(
           let msgs = state.effective_active_messages()
           let mut first_exp = ""
           for m in msgs {
-            if is_msg_expanded(m.id, m) {
+            if is_message_expanded_in_thread(state, msgs, m.id, m) {
               first_exp = m.id
               break
             }
@@ -850,6 +1103,259 @@ fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_
   )
 }
 
+#render_thread
+fn message_sender_header(
+  parent : view::View,
+  state : MailUiState,
+  msg_fn : () -> mail_core::Message,
+  can_collapse : () -> Bool,
+) -> Unit {
+  let _ = parent.box(fn(head : view::View) -> Unit {
+    let _ = head
+    .fills_across(view::Live::Is(true))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(10.0))
+
+    let _ = comma_ui::avatar_node(
+      head,
+      fn() { msg_fn().from.display() },
+      size=comma_ui::AvatarSize::AvatarSm,
+      tint=fn() { Some(comma_ui::workspace_tint(msg_fn().from.display())) },
+    )
+
+    let _ = head.box(fn(meta_col : view::View) -> Unit {
+      let _ = meta_col
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(1.0))
+
+      let _ = meta_col.box(fn(line1 : view::View) -> Unit {
+        let _ = line1
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+
+        let _ = comma_ui::text_node(
+          line1,
+          fn() { msg_fn().from.display() },
+          role=comma_tokens::type_small,
+          weight=comma_tokens::weight_semibold,
+          ink=fn() { comma_ui::colors().text_primary },
+          one_line=true,
+        )
+
+        let _ = headless::button(
+          line1,
+          fn() { "复制发件人邮箱 \{msg_fn().from.email}" },
+          fn(_v : view::View) { state.copy_email_address(signals::untracked(msg_fn).from.email) },
+          fn(addr_btn : view::View, _b : headless::Button) -> Unit {
+            let _ = addr_btn
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .padding(view::Live::Is((4.0, 1.0, 4.0, 1.0)))
+            .radius(view::Live::Is(comma_tokens::radius_xs))
+            .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+            .ground(view::Live::By(fn() {
+              if addr_btn.pointed() { comma_ui::colors().bg_secondary } else { 0L }
+            }))
+            .words(
+              view::Live::By(fn() { msg_fn().from.email }),
+              look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
+            )
+            .allow_ellipsis(view::Live::Is(true))
+            .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          },
+        )
+
+        let _ = line1.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+
+        line1.pick(
+          can_collapse,
+          fn(col_slot : view::View, collapsible : Bool) -> Unit {
+            if collapsible {
+              let _ = comma_ui::button_node(
+                col_slot,
+                fn() { "收起" },
+                fn() { state.toggle_message_expanded(signals::untracked(msg_fn).id) },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=22.0,
+                words=comma_tokens::type_micro,
+              )
+            }
+          },
+          at_once=true,
+          contents=true,
+        )
+
+        let _ = line1.box(fn(ts : view::View) -> Unit {
+          let look = view::WordsLook::{
+            ..comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
+            tabular: Some(true),
+          }
+          let _ = ts
+          .shrink(view::Live::Is(0.0))
+          .words(
+            view::Live::By(fn() { format_msg_time(msg_fn().sent_at_ms, (state.now_ms)(), (state.tz_offset_min)()) }),
+            look=look,
+          )
+          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+      })
+
+      let _ = meta_col.box(fn(rec_line : view::View) -> Unit {
+        let _ = rec_line
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(
+          view::Live::By(fn() {
+            let m = msg_fn()
+            let base = "发给 \{join_addresses(m.to)}"
+            if m.cc.is_empty() {
+              base
+            } else {
+              "\{base}  抄送 \{join_addresses(m.cc)}"
+            }
+          }),
+          look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
+        )
+        .allow_ellipsis(view::Live::Is(true))
+        .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+    })
+  })
+}
+
+#render_thread
+fn message_attachments_section(
+  parent : view::View,
+  state : MailUiState,
+  msg_fn : () -> mail_core::Message,
+) -> Unit {
+  let _ = parent.box(fn(att_sec : view::View) -> Unit {
+    let _ = att_sec
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+    .gap(view::Live::Is(8.0))
+
+    let m0 = signals::untracked(msg_fn)
+    let atts = non_ics_attachments(m0)
+
+    let _ = comma_ui::text_node(
+      att_sec,
+      fn() { "附件 (\{atts.length()})" },
+      role=comma_tokens::type_mini,
+      weight=comma_tokens::weight_medium,
+      ink=fn() { comma_ui::colors().text_tertiary },
+      one_line=true,
+    )
+
+    let _ = att_sec.box(fn(row : view::View) -> Unit {
+      let _ = row
+      .row(view::Live::Is(true))
+      .wraps(view::Live::Is(Some(10.0)))
+      .gap(view::Live::Is(10.0))
+
+      for att in atts {
+        let a = att
+        let _ = headless::button(
+          row,
+          fn() { "\{a.filename} \{format_size_bytes(a.size_bytes)}" },
+          fn(_v : view::View) { state.save_attachment(m0.account_id, m0.id, a) },
+          fn(btn : view::View, _b : headless::Button) -> Unit {
+            let _ = btn.cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+            let _ = comma_ui::attachment_pill_node(
+              btn,
+              icon=fn(icon_slot : view::View) -> Unit {
+                file_type_icon_node(icon_slot, a.filename, a.content_type, size=28.0)
+              },
+              icon_ground=fn() { 0L },
+              icon_side=32.0,
+              icon_radius=0.0,
+              ground=fn() {
+                let c = comma_ui::colors()
+                if btn.pointed() { c.bg_secondary } else { c.bg_primary }
+              },
+              edge_color=fn() { comma_ui::colors().border_primary },
+              edge_w=comma_tokens::border_width_0_5,
+              radius=comma_tokens::radius_xl,
+              max_width=240.0,
+              gap=10.0,
+              padding=(12.0, 10.0, 16.0, 10.0),
+              fn(pill : view::View) -> Unit {
+                let _ = pill.box(fn(meta : view::View) -> Unit {
+                  let _ = meta
+                  .grow(view::Live::Is(1.0))
+                  .shrink(view::Live::Is(1.0))
+                  .min_width(view::Live::Is(Some(0.0)))
+                  .gap(view::Live::Is(2.0))
+
+                  let _ = meta.box(fn(nm : view::View) -> Unit {
+                    let _ = nm
+                    .min_width(view::Live::Is(Some(0.0)))
+                    .words(
+                      view::Live::Is(a.filename),
+                      look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1),
+                    )
+                    .allow_ellipsis(view::Live::Is(true))
+                    .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                  })
+                  let _ = meta.box(fn(sz : view::View) -> Unit {
+                    let _ = sz
+                    .words(
+                      view::Live::Is(format_size_bytes(a.size_bytes)),
+                      look=comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
+                    )
+                    .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                })
+              },
+            )
+            comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+          },
+        )
+      }
+    })
+  })
+}
+
+#render_thread
+fn undo_send_inline_bar(
+  parent : view::View,
+  state : MailUiState,
+  rec : PendingSendRecord,
+) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(8.0))
+    .padding(view::Live::Is((12.0, 6.0, 8.0, 6.0)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+    let _ = comma_ui::text_node(
+      row,
+      fn() { "将在 5 秒后发送" },
+      role=comma_tokens::type_mini,
+      ink=fn() { comma_ui::colors().text_tertiary },
+      one_line=true,
+    )
+    let _ = comma_ui::button_node(
+      row,
+      fn() { "撤销发送" },
+      fn() { state.trigger_undo(rec.undo_id) },
+      hierarchy=comma_ui::Hierarchy::SecondaryColor,
+      size=comma_ui::Size::Xs,
+      height=26.0,
+      words=comma_tokens::type_mini,
+    )
+  })
+}
+
 ///| Expanded message view with tinted circular sender avatar, sender info, privacy banner,
 ///| reactive `MessageBodySlot`, quote toggle, invite card, PDF/file attachments, and undo-send bar.
 #render_thread
@@ -876,123 +1382,7 @@ fn expanded_message(
       !is_last && state.pending_send_for_message(msg_fn()) is None
     }
 
-    // Compact sender header with 32x32 tinted avatar, click-to-copy email, Cc line, and collapse toggle
-    let _ = sec.box(fn(head : view::View) -> Unit {
-      let _ = head
-      .fills_across(view::Live::Is(true))
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(10.0))
-
-      let _ = comma_ui::avatar_node(
-        head,
-        fn() { msg_fn().from.display() },
-        size=comma_ui::AvatarSize::AvatarSm,
-        tint=fn() { Some(comma_ui::workspace_tint(msg_fn().from.display())) },
-      )
-
-      let _ = head.box(fn(meta_col : view::View) -> Unit {
-        let _ = meta_col
-        .grow(view::Live::Is(1.0))
-        .shrink(view::Live::Is(1.0))
-        .min_width(view::Live::Is(Some(0.0)))
-        .gap(view::Live::Is(1.0))
-
-        let _ = meta_col.box(fn(line1 : view::View) -> Unit {
-          let _ = line1
-          .row(view::Live::Is(true))
-          .fills_across(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(6.0))
-
-          let _ = comma_ui::text_node(
-            line1,
-            fn() { msg_fn().from.display() },
-            role=comma_tokens::type_small,
-            weight=comma_tokens::weight_semibold,
-            ink=fn() { comma_ui::colors().text_primary },
-            one_line=true,
-          )
-
-          let _ = headless::button(
-            line1,
-            fn() { "复制发件人邮箱 \{msg_fn().from.email}" },
-            fn(_v : view::View) { state.copy_email_address(signals::untracked(msg_fn).from.email) },
-            fn(addr_btn : view::View, _b : headless::Button) -> Unit {
-              let _ = addr_btn
-              .shrink(view::Live::Is(1.0))
-              .min_width(view::Live::Is(Some(0.0)))
-              .padding(view::Live::Is((4.0, 1.0, 4.0, 1.0)))
-              .radius(view::Live::Is(comma_tokens::radius_xs))
-              .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-              .ground(view::Live::By(fn() {
-                if addr_btn.pointed() { comma_ui::colors().bg_secondary } else { 0L }
-              }))
-              .words(
-                view::Live::By(fn() { msg_fn().from.email }),
-                look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
-              )
-              .allow_ellipsis(view::Live::Is(true))
-              .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-            },
-          )
-
-          let _ = line1.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-
-          line1.pick(
-            can_collapse,
-            fn(col_slot : view::View, collapsible : Bool) -> Unit {
-              if collapsible {
-                let _ = comma_ui::button_node(
-                  col_slot,
-                  fn() { "收起" },
-                  fn() { state.toggle_message_expanded(mid) },
-                  hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                  size=comma_ui::Size::Xs,
-                  height=22.0,
-                  words=comma_tokens::type_micro,
-                )
-              }
-            },
-            at_once=true,
-            contents=true,
-          )
-
-          let _ = line1.box(fn(ts : view::View) -> Unit {
-            let look = view::WordsLook::{
-              ..comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
-              tabular: Some(true),
-            }
-            let _ = ts
-            .shrink(view::Live::Is(0.0))
-            .words(
-              view::Live::By(fn() { format_msg_time(msg_fn().sent_at_ms, (state.now_ms)(), (state.tz_offset_min)()) }),
-              look=look,
-            )
-            .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-          })
-        })
-
-        let _ = meta_col.box(fn(rec_line : view::View) -> Unit {
-          let _ = rec_line
-          .min_width(view::Live::Is(Some(0.0)))
-          .words(
-            view::Live::By(fn() {
-              let m = msg_fn()
-              let base = "发给 \{join_addresses(m.to)}"
-              if m.cc.is_empty() {
-                base
-              } else {
-                "\{base}  抄送 \{join_addresses(m.cc)}"
-              }
-            }),
-            look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1),
-          )
-          .allow_ellipsis(view::Live::Is(true))
-          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-        })
-      })
-    })
+    message_sender_header(sec, state, msg_fn, can_collapse)
 
     // Remote image privacy banner
     sec.pick(
@@ -1040,7 +1430,7 @@ fn expanded_message(
                 fn() { state.toggle_quote(mid) },
                 hierarchy=comma_ui::Hierarchy::SecondaryGray,
                 size=comma_ui::Size::Xs,
-                trailing=comma_icons::outlined_chevron_down_small,
+                trailing=iv_comma_icon(invar_icons::chevron_down()),
                 height=28.0,
                 icon_side=14.0,
                 words=comma_tokens::type_mini,
@@ -1102,96 +1492,12 @@ fn expanded_message(
       contents=true,
     )
 
-    // Non-`.ics` attachments section (`附件 (N)` + PDF/document cards matching `2-invar-comma.png`)
+    // Non-`.ics` attachments section (`附件 (N)`)
     sec.pick(
       fn() { non_ics_attachments(msg_fn()).length() > 0 },
       fn(slot : view::View, has_atts : Bool) -> Unit {
         if has_atts {
-          let _ = slot.box(fn(att_sec : view::View) -> Unit {
-            let _ = att_sec
-            .fills_across(view::Live::Is(true))
-            .padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
-            .gap(view::Live::Is(10.0))
-
-            let m0 = signals::untracked(msg_fn)
-            let atts = non_ics_attachments(m0)
-
-            let _ = comma_ui::text_node(
-              att_sec,
-              fn() { "附件 (\{atts.length()})" },
-              role=comma_tokens::type_mini,
-              weight=comma_tokens::weight_medium,
-              ink=fn() { comma_ui::colors().text_tertiary },
-              one_line=true,
-            )
-
-            let _ = att_sec.box(fn(row : view::View) -> Unit {
-              let _ = row
-              .row(view::Live::Is(true))
-              .wraps(view::Live::Is(Some(10.0)))
-              .gap(view::Live::Is(10.0))
-
-              for att in atts {
-                let a = att
-                let _ = headless::button(
-                  row,
-                  fn() { "\{a.filename} \{format_size_bytes(a.size_bytes)}" },
-                  fn(_v : view::View) { state.save_attachment(m0.account_id, m0.id, a) },
-                  fn(btn : view::View, _b : headless::Button) -> Unit {
-                    let _ = btn.cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-                    let _ = comma_ui::attachment_pill_node(
-                      btn,
-                      icon=fn(icon_slot : view::View) -> Unit {
-                        file_type_icon_node(icon_slot, a.filename, a.content_type, size=28.0)
-                      },
-                      icon_ground=fn() { 0L },
-                      icon_side=32.0,
-                      icon_radius=0.0,
-                      ground=fn() {
-                        let c = comma_ui::colors()
-                        if btn.pointed() { c.bg_secondary } else { c.bg_primary }
-                      },
-                      edge_color=fn() { comma_ui::colors().border_primary },
-                      edge_w=comma_tokens::border_width_0_5,
-                      radius=comma_tokens::radius_xl,
-                      max_width=240.0,
-                      gap=10.0,
-                      padding=(12.0, 10.0, 16.0, 10.0),
-                      fn(pill : view::View) -> Unit {
-                        let _ = pill.box(fn(meta : view::View) -> Unit {
-                          let _ = meta
-                          .grow(view::Live::Is(1.0))
-                          .shrink(view::Live::Is(1.0))
-                          .min_width(view::Live::Is(Some(0.0)))
-                          .gap(view::Live::Is(2.0))
-
-                          let _ = meta.box(fn(nm : view::View) -> Unit {
-                            let _ = nm
-                            .min_width(view::Live::Is(Some(0.0)))
-                            .words(
-                              view::Live::Is(a.filename),
-                              look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1),
-                            )
-                            .allow_ellipsis(view::Live::Is(true))
-                            .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
-                          })
-                          let _ = meta.box(fn(sz : view::View) -> Unit {
-                            let _ = sz
-                            .words(
-                              view::Live::Is(format_size_bytes(a.size_bytes)),
-                              look=comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
-                            )
-                            .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-                          })
-                        })
-                      },
-                    )
-                    comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
-                  },
-                )
-              }
-            })
-          })
+          message_attachments_section(slot, state, msg_fn)
         }
       },
       at_once=true,
@@ -1203,35 +1509,7 @@ fn expanded_message(
       fn() { state.pending_send_for_message(msg_fn()) },
       fn(slot : view::View, pending : Option[PendingSendRecord]) -> Unit {
         match pending {
-          Some(rec) => {
-            let _ = slot.box(fn(row : view::View) -> Unit {
-              let _ = row
-              .row(view::Live::Is(true))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .gap(view::Live::Is(8.0))
-              .padding(view::Live::Is((12.0, 6.0, 8.0, 6.0)))
-              .radius(view::Live::Is(comma_tokens::radius_md))
-              .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-              .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-
-              let _ = comma_ui::text_node(
-                row,
-                fn() { "将在 5 秒后发送" },
-                role=comma_tokens::type_mini,
-                ink=fn() { comma_ui::colors().text_tertiary },
-                one_line=true,
-              )
-              let _ = comma_ui::button_node(
-                row,
-                fn() { "撤销发送" },
-                fn() { state.trigger_undo(rec.undo_id) },
-                hierarchy=comma_ui::Hierarchy::SecondaryColor,
-                size=comma_ui::Size::Xs,
-                height=26.0,
-                words=comma_tokens::type_mini,
-              )
-            })
-          }
+          Some(rec) => undo_send_inline_bar(slot, state, rec)
           None => ()
         }
       },
@@ -1261,9 +1539,9 @@ fn remote_image_banner(
     .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
     .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
-    let _ = comma_ui::icon_node(
+    let _ = iv_icon_node(
       bar,
-      comma_icons::outlined_shield_check,
+      invar_icons::shield_check(),
       16.0,
       fn() { comma_ui::colors().fg_tertiary },
     )
@@ -1551,7 +1829,7 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
                   .Declined => "已婉拒"
                   .NeedsAction => ""
                 }
-                let _ = comma_ui::icon_node(row, comma_icons::outlined_checkmark_1, 15.0, fn() { comma_ui::colors().fg_success_primary })
+                let _ = iv_icon_node(row, invar_icons::check(), 15.0, fn() { comma_ui::colors().fg_success_primary })
                 let _ = comma_ui::text_node(
                   row,
                   fn() { text },
@@ -1754,7 +2032,7 @@ fn pinned_quick_reply_bar(
           fn() { state.expand_reply_to_compose() },
           hierarchy=comma_ui::Hierarchy::TertiaryGray,
           size=comma_ui::Size::Xs,
-          leading=comma_icons::outlined_expand_45,
+          leading=iv_comma_icon(invar_icons::expand()),
           height=26.0,
           icon_side=13.0,
           words=comma_tokens::type_micro,
@@ -1805,9 +2083,9 @@ fn pinned_quick_reply_bar(
                 c.ai_input_panel_bg_disabled
               }
             }))
-            let _ = comma_ui::icon_node(
+            let _ = iv_icon_node(
               btn,
-              comma_icons::outlined_arrow_up,
+              invar_icons::arrow_up(),
               15.0,
               fn() {
                 let c = comma_ui::colors()

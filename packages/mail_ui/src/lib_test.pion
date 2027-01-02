@@ -2765,3 +2765,160 @@ test "UX Phase 2: default-hidden reply bar, monotonic nav_seq race fence, Spam f
   assert(state.visible_threads_untracked().length() == inbox_before - 2)
   t.dispose()
 }
+
+test "100x UX Phase 3: boot_loading zero onboarding flash, single-scrollbar flex reader, and invar_icons active/filled rendering" {
+  // 1. Cold-start `boot_loading=true` with empty accounts NEVER flashes `"连接你的邮箱"` on Frame 0!
+  let boot_state = MailUiState::new(
+    snapshot=signals::signal(mail_core::MailboxSnapshot::empty()),
+    on_command=fn(_) { () },
+    theme_mode=signals::signal(ThemeMode::Light),
+  )
+  boot_state.boot_loading.set(true)
+  let tb = make_tester(boot_state)
+  step_frames(tb)
+  assert_not_contains_text(tb, "连接你的邮箱")
+  assert_comma_clean(tb, "boot-loading-quiet-shell")
+
+  // Once worker delivers an authoritative 0-account snapshot, `boot_loading` clears and onboarding appears cleanly
+  boot_state.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::empty()))
+  step_frames(tb)
+  assert(!boot_state.boot_loading.untracked())
+  assert_contains_text(tb, "连接你的邮箱")
+  assert_comma_clean(tb, "boot-loaded-0-accounts")
+  tb.dispose()
+
+  // 2. Single-scrollbar invariant: single-expanded-HTML thread with `render_fill` mounts ZERO outer `"邮件正文"` ScrollArea!
+  let base = demo_snapshot()
+  let html_msg = mail_core::Message::{
+    id: "html-single-1",
+    account_id: base.accounts[0].id,
+    folder: .Inbox,
+    message_id: "<html-single-1@example.com>",
+    in_reply_to: None,
+    references: [],
+    from: mail_core::Address::new("Maya Lin", "maya@example.org"),
+    to: [mail_core::Address::new("Lin", "lin@example.com")],
+    cc: [],
+    subject: "Single Scrollbar Architecture Review",
+    body_text: "Fallback text for single scrollbar HTML message",
+    body_html: Some("<p>Rich HTML newsletter content</p>"),
+    sent_at_ms: demo_anchor_ms - 60000L,
+    unread: false,
+    starred: true,
+    attachments: [
+      mail_core::Attachment::{
+        id: "att-1",
+        filename: "architecture.pdf",
+        content_type: "application/pdf",
+        size_bytes: 20480L,
+        inline: false,
+        content_id: None,
+      },
+      mail_core::Attachment::{
+        id: "att-2",
+        filename: "bundle.zip",
+        content_type: "application/zip",
+        size_bytes: 40960L,
+        inline: false,
+        content_id: None,
+      },
+    ],
+    invite: None,
+    ical_raw: None,
+    is_bulk: false,
+  }
+  let html_summary = mail_core::ThreadSummary::{
+    thread_id: "t-html-single",
+    account_id: base.accounts[0].id,
+    folder: .Inbox,
+    subject: html_msg.subject,
+    snippet: "Rich HTML newsletter content",
+    participants: [html_msg.from],
+    message_ids: [html_msg.id],
+    message_count: 1,
+    unread_count: 0,
+    has_attachment: true,
+    has_invite: false,
+    starred: true,
+    latest_at_ms: html_msg.sent_at_ms,
+  }
+  let single_html_snap = mail_core::MailboxSnapshot::{
+    ..base,
+    threads: [html_summary],
+    selected_thread_id: Some("t-html-single"),
+    active_messages: [html_msg],
+  }
+  let fill_mounts = signals::ref_new(0)
+  let scroll_mounts = signals::ref_new(0)
+  let fill_slot = MessageBodySlot::new(
+    fn(parent, msg_fn, images_allowed, on_open_link) {
+      scroll_mounts.v = scroll_mounts.v + 1
+      default_message_body(parent, msg_fn, images_allowed, on_open_link)
+    },
+    render_fill=fn(parent, msg_fn, images_allowed, on_open_link) {
+      fill_mounts.v = fill_mounts.v + 1
+      let _ = parent.box(fn(fill_box : view::View) -> Unit {
+        let _ = fill_box
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_height(view::Live::Is(Some(0.0)))
+        .fills_across(view::Live::Is(true))
+        default_message_body(fill_box, msg_fn, images_allowed, on_open_link)
+      })
+    },
+  )
+  let s_single = MailUiState::new(
+    snapshot=signals::signal(single_html_snap),
+    on_command=fn(_) { () },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+  )
+  let ts = make_tester(s_single, body_slot=fill_slot)
+  ts.set_a11y(true)
+  step_frames(ts)
+  assert_contains_text(ts, "Single Scrollbar Architecture Review")
+  assert_contains_text(ts, "architecture.pdf")
+  assert_contains_text(ts, "bundle.zip")
+  assert(fill_mounts.v == 1 && scroll_mounts.v == 0)
+  if ts.a11y_dump().contains("邮件正文") {
+    panic("expected ZERO outer '邮件正文' ScrollArea when viewing a single-expanded-HTML thread with render_fill")
+  }
+  assert_comma_clean(ts, "single-html-zero-outer-scroll")
+
+  // Switching the message to plain-text (`body_html: None`) mounts the outer `"邮件正文"` ScrollArea
+  let plain_msg = mail_core::Message::{ ..html_msg, body_html: None }
+  s_single.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..single_html_snap, active_messages: [plain_msg] }))
+  step_frames(ts)
+  assert(scroll_mounts.v == 1)
+  if !ts.a11y_dump().contains("邮件正文") {
+    panic("expected outer '邮件正文' ScrollArea to mount for plain-text threads")
+  }
+  assert_comma_clean(ts, "plain-text-outer-scroll")
+
+  // 3. `invar_icons` & `invar_logos` vector geometry + dark mode audit
+  let folder_icons = [
+    invar_icons::inbox(),
+    invar_icons::star(),
+    invar_icons::send(),
+    invar_icons::archive(),
+    invar_icons::alert_triangle(),
+    invar_icons::trash(),
+  ]
+  for ic in folder_icons {
+    let out_shapes = iv_shapes_at(ic, 16.0)
+    assert(!out_shapes.is_empty())
+    match ic.filled() {
+      Some(solid) => {
+        let solid_shapes = iv_shapes_at(solid, 16.0)
+        assert(!solid_shapes.is_empty())
+      }
+      None => panic("expected folder icon " + ic.name + " to provide a solid .filled() variant")
+    }
+    let bridged = iv_comma_icon(ic)
+    assert(bridged.view == 24.0 && bridged.svg.contains("<path "))
+  }
+  s_single.theme_mode.set(ThemeMode::Dark)
+  step_frames(ts)
+  assert_comma_clean(ts, "invar-icons-dark-mode")
+  ts.dispose()
+}

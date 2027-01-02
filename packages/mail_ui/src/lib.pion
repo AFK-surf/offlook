@@ -65,9 +65,43 @@ pub fn MailAppView(
   .row(view::Live::Is(true))
 
   shell.pick(
-    fn() { state.snapshot.get().accounts.is_empty() },
-    fn(slot : view::View, no_accounts : Bool) -> Unit {
-      if no_accounts {
+    fn() {
+      if state.snapshot.get().accounts.is_empty() {
+        if state.boot_loading.get() { 2 } else { 1 }
+      } else {
+        0
+      }
+    },
+    fn(slot : view::View, boot_mode : Int) -> Unit {
+      if boot_mode == 2 {
+        let _ = slot.box(fn(quiet_boot : view::View) -> Unit {
+          let _ = quiet_boot.fill().moves_window(view::Live::Is(true))
+          quiet_boot.show(
+            fn() { ui::window_inset_now() },
+            at_once=true,
+            fn(bar_slot : view::View) -> Unit {
+              let _ = bar_slot.box(fn(bar : view::View) -> Unit {
+                let _ = bar
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .shrink(view::Live::Is(0.0))
+                .height(view::Live::Is(Some(38.0)))
+                .padding(view::Live::Is((12.0, 4.0, 10.0, 0.0)))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .moves_window(view::Live::Is(true))
+                let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                bar.show(
+                  fn() { ui::window_keys_own_now() },
+                  at_once=true,
+                  fn(keys : view::View) -> Unit {
+                    let _ = comma_ui::window_buttons_node(keys, fn() { comma_ui::Locale::ZhCn }, layer=layer)
+                  },
+                )
+              })
+            },
+          )
+        })
+      } else if boot_mode == 1 {
         onboarding_view(slot, state, layer=layer)
       } else {
         // Left Comma sidebar inline on wide windows (>= 960pt); collapsed into floating drawer on narrow windows

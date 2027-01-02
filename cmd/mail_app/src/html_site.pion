@@ -281,8 +281,111 @@ fn estimate_html_body_height(msg : mail_core::Message, allow_images : Bool) -> D
   if est < 180.0 { 180.0 } else { est }
 }
 
+fn mount_email_site_host(
+  parent : view::View,
+  msg_fn : () -> mail_core::Message,
+  images_allowed : () -> Bool,
+  on_open_link : (String) -> Unit,
+  fill_viewport : Bool,
+  is_dark_fn : () -> Bool,
+  media_rev_fn : () -> Int,
+  load_cid : (String, String, String) -> Option[(String, Bytes)],
+  register_rimg : (String) -> String,
+  load_rimg : (String) -> Option[(String, Bytes)],
+) -> Unit {
+  parent.pick(
+    fn() {
+      match msg_fn().body_html {
+        Some(h) => h.trim() != ""
+        None => false
+      }
+    },
+    fn(slot : view::View, has_html : Bool) -> Unit {
+      if !has_html {
+        mail_ui::default_message_body(slot, msg_fn, images_allowed, on_open_link)
+        return
+      }
+      let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+        let msg = signals::untracked(msg_fn)
+        let allow_img = signals::untracked(images_allowed)
+        let dark = signals::untracked(is_dark_fn)
+        let resp = serve_email_site_request(
+          req.path,
+          msg,
+          allow_img,
+          dark,
+          load_cid,
+          register_rimg=register_rimg,
+          load_rimg=load_rimg,
+        )
+        let headers : Array[(String, String)] = [
+          ("Content-Type", resp.content_type),
+          ("Cache-Control", "no-store"),
+          ("X-Content-Type-Options", "nosniff"),
+        ]
+        if resp.content_type.starts_with("text/html") {
+          headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
+        }
+        reply.head(resp.status, headers)
+        if resp.body.length() > 0 {
+          reply.chunk(resp.body)
+        }
+        reply.end()
+      }
+      let leave = fn(href : String) -> Unit {
+        if is_allowed_external_url(href) {
+          on_open_link(href)
+        }
+      }
+      let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
+      nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
+      let host = ui::native(slot, nv)
+      if fill_viewport {
+        let _ = host
+        .fills_across(view::Live::Is(true))
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_height(view::Live::Is(Some(0.0)))
+      } else {
+        let _ = host
+        .fills_across(view::Live::Is(true))
+        .height(view::Live::By(fn() {
+          let m = msg_fn()
+          let est = estimate_html_body_height(m, images_allowed())
+          let wh = ui::window_size_now().1
+          let viewport_fill = if wh > 320.0 { wh - 168.0 } else { 560.0 }
+          let target = if est < viewport_fill { est } else { viewport_fill }
+          Some(if target < 200.0 { 200.0 } else { target })
+        }))
+      }
+
+      slot.reacts(
+        fn() {
+          let m = msg_fn()
+          let img = images_allowed()
+          let dark = is_dark_fn()
+          let rev = media_rev_fn()
+          let hlen = match m.body_html {
+            Some(h) => h.length()
+            None => 0
+          }
+          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string() + "|" + rev.to_string()
+        },
+        fn(_key : String) -> Unit {
+          nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
+          nv.reload(bypass_cache=true)
+        },
+        at_start=false,
+      )
+    },
+    at_once=true,
+    contents=true,
+  )
+}
+
 ///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site` for HTML
-///| messages and pure GPU `mail_ui::default_message_body` for plain-text messages.
+///| messages (including single-scroll Flex fill mode with zero outer `ScrollArea`) and pure GPU
+///| `mail_ui::default_message_body` for plain-text messages.
 pub fn offlook_html_body_slot(
   is_dark_fn : () -> Bool,
   media_rev_fn : () -> Int,
@@ -297,85 +400,36 @@ pub fn offlook_html_body_slot(
       images_allowed : () -> Bool,
       on_open_link : (String) -> Unit,
     ) -> Unit {
-      parent.pick(
-        fn() {
-          match msg_fn().body_html {
-            Some(h) => h.trim() != ""
-            None => false
-          }
-        },
-        fn(slot : view::View, has_html : Bool) -> Unit {
-          if !has_html {
-            mail_ui::default_message_body(slot, msg_fn, images_allowed, on_open_link)
-            return
-          }
-          let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
-            let msg = signals::untracked(msg_fn)
-            let allow_img = signals::untracked(images_allowed)
-            let dark = signals::untracked(is_dark_fn)
-            let resp = serve_email_site_request(
-              req.path,
-              msg,
-              allow_img,
-              dark,
-              load_cid,
-              register_rimg=register_rimg,
-              load_rimg=load_rimg,
-            )
-            let headers : Array[(String, String)] = [
-              ("Content-Type", resp.content_type),
-              ("Cache-Control", "no-store"),
-              ("X-Content-Type-Options", "nosniff"),
-            ]
-            if resp.content_type.starts_with("text/html") {
-              headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
-            }
-            reply.head(resp.status, headers)
-            if resp.body.length() > 0 {
-              reply.chunk(resp.body)
-            }
-            reply.end()
-          }
-          let leave = fn(href : String) -> Unit {
-            if is_allowed_external_url(href) {
-              on_open_link(href)
-            }
-          }
-          let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
-          nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
-          let host = ui::native(slot, nv)
-          let _ = host
-          .fills_across(view::Live::Is(true))
-          .height(view::Live::By(fn() {
-            let m = msg_fn()
-            let est = estimate_html_body_height(m, images_allowed())
-            let wh = ui::window_size_now().1
-            let viewport_fill = if wh > 320.0 { wh - 168.0 } else { 560.0 }
-            let target = if est < viewport_fill { est } else { viewport_fill }
-            Some(if target < 200.0 { 200.0 } else { target })
-          }))
-
-          slot.reacts(
-            fn() {
-              let m = msg_fn()
-              let img = images_allowed()
-              let dark = is_dark_fn()
-              let rev = media_rev_fn()
-              let hlen = match m.body_html {
-                Some(h) => h.length()
-                None => 0
-              }
-              m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string() + "|" + rev.to_string()
-            },
-            fn(_key : String) -> Unit {
-              nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
-              nv.reload(bypass_cache=true)
-            },
-            at_start=false,
-          )
-        },
-        at_once=true,
-        contents=true,
+      mount_email_site_host(
+        parent,
+        msg_fn,
+        images_allowed,
+        on_open_link,
+        false,
+        is_dark_fn,
+        media_rev_fn,
+        load_cid,
+        register_rimg,
+        load_rimg,
+      )
+    },
+    render_fill=fn(
+      parent : view::View,
+      msg_fn : () -> mail_core::Message,
+      images_allowed : () -> Bool,
+      on_open_link : (String) -> Unit,
+    ) -> Unit {
+      mount_email_site_host(
+        parent,
+        msg_fn,
+        images_allowed,
+        on_open_link,
+        true,
+        is_dark_fn,
+        media_rev_fn,
+        load_cid,
+        register_rimg,
+        load_rimg,
       )
     },
   )

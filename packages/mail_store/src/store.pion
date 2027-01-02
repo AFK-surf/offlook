@@ -62,6 +62,16 @@ pub struct MailStore {
   priv doc_to_msg_key : Map[Int64, String]
   priv mut next_doc_id : Int64
   priv mut last_msg_write_ms : Int64
+  priv mut fts_hydrated : Bool
+  priv mut cache_data_ver : Int64
+  priv mut cache_changes : Int64
+  priv summary_cache : Map[String, Array[mail_core::ThreadSummary]]
+  priv unread_folder_cache : Map[String, Array[(mail_core::FolderKind, Int)]]
+  priv unread_acct_cache : Map[String, Array[(String, Int)]]
+  priv starred_count_cache : Map[String, Int]
+  priv total_count_cache : Map[String, Int]
+  priv mut accounts_cache : Option[Array[mail_core::Account]]
+  priv mut watermark_cache : Option[Int64]
   priv mut closed : Bool
 }
 
@@ -129,6 +139,9 @@ fn build_fts_document(msg : mail_core::Message) -> String {
 }
 
 fn MailStore::index_message(self : MailStore, msg : mail_core::Message) -> Unit {
+  if !self.fts_hydrated {
+    return
+  }
   let key = msg_composite_key(msg.account_id, msg.id)
   let doc_id = match self.msg_key_to_doc.get(key) {
     Some(existing) => existing
@@ -149,6 +162,9 @@ fn MailStore::index_message(self : MailStore, msg : mail_core::Message) -> Unit 
 }
 
 fn MailStore::unindex_key(self : MailStore, account_id : String, msg_id : String) -> Unit {
+  if !self.fts_hydrated {
+    return
+  }
   let key = msg_composite_key(account_id, msg_id)
   match self.msg_key_to_doc.get(key) {
     Some(doc_id) => {
@@ -402,16 +418,49 @@ fn init_store(db : sqlite::Db, external~ : Bool = false, hydrate~ : Bool = true)
     doc_to_msg_key: Map::new(),
     next_doc_id: 1L,
     last_msg_write_ms: 0L,
+    fts_hydrated: false,
+    cache_data_ver: -1L,
+    cache_changes: -1L,
+    summary_cache: Map::new(),
+    unread_folder_cache: Map::new(),
+    unread_acct_cache: Map::new(),
+    starred_count_cache: Map::new(),
+    total_count_cache: Map::new(),
+    accounts_cache: None,
+    watermark_cache: None,
     closed: false,
   }
-  if !hydrate {return Ok(store)}
-  match hydrate_fts_from_db(store) {
+  if !hydrate { return Ok(store) }
+  match store.ensure_fts_hydrated() {
     Ok(_) => Ok(store)
     Err(e) => {
       let _ = store.db.close()
       Err(e)
     }
   }
+}
+
+///| Hydrates the in-memory CJK BM25 FTS index on first demand if opened with `hydrate=false`.
+pub fn MailStore::ensure_fts_hydrated(self : MailStore) -> Result[Unit, StoreError] {
+  if self.fts_hydrated {
+    return Ok(())
+  }
+  self.fts_hydrated = true
+  match hydrate_fts_from_db(self) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      self.fts_hydrated = false
+      self.msg_key_to_doc.clear()
+      self.doc_to_msg_key.clear()
+      self.next_doc_id = 1L
+      Err(e)
+    }
+  }
+}
+
+///| True when the in-memory FTS index has already been hydrated from SQLite.
+pub fn MailStore::is_fts_hydrated(self : MailStore) -> Bool {
+  self.fts_hydrated
 }
 
 ///| Opens a persistent file-backed SQLite WAL `MailStore`, recovers any interrupted
@@ -460,6 +509,7 @@ pub fn MailStore::schema_version(self : MailStore) -> Result[Int64, StoreError] 
 
 ///| Returns the number of documents currently indexed in the in-memory FTS index.
 pub fn MailStore::fts_doc_count(self : MailStore) -> Int {
+  let _ = self.ensure_fts_hydrated()
   self.fts_index.len()
 }
 
@@ -3112,7 +3162,8 @@ pub fn MailStore::set_read_changed(
   }
   let target_unread = if read { 0L } else { 1L }
   let label = if read { "已标为已读" } else { "已标为未读" }
-  self.db.transaction_err(
+  let pre_ver = self.current_db_cache_ver()
+  let res = self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[(Int64, Array[(String, String)]), StoreError] {
       let prev_items : Array[UndoBoolItem] = []
       let changed_pairs : Array[(String, String)] = []
@@ -3271,6 +3322,12 @@ pub fn MailStore::set_read_changed(
     },
     map_sql_err,
   )
+  match res {
+    Ok((_, changed_pairs)) if !changed_pairs.is_empty() =>
+    self.patch_cached_threads_after_flag_write(pre_ver, thread_ids, false)
+    _ => ()
+  }
+  res
 }
 
 ///| Marks all messages in `thread_ids` as read (`read = true`) or unread (`read = false`).
@@ -3327,6 +3384,7 @@ pub fn MailStore::mark_all_read_in_scope(
   }
   let score_by_msg_key : Map[String, Double] = Map::new()
   if has_terms {
+    self.ensure_fts_hydrated()?
     let fts_limit = if self.fts_index.len() > 0 { self.fts_index.len() } else { 1 }
     let fts_filters : Array[(String, String)] = match scoped_account {
       Some(aid) => [("account", aid)]
@@ -3604,7 +3662,8 @@ pub fn MailStore::set_starred(
 ) -> Result[Int64, StoreError] {
   let target_starred = if starred { 1L } else { 0L }
   let label = if starred { "已加星标" } else { "已取消星标" }
-  self.db.transaction_err(
+  let pre_ver = self.current_db_cache_ver()
+  let res = self.db.transaction_err(
     fn(tx : sqlite::Db) -> Result[Int64, StoreError] {
       let prev_items : Array[UndoBoolItem] = []
       let item_accounts : Array[String] = []
@@ -3728,6 +3787,12 @@ pub fn MailStore::set_starred(
     },
     map_sql_err,
   )
+  match res {
+    Ok(uid) if uid > 0L =>
+    self.patch_cached_threads_after_flag_write(pre_ver, [thread_id], true)
+    _ => ()
+  }
+  res
 }
 
 ///| Updates the RSVP status of a calendar invite embedded in `message_id`
@@ -4303,58 +4368,85 @@ fn sort_msgs_asc(msgs : Array[mail_core::Message]) -> Unit {
   }
 }
 
-fn sort_threads_by_time_desc(threads : Array[mail_core::ThreadSummary]) -> Unit {
+fn thread_comes_before_time_desc(
+  a : mail_core::ThreadSummary,
+  b : mail_core::ThreadSummary,
+) -> Bool {
+  a.latest_at_ms > b.latest_at_ms ||
+  (a.latest_at_ms == b.latest_at_ms && a.thread_id <= b.thread_id)
+}
+
+fn sort_threads_merge_by(
+  threads : Array[mail_core::ThreadSummary],
+  before : (mail_core::ThreadSummary, mail_core::ThreadSummary) -> Bool,
+) -> Unit {
   let n = threads.length()
-  let mut i = 1
-  while i < n {
-    let key = threads[i]
-    let mut j = i - 1
-    while j >= 0 &&
-    (threads[j].latest_at_ms < key.latest_at_ms ||
-      (threads[j].latest_at_ms == key.latest_at_ms &&
-        threads[j].thread_id > key.thread_id)) {
-      threads[j + 1] = threads[j]
-      j = j - 1
-    }
-    threads[j + 1] = key
-    i = i + 1
+  if n <= 1 {
+    return
   }
+  let buf : Array[mail_core::ThreadSummary] = Array::with_capacity(n)
+  for t in threads {
+    buf.push(t)
+  }
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + 2 * width < n { left + 2 * width } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut k = left
+      while i < mid && j < right {
+        if before(threads[i], threads[j]) {
+          buf[k] = threads[i]
+          i = i + 1
+        } else {
+          buf[k] = threads[j]
+          j = j + 1
+        }
+        k = k + 1
+      }
+      while i < mid {
+        buf[k] = threads[i]
+        i = i + 1
+        k = k + 1
+      }
+      while j < right {
+        buf[k] = threads[j]
+        j = j + 1
+        k = k + 1
+      }
+      let mut c = left
+      while c < right {
+        threads[c] = buf[c]
+        c = c + 1
+      }
+      left = left + 2 * width
+    }
+    width = width * 2
+  }
+}
+
+fn sort_threads_by_time_desc(threads : Array[mail_core::ThreadSummary]) -> Unit {
+  sort_threads_merge_by(threads, thread_comes_before_time_desc)
 }
 
 fn sort_threads_by_bm25(
   threads : Array[mail_core::ThreadSummary],
   scores : Map[String, Double],
 ) -> Unit {
-  let n = threads.length()
-  let mut i = 1
-  while i < n {
-    let key = threads[i]
-    let key_score = scores.get(key.thread_id).unwrap_or(0.0)
-    let mut j = i - 1
-    while j >= 0 {
-      let cur = threads[j]
-      let cur_score = scores.get(cur.thread_id).unwrap_or(0.0)
-      let should_move = if cur_score < key_score {
-        true
-      } else if cur_score > key_score {
-        false
-      } else if cur.latest_at_ms < key.latest_at_ms {
-        true
-      } else if cur.latest_at_ms > key.latest_at_ms {
-        false
-      } else {
-        cur.thread_id > key.thread_id
-      }
-      if should_move {
-        threads[j + 1] = cur
-        j = j - 1
-      } else {
-        break
-      }
+  sort_threads_merge_by(threads, fn(a, b) {
+    let sa = scores.get(a.thread_id).unwrap_or(0.0)
+    let sb = scores.get(b.thread_id).unwrap_or(0.0)
+    if sa > sb {
+      true
+    } else if sa < sb {
+      false
+    } else {
+      thread_comes_before_time_desc(a, b)
     }
-    threads[j + 1] = key
-    i = i + 1
-  }
+  })
 }
 
 ///| Builds `ThreadSummary` entries grouped strictly by persisted `messages.thread_id`,
@@ -5155,6 +5247,217 @@ fn query_unread_by_account(
   }
 }
 
+fn MailStore::current_db_cache_ver(self : MailStore) -> (Int64, Int64) {
+  let dv = self.db.pragma_int("data_version").unwrap_or(-1L)
+  let tc = self.db.total_changes().unwrap_or(-1L)
+  (dv, tc)
+}
+
+fn MailStore::sync_read_caches(self : MailStore) -> Unit {
+  let (dv, tc) = self.current_db_cache_ver()
+  if dv >= 0L && tc >= 0L && dv == self.cache_data_ver && tc == self.cache_changes {
+    return
+  }
+  self.summary_cache.clear()
+  self.unread_folder_cache.clear()
+  self.unread_acct_cache.clear()
+  self.starred_count_cache.clear()
+  self.total_count_cache.clear()
+  self.accounts_cache = None
+  self.watermark_cache = None
+  self.cache_data_ver = dv
+  self.cache_changes = tc
+}
+
+fn load_light_rows_for_threads(
+  db : sqlite::Db,
+  thread_ids : Array[String],
+) -> Result[Array[LightListRow], StoreError] {
+  if thread_ids.is_empty() {
+    return Ok([])
+  }
+  let stmt = sql_prep(
+    db,
+    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? ORDER BY sent_at_ms ASC, id ASC;",
+  )?
+  let out : Array[LightListRow] = []
+  let mut err : Option[StoreError] = None
+  for tid in thread_ids {
+    let _ = stmt.reset()
+    let _ = stmt.clear_bindings()
+    match stmt.bind_text(1, tid) {
+      Ok(_) =>
+      match collect_light_rows(stmt) {
+        Ok(xs) => {
+          for r in xs {
+            out.push(r)
+          }
+        }
+        Err(e) => {
+          err = Some(e)
+          break
+        }
+      }
+      Err(e) => {
+        err = Some(map_sql_err(e))
+        break
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  match err {
+    Some(e) => Err(e)
+    None => Ok(out)
+  }
+}
+
+fn split_cache_key_parts(key : String) -> (String, String, String) {
+  let mut p1 = -1
+  let mut p2 = -1
+  let mut i = 0
+  while i < key.length() {
+    if key.code_unit_at(i) == 124 {
+      if p1 < 0 {
+        p1 = i
+      } else {
+        p2 = i
+        break
+      }
+    }
+    i = i + 1
+  }
+  if p1 < 0 {
+    return (key, "", "")
+  }
+  if p2 < 0 {
+    return (key.slice(0, p1), key.slice(p1 + 1, key.length()), "")
+  }
+  (key.slice(0, p1), key.slice(p1 + 1, p2), key.slice(p2 + 1, key.length()))
+}
+
+fn MailStore::patch_cached_threads_after_flag_write(
+  self : MailStore,
+  pre_ver : (Int64, Int64),
+  thread_ids : Array[String],
+  clear_starred : Bool,
+) -> Unit {
+  if pre_ver.0 < 0L || pre_ver.0 != self.cache_data_ver || pre_ver.1 != self.cache_changes {
+    return
+  }
+  let post_ver = self.current_db_cache_ver()
+  if post_ver.0 != pre_ver.0 || post_ver.1 < 0L {
+    return
+  }
+  if self.summary_cache.is_empty() || thread_ids.is_empty() {
+    return
+  }
+  let rows = match load_light_rows_for_threads(self.db, thread_ids) {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  let target_set : Map[String, Bool] = Map::new()
+  for tid in thread_ids {
+    target_set.set(tid, true)
+  }
+  let keys_to_drop : Array[String] = []
+  let updates : Array[(String, Array[mail_core::ThreadSummary])] = []
+  for key in self.summary_cache.keys() {
+    let (kind, part1, part2) = split_cache_key_parts(key)
+    if kind == "starred" {
+      if clear_starred {
+        keys_to_drop.push(key)
+        continue
+      }
+      let aid_filter = part1
+      let scoped_rows : Array[LightListRow] = []
+      for r in rows {
+        if r.folder != .Trash && r.folder != .Spam && (aid_filter == "" || r.account_id == aid_filter) {
+          scoped_rows.push(r)
+        }
+      }
+      let fresh_map : Map[String, mail_core::ThreadSummary] = Map::new()
+      for th in summarize_light_rows(scoped_rows) {
+        if th.starred {
+          fresh_map.set(th.thread_id, th)
+        }
+      }
+      match self.summary_cache.get(key) {
+        Some(prev_list) => {
+          let next_list : Array[mail_core::ThreadSummary] = Array::with_capacity(prev_list.length())
+          for old_th in prev_list {
+            if target_set.contains(old_th.thread_id) {
+              match fresh_map.get(old_th.thread_id) {
+                Some(updated_th) => next_list.push(updated_th)
+                None => ()
+              }
+            } else {
+              next_list.push(old_th)
+            }
+          }
+          updates.push((key, next_list))
+        }
+        None => ()
+      }
+    } else if kind == "folder" {
+      let want_folder = match folder_from_str(part1) {
+        Ok(f) => f
+        Err(_) => continue
+      }
+      let aid_filter = part2
+      let scoped_rows : Array[LightListRow] = []
+      for r in rows {
+        if r.folder == want_folder && (aid_filter == "" || r.account_id == aid_filter) {
+          scoped_rows.push(r)
+        }
+      }
+      let fresh_map : Map[String, mail_core::ThreadSummary] = Map::new()
+      for th in summarize_light_rows(scoped_rows) {
+        fresh_map.set(th.thread_id, th)
+      }
+      match self.summary_cache.get(key) {
+        Some(prev_list) => {
+          let next_list : Array[mail_core::ThreadSummary] = Array::with_capacity(prev_list.length())
+          for old_th in prev_list {
+            if target_set.contains(old_th.thread_id) {
+              match fresh_map.get(old_th.thread_id) {
+                Some(updated_th) => next_list.push(updated_th)
+                None => ()
+              }
+            } else {
+              next_list.push(old_th)
+            }
+          }
+          updates.push((key, next_list))
+        }
+        None => ()
+      }
+    }
+  }
+  for k in keys_to_drop {
+    self.summary_cache.remove(k)
+  }
+  for pair in updates {
+    self.summary_cache.set(pair.0, pair.1)
+  }
+  self.unread_folder_cache.clear()
+  self.unread_acct_cache.clear()
+  if clear_starred {
+    self.starred_count_cache.clear()
+  }
+  self.watermark_cache = None
+  self.cache_data_ver = post_ver.0
+  self.cache_changes = post_ver.1
+}
+
+///| Point-queries full messages for a single `thread_id` (optionally scoped to `active_account_id`).
+pub fn MailStore::query_thread_messages_scoped(
+  self : MailStore,
+  thread_id : String,
+  active_account_id : Option[String],
+) -> Result[Array[mail_core::Message], StoreError] {
+  load_thread_messages(self.db, thread_id, active_account_id)
+}
+
 ///| Projects a complete `MailboxSnapshot` using persisted `messages.thread_id`,
 ///| SQL-aggregated `unread_by_folder`, CJK BM25 full-text search (with phrase
 ///| preservation and account tag filtering), `mail_core::parse_query` structured
@@ -5168,20 +5471,49 @@ pub fn MailStore::query_snapshot(
   now_ms : Int64,
   starred_only~ : Bool = false,
 ) -> Result[mail_core::MailboxSnapshot, StoreError] {
-  let accounts = match self.list_accounts() {
-    Ok(xs) => xs
-    Err(e) => return Err(e)
+  self.sync_read_caches()
+  let acct_key = active_account_id.unwrap_or("")
+  let folder_key = folder_to_str(active_folder)
+  let accounts = match self.accounts_cache {
+    Some(xs) => xs
+    None => {
+      let xs = self.list_accounts()?
+      self.accounts_cache = Some(xs)
+      xs
+    }
   }
-  let unread_by_folder = match query_unread_by_folder(self.db, active_account_id) {
-    Ok(xs) => xs
-    Err(e) => return Err(e)
+  let unread_by_folder = match self.unread_folder_cache.get(acct_key) {
+    Some(xs) => xs
+    None => {
+      let xs = query_unread_by_folder(self.db, active_account_id)?
+      self.unread_folder_cache.set(acct_key, xs)
+      xs
+    }
   }
-  let unread_by_account = match query_unread_by_account(self.db, active_folder) {
-    Ok(xs) => xs
-    Err(e) => return Err(e)
+  let unread_by_account = match self.unread_acct_cache.get(folder_key) {
+    Some(xs) => xs
+    None => {
+      let xs = query_unread_by_account(self.db, active_folder)?
+      self.unread_acct_cache.set(folder_key, xs)
+      xs
+    }
   }
-  let starred_count = query_starred_thread_count(self.db, active_account_id)?
-  let synced_message_count = query_total_message_count(self.db, active_account_id)?
+  let starred_count = match self.starred_count_cache.get(acct_key) {
+    Some(n) => n
+    None => {
+      let n = query_starred_thread_count(self.db, active_account_id)?
+      self.starred_count_cache.set(acct_key, n)
+      n
+    }
+  }
+  let synced_message_count = match self.total_count_cache.get(acct_key) {
+    Some(n) => n
+    None => {
+      let n = query_total_message_count(self.db, active_account_id)?
+      self.total_count_cache.set(acct_key, n)
+      n
+    }
+  }
   let query = mail_core::parse_query(search_text)
   let scoped_account : Option[String] = if query.accounts.is_empty() {
     active_account_id
@@ -5189,10 +5521,22 @@ pub fn MailStore::query_snapshot(
     None
   }
   let threads = if query.is_empty() {
-    if starred_only {
-      summarize_light_rows(load_starred_light_rows(self.db, active_account_id)?)
+    let sum_key = if starred_only {
+      "starred|" + acct_key
     } else {
-      summarize_light_rows(load_folder_light_rows(self.db, active_account_id, active_folder)?)
+      "folder|" + folder_key + "|" + acct_key
+    }
+    match self.summary_cache.get(sum_key) {
+      Some(cached) => cached
+      None => {
+        let computed = if starred_only {
+          summarize_light_rows(load_starred_light_rows(self.db, active_account_id)?)
+        } else {
+          summarize_light_rows(load_folder_light_rows(self.db, active_account_id, active_folder)?)
+        }
+        self.summary_cache.set(sum_key, computed)
+        computed
+      }
     }
   } else {
     self.matching_threads(active_account_id, active_folder, query, "", false)?
@@ -5231,9 +5575,13 @@ pub fn MailStore::query_snapshot(
     Ok(p) => p
     Err(e) => return Err(e)
   }
-  let snapshot_watermark_ms = match query_max_msg_updated_ms(self.db) {
-    Ok(v) => v
-    Err(e) => return Err(e)
+  let snapshot_watermark_ms = match self.watermark_cache {
+    Some(v) => v
+    None => {
+      let v = query_max_msg_updated_ms(self.db)?
+      self.watermark_cache = Some(v)
+      v
+    }
   }
   Ok(
     mail_core::MailboxSnapshot::{
@@ -6754,6 +7102,7 @@ fn MailStore::matching_threads(self:MailStore,active_account_id:Option[String],a
   let has_terms = !query.terms.is_empty()
   let score_by_msg_key : Map[String, Double] = Map::new()
   if has_terms {
+    self.ensure_fts_hydrated()?
     let fts_limit = if self.fts_index.len() > 0 { self.fts_index.len() } else { 1 }
     let fts_filters : Array[(String, String)] = match scoped_account {
       Some(aid) => [("account", aid)]

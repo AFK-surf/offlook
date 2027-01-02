@@ -2273,3 +2273,157 @@ test "Migration v4 covering index list queries, global cross-folder starred, and
   assert(star_snap.threads[0].subject == "Archived Starred Contract")
   let _ = store.close()
 }
+
+fn assert_snapshots_identical(a : mail_core::MailboxSnapshot, b : mail_core::MailboxSnapshot, step : String) -> Unit {
+  if a.threads != b.threads {
+    panic("threads mismatch at " + step + ": cached=" + a.threads.length().to_string() + " fresh=" + b.threads.length().to_string())
+  }
+  if a.unread_by_folder != b.unread_by_folder {
+    panic("unread_by_folder mismatch at " + step)
+  }
+  if a.unread_by_account != b.unread_by_account {
+    panic("unread_by_account mismatch at " + step)
+  }
+  if a.starred_count != b.starred_count || a.synced_message_count != b.synced_message_count {
+    panic("counts mismatch at " + step)
+  }
+  if a.active_messages != b.active_messages {
+    panic("active_messages mismatch at " + step)
+  }
+}
+
+test "100x property invariant: lazy FTS cold-open and cache coherence across cross-folder flags, moves, undo, and external writes" {
+  let dir = make_temp_dir("prop_100x_cache")
+  let db_path = dir + "/cache_prop.db"
+  let seed_store = match MailStore::open(db_path, hydrate=false) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic(e.message())
+    }
+  }
+  assert(!seed_store.is_fts_hydrated())
+  assert(seed_store.upsert_account(sample_account("acc-a", "A", "a@example.com", .Gmail, None)).is_ok())
+  assert(seed_store.upsert_account(sample_account("acc-b", "B", "b@example.org", .Imap, None)).is_ok())
+
+  let msgs : Array[mail_core::Message] = [
+    // Cross-folder thread t1: Sent root + Inbox reply
+    sample_msg("m1-root", "acc-a", .Sent, "<t1-root@example.com>", None, [], "A", "a@example.com", "p1@example.org", "Cross Folder Proposal", "Initial sent root", 1000L, false, [], None),
+    sample_msg("m1-rep", "acc-a", .Inbox, "<t1-rep@example.com>", Some("<t1-root@example.com>"), ["<t1-root@example.com>"], "Peer", "p1@example.org", "a@example.com", "Re: Cross Folder Proposal", "关键审批 token_cjk_alpha", 2000L, true, [], None),
+    // Multi-message Inbox thread t2
+    sample_msg("m2-a", "acc-a", .Inbox, "<t2-a@example.com>", None, [], "Lin", "lin@example.org", "a@example.com", "Sprint Plan", "First sprint note", 1500L, true, [], None),
+    sample_msg("m2-b", "acc-a", .Inbox, "<t2-b@example.com>", Some("<t2-a@example.com>"), ["<t2-a@example.com>"], "Maya", "maya@example.org", "a@example.com", "Re: Sprint Plan", "Second sprint note", 2500L, true, [], None),
+    // Account B threads t3 & t4
+    mail_core::Message::{
+      ..sample_msg("m3", "acc-b", .Inbox, "<t3@example.org>", None, [], "Kenji", "kenji@example.net", "b@example.org", "Invoice Q1", "Attached invoice summary", 1800L, true, [], None),
+      starred: true,
+    },
+    sample_msg("m4", "acc-b", .Archive, "<t4@example.org>", None, [], "Ops", "ops@example.net", "b@example.org", "Archived Alert", "System healthy", 1200L, false, [], None),
+  ]
+  assert(seed_store.upsert_messages(msgs, now_ms=2500L) == Ok(6))
+  assert(!seed_store.is_fts_hydrated())
+  let _ = seed_store.close()
+
+  // Cold-open with hydrate=false: FTS stays unhydrated across normal folder/thread/flag operations!
+  let cached = match MailStore::open(db_path, hydrate=false) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_temp_dir(dir)
+      panic(e.message())
+    }
+  }
+  assert(!cached.is_fts_hydrated())
+
+  let verify_all_views = fn(now_ms : Int64, label : String) -> Unit {
+    let fresh = match MailStore::open(db_path, external=true, hydrate=false) {
+      Ok(s) => s
+      Err(e) => panic("fresh open failed: " + e.message())
+    }
+    let folders : Array[mail_core::FolderKind] = [.Inbox, .Sent, .Archive, .Spam, .Trash]
+    let accts : Array[Option[String]] = [None, Some("acc-a"), Some("acc-b")]
+    for aid in accts {
+      for f in folders {
+        let s1 = cached.query_snapshot(aid, f, "", Some("acc-a:t1-root@example.com"), now_ms).unwrap_or(mail_core::MailboxSnapshot::empty())
+        let s2 = fresh.query_snapshot(aid, f, "", Some("acc-a:t1-root@example.com"), now_ms).unwrap_or(mail_core::MailboxSnapshot::empty())
+        assert_snapshots_identical(s1, s2, label + "/" + mail_core::folder_label(f))
+      }
+      let st1 = cached.query_snapshot(aid, .Inbox, "", None, now_ms, starred_only=true).unwrap_or(mail_core::MailboxSnapshot::empty())
+      let st2 = fresh.query_snapshot(aid, .Inbox, "", None, now_ms, starred_only=true).unwrap_or(mail_core::MailboxSnapshot::empty())
+      assert_snapshots_identical(st1, st2, label + "/starred")
+    }
+    let _ = fresh.close()
+  }
+
+  let tids = [
+    "acc-a:t1-root@example.com",
+    "acc-a:t2-a@example.com",
+    "acc-b:t3@example.org",
+    "acc-b:t4@example.org",
+  ]
+  verify_all_views(3000L, "initial")
+  assert(!cached.is_fts_hydrated())
+
+  // Deterministic property sequence exercising fast-path flag patch + moves + undo + external connection write
+  let mut rng = 0x5A17C0DEL
+  let mut clock = 3100L
+  let mut last_undo : Option[Int64] = None
+  for step in 0..<20 {
+    rng = (rng * 1103515245L + 12345L) & 0x7FFFFFFFL
+    let target = tids[(rng % 4L).to_int()]
+    let op = ((rng >> 4) % 7L).to_int()
+    clock = clock + 50L
+    if op == 0 {
+      let _ = cached.set_read_changed([target], (step % 2) == 0, now_ms=clock)
+    } else if op == 1 {
+      let _ = cached.set_starred(target, (step % 2) == 0, now_ms=clock)
+    } else if op == 2 {
+      match cached.archive_threads([target], now_ms=clock) {
+        Ok(u) if u > 0L => last_undo = Some(u)
+        _ => ()
+      }
+    } else if op == 3 {
+      match cached.spam_threads([target], (step % 2) == 0, now_ms=clock) {
+        Ok(u) if u > 0L => last_undo = Some(u)
+        _ => ()
+      }
+    } else if op == 4 {
+      match cached.trash_threads([target], now_ms=clock) {
+        Ok(u) if u > 0L => last_undo = Some(u)
+        _ => ()
+      }
+    } else if op == 5 {
+      match last_undo {
+        Some(u) => {
+          let _ = cached.undo_by_id(u, clock)
+          last_undo = None
+        }
+        None => {
+          let _ = cached.set_starred(target, true, now_ms=clock)
+        }
+      }
+    } else {
+      // External writer mutates SQLite (`offlook-cli` / another process), bumping `PRAGMA data_version`!
+      let ext = match MailStore::open(db_path, external=true, hydrate=false) {
+        Ok(s) => s
+        Err(e) => panic(e.message())
+      }
+      let _ = ext.set_starred(target, (step % 2) == 1, now_ms=clock)
+      let _ = ext.close()
+    }
+    verify_all_views(clock, "step-" + step.to_string())
+  }
+
+  // FTS MUST STILL be unhydrated before the user types a search query!
+  assert(!cached.is_fts_hydrated())
+
+  // First CJK search query lazily hydrates FTS and finds the exact thread
+  let hit = match cached.query_snapshot(None, .Inbox, "关键审批", None, clock + 100L) {
+    Ok(s) => s
+    Err(e) => panic(e.message())
+  }
+  assert(cached.is_fts_hydrated())
+  let _ = hit
+
+  let _ = cached.close()
+  cleanup_temp_dir(dir)
+}

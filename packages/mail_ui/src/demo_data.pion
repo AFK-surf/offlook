@@ -1,9 +1,9 @@
 ///| Fictional demo dataset, demo `ui::Worker::inline` backend, and demo newsletter `MessageBodySlot`.
 ///| Strictly isolated from production rendering paths in `read_pane.pion` and `state.pion`.
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "invar_icons"
 import "mail_core"
 import "signals"
 import "ui"
@@ -888,7 +888,7 @@ fn demo_blocked_image_box(parent : view::View, w : Double, h : Double, alt : Str
     .center()
     .gap(view::Live::Is(6.0))
 
-    let _ = comma_ui::icon_node(ph, comma_icons::outlined_images_1, 18.0, fn() { comma_ui::colors().fg_quaternary })
+    let _ = iv_icon_node(ph, invar_icons::image(), 18.0, fn() { comma_ui::colors().text_tertiary })
     if show_text {
       let _ = comma_ui::text_node(ph, fn() { alt }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
     }

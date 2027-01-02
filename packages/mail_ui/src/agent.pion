@@ -1,8 +1,8 @@
 ///| Agent pending draft review banner, inline draft approval card, and MCP setup dialog built on Comma UI.
 
-import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "invar_icons"
 import "json"
 import "mail_core"
 import "ui"
@@ -62,9 +62,9 @@ fn agent_banner(parent : view::View, state : MailUiState) -> Unit {
               (0.5, if comma_ui::is_dark() { c.utility_brand_300 } else { 0xC7DBFFFFL })
             }))
 
-            let _ = comma_ui::icon_node(
+            let _ = iv_icon_node(
               row,
-              comma_icons::outlined_sparkles_two,
+              invar_icons::sparkles(),
               14.0,
               fn() { comma_ui::colors().button_primary_bg },
             )
@@ -139,9 +139,9 @@ fn agent_card(parent : view::View, state : MailUiState, a : mail_core::AgentDraf
 
     let _ = box.box(fn(head : view::View) -> Unit {
       let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
-      let _ = comma_ui::icon_node(
+      let _ = iv_icon_node(
         head,
-        comma_icons::outlined_sparkles_two,
+        invar_icons::sparkles(),
         14.0,
         fn() { comma_ui::colors().button_primary_bg },
       )
