@@ -90,8 +90,9 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       at_start=false,
     )
 
-    // Top search bar row (+ narrow-window sidebar drawer toggle button)
+    // Top search bar row (+ sidebar expand button when sidebar is collapsed or window is narrow)
     let _ = panel.box(fn(search_wrap : view::View) -> Unit {
+      let sidebar_hidden = fn() -> Bool { is_narrow_window() || state.sidebar_collapsed.get() }
       let _ = search_wrap
       .row(view::Live::Is(true))
       .fills_across(view::Live::Is(true))
@@ -101,28 +102,43 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       .gap(view::Live::Is(8.0))
       .moves_window(view::Live::Is(true))
       .padding(view::Live::By(fn() {
+        let top = if sidebar_hidden() && ui::window_keys_left_now() && !ui::full_screen() { 34.0 } else { 8.0 }
         if is_narrow_window() {
-          let top = if ui::window_keys_left_now() && !ui::full_screen() { 34.0 } else { 8.0 }
           (10.0, top, 10.0, 6.0)
         } else {
-          (12.0, 8.0, 12.0, 6.0)
+          (12.0, top, 12.0, 6.0)
         }
       }))
 
       search_wrap.pick(
-        fn() { is_narrow_window() },
-        fn(slot : view::View, narrow : Bool) -> Unit {
-          if narrow {
-            let _ = iv_button_node(
+        sidebar_hidden,
+        fn(slot : view::View, show_expand : Bool) -> Unit {
+          if show_expand {
+            let expand_label = fn() -> String {
+              if is_narrow_window() {
+                if state.sidebar_drawer_open.get() { "收起导航栏" } else { "展开导航栏" }
+              } else {
+                "展开侧边栏"
+              }
+            }
+            let expand_btn = iv_button_node(
               slot,
-              fn() { if state.sidebar_drawer_open.get() { "收起导航栏" } else { "展开导航栏" } },
-              fn() { state.sidebar_drawer_open.set(!state.sidebar_drawer_open.untracked()) },
-              invar_icons::menu(),
-              hierarchy=comma_ui::Hierarchy::SecondaryGray,
+              expand_label,
+              fn() { state.toggle_sidebar() },
+              invar_icons::panel_open(),
+              hierarchy=comma_ui::Hierarchy::TertiaryGray,
               size=comma_ui::Size::Xs,
               icon_only=true,
               height=34.0,
               icon_side=16.0,
+              corner=comma_tokens::radius_md,
+            )
+            comma_ui::tooltip_node(
+              layer,
+              expand_btn,
+              expand_label,
+              side=view::Side::Bottom,
+              shortcut_by=fn() { if is_mac_platform() { ["⌘", "B"] } else { ["Ctrl", "B"] } },
             )
           }
         },

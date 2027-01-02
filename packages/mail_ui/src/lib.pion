@@ -116,11 +116,11 @@ pub fn MailAppView(
       } else if boot_mode == 1 {
         onboarding_view(slot, state, layer=layer)
       } else {
-        // Left Comma sidebar inline on wide windows (>= 960pt); collapsed into floating drawer on narrow windows
+        // Left Comma sidebar inline on wide windows (>= 960pt) unless collapsed; floating drawer on narrow windows
         slot.pick(
-          fn() { is_narrow_window() },
-          fn(side_slot : view::View, narrow : Bool) -> Unit {
-            if !narrow {
+          fn() { !is_narrow_window() && !state.sidebar_collapsed.get() },
+          fn(side_slot : view::View, show_inline : Bool) -> Unit {
+            if show_inline {
               sidebar_pane(side_slot, layer, state)
             }
           },
@@ -138,6 +138,8 @@ pub fn MailAppView(
           .padding(view::Live::By(fn() {
             if is_narrow_window() {
               (4.0, 4.0, 4.0, 4.0)
+            } else if state.sidebar_collapsed.get() {
+              (6.0, 6.0, 6.0, 6.0)
             } else {
               (0.0, 6.0, 6.0, 6.0)
             }
@@ -322,10 +324,21 @@ pub fn MailAppView(
     state.trigger_undo(state.snapshot.untracked().pending_undo_id)
     true
   })
+  let _ = root.on_action("mail.toggle_sidebar", fn(_a : view::ActionAt) -> Bool {
+    if state.has_modal_open() || state.snapshot.untracked().accounts.is_empty() {
+      return false
+    }
+    state.toggle_sidebar()
+    true
+  })
   let _ = root.on_action("mail.escape", fn(_a : view::ActionAt) -> Bool {
     // Always close the top-most popup menu / narrow drawer first before dialog or workspace escapes
     if state.compose_from_menu_open.untracked() {
       state.compose_from_menu_open.set(false)
+      return true
+    }
+    if state.more_actions_menu_open.untracked() {
+      state.more_actions_menu_open.set(false)
       return true
     }
     if state.settings_menu_open.untracked() {
@@ -420,6 +433,7 @@ fn is_narrow_window() -> Bool {
 fn can_run_main_shortcut(state : MailUiState) -> Bool {
   !state.settings_menu_open.untracked() &&
   !state.compose_from_menu_open.untracked() &&
+  !state.more_actions_menu_open.untracked() &&
   !(is_narrow_window() && state.sidebar_drawer_open.untracked()) &&
   !state.has_modal_open() &&
   !state.snapshot.untracked().accounts.is_empty()
@@ -451,6 +465,8 @@ fn offlook_keymap() -> view::Keymap {
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('?'), mods: 0 }], action: "mail.help", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('/'), mods: ui::mod_shift_key }], action: "mail.help", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('k'), mods: cmd }], action: "mail.search", when: view::KeyWhen::Always },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('b'), mods: cmd }], action: "mail.toggle_sidebar", when: view::KeyWhen::Always },
+    view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('\\'), mods: cmd }], action: "mail.toggle_sidebar", when: view::KeyWhen::Always },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_code_enter, mods: cmd }], action: "mail.send", when: view::KeyWhen::Always },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_of_char('z'), mods: cmd }], action: "mail.undo", when: not_field },
     view::Binding::{ keys: [view::Stroke::{ code: ui::key_escape, mods: 0 }], action: "mail.escape", when: view::KeyWhen::Always },

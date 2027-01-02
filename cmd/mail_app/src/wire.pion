@@ -19,6 +19,7 @@ pub enum WorkerReq {
   FetchCid(String, String, String)
   FetchRemoteImg(String, String)
   SaveAttachment(String, String, String, String)
+  SaveUiPrefs(Bool, String)
 }
 
 ///| Send-clean responses from background worker thread -> render thread.
@@ -1102,5 +1103,40 @@ pub fn decode_boot_snapshot(raw : String) -> Option[mail_core::MailboxSnapshot] 
   match json::parse(raw) {
     Ok(v) => Some(dec_snapshot(v))
     Err(_) => None
+  }
+}
+
+pub fn encode_ui_prefs(sidebar_collapsed : Bool, theme_mode : mail_ui::ThemeMode) -> String {
+  let theme_str = match theme_mode {
+    .Light => "light"
+    .Dark => "dark"
+    .System => "system"
+  }
+  json::stringify(
+    json::JsonValue::JObj([
+      json::field("sidebar_collapsed", json::JsonValue::JBool(sidebar_collapsed)),
+      json::field("theme_mode", json::JsonValue::JStr(theme_str)),
+    ]),
+  )
+}
+
+pub fn decode_ui_prefs(raw : String) -> (Bool, mail_ui::ThemeMode) {
+  if raw.trim() == "" {
+    return (false, mail_ui::ThemeMode::System)
+  }
+  match json::parse(raw) {
+    Ok(v) => {
+      let collapsed = j_bool(v, "sidebar_collapsed")
+      let t = j_str(v, "theme_mode")
+      let mode = if t == "light" {
+        mail_ui::ThemeMode::Light
+      } else if t == "dark" {
+        mail_ui::ThemeMode::Dark
+      } else {
+        mail_ui::ThemeMode::System
+      }
+      (collapsed, mode)
+    }
+    Err(_) => (false, mail_ui::ThemeMode::System)
   }
 }

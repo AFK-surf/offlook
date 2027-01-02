@@ -2936,3 +2936,65 @@ test "100x UX Phase 3: boot_loading zero onboarding flash, single-scrollbar flex
   assert_comma_clean(ts, "invar-icons-dark-mode")
   ts.dispose()
 }
+
+test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_top_bar overflow menu" {
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, w=1440.0, h=900.0)
+  t.set_a11y(true)
+  step_frames(t)
+  assert(!state.sidebar_collapsed.untracked())
+  assert_contains_text(t, "写邮件")
+  assert_comma_clean(t, "spacious-topbar-initial-light")
+
+  // 1. Click "收起侧边栏" in sidebar header -> collapses inline sidebar and exposes "展开侧边栏" in list_pane
+  t.tap_by_name("收起侧边栏")
+  step_frames(t)
+  assert(state.sidebar_collapsed.untracked())
+  assert_not_contains_text(t, "写邮件")
+  assert(t.a11y_dump().contains("展开侧边栏"))
+  assert_comma_clean(t, "desktop-sidebar-collapsed-light")
+  assert_idle_and_laid_zero(t, "desktop-sidebar-collapsed-idle")
+
+  // 2. Click "展开侧边栏" -> restores inline sidebar cleanly
+  t.tap_by_name("展开侧边栏")
+  step_frames(t)
+  assert(!state.sidebar_collapsed.untracked())
+  assert_contains_text(t, "写邮件")
+  assert_comma_clean(t, "desktop-sidebar-reexpanded-light")
+
+  // 3. Keyboard shortcuts ⌘B and ⌘\ toggle desktop sidebar even when search field has focus
+  state.focus_search()
+  step_frames(t)
+  t.key(ui::key_of_char('b'), mods=ui::mod_cmd)
+  step_frames(t)
+  assert(state.sidebar_collapsed.untracked())
+  assert_not_contains_text(t, "写邮件")
+  t.key(ui::key_of_char('\\'), mods=ui::mod_cmd)
+  step_frames(t)
+  assert(!state.sidebar_collapsed.untracked())
+  assert_contains_text(t, "写邮件")
+  state.clear_search()
+  step_frames(t)
+
+  // 4. Spacious `read_top_bar` `更多操作` (`⋯`) menu exposes `标为未读` (U) and `标为垃圾邮件` (!) cleanly
+  assert(!state.more_actions_menu_open.untracked())
+  t.tap_by_name("更多操作")
+  step_frames(t)
+  assert(state.more_actions_menu_open.untracked())
+  assert_contains_text(t, "标为未读")
+  assert_contains_text(t, "标为垃圾邮件")
+  assert_comma_clean(t, "spacious-topbar-more-menu-light")
+
+  // Esc closes `更多操作` menu first without disturbing selection
+  t.key(ui::key_escape, mods=0)
+  step_frames(t)
+  assert(!state.more_actions_menu_open.untracked())
+
+  // Dark mode contrast & steady-state audit with collapsed sidebar too
+  state.theme_mode.set(ThemeMode::Dark)
+  state.toggle_sidebar()
+  step_frames(t)
+  assert_idle_and_laid_zero(t, "desktop-sidebar-collapsed-dark-idle")
+  assert_comma_clean(t, "desktop-sidebar-collapsed-dark")
+  t.dispose()
+}

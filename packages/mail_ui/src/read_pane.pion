@@ -206,8 +206,9 @@ pub fn read_pane(
 
 ///| Top custom window header & reading toolbar:
 ///| - Draggable window caption strip (`.moves_window(true)`)
-///| - Left group: `回复 / 全部回复 / 转发`
-///| - Right group: `加星 / 归档 / 垃圾邮件 / 标为未读(已读) / 删除` + Windows/Linux native window controls
+///| - Left cluster: spacious quiet `回复 / 全部回复 / 转发` buttons (zero box-in-box border)
+///| - Right cluster: 3 primary triage buttons (`标星 / 归档 / 移至回收站`) + `更多操作 (⋯)` menu (`标为未读/已读`, `垃圾邮件`),
+///|   cleanly separated from Windows/Linux native window caption controls
 #render_thread
 fn read_top_bar(
   panel : view::View,
@@ -220,16 +221,16 @@ fn read_top_bar(
     .row(view::Live::Is(true))
     .fills_across(view::Live::Is(true))
     .shrink(view::Live::Is(0.0))
-    .height(view::Live::Is(Some(44.0)))
+    .height(view::Live::Is(Some(48.0)))
     .padding(view::Live::By(fn() {
       if is_narrow_window() {
         (8.0, 0.0, 8.0, 0.0)
       } else {
-        (14.0, 0.0, 10.0, 0.0)
+        (16.0, 0.0, 12.0, 0.0)
       }
     }))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(6.0))
+    .gap(view::Live::Is(8.0))
     .moves_window(view::Live::Is(true))
 
     let has_sel = fn() -> Bool { cur_thread.get() is Some(_) }
@@ -267,14 +268,20 @@ fn read_top_bar(
       }
     }
 
-    // Left toolbar group: Reply (R) / Reply All (A) / Forward (F) — adapts cleanly on tight widths (< 740pt)
+    // Left cluster: Reply (R) / Reply All (A) / Forward (F) — airy unboxed ghost buttons
     bar.pick(
       fn() {
         let ww = ui::window_size_now().0
         ww > 0.0 && ww < 740.0
       },
       fn(slot : view::View, tight : Bool) -> Unit {
-        let _ = comma_ui::toolbar_group_node(slot, height=32.0, pad=2.0, gap=2.0, fn(grp : view::View) -> Unit {
+        let _ = slot.box(fn(grp : view::View) -> Unit {
+          let _ = grp
+          .row(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(if tight { 4.0 } else { 6.0 }))
+
           let reply_btn = iv_button_node(
             grp,
             fn() { if !tight && has_collapsed_draft() { "继续回复" } else { "回复" } },
@@ -283,33 +290,41 @@ fn read_top_bar(
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
             icon_only=tight,
-            height=26.0,
-            icon_side=14.0,
+            height=30.0,
+            icon_side=15.0,
             words=comma_tokens::type_mini,
-            corner=comma_ui::toolbar_item_radius,
+            corner=comma_tokens::radius_md,
             disabled=fn() { !can_quick_reply() },
             rest_ink=fn() {
               let c = comma_ui::colors()
-              if has_collapsed_draft() { c.fg_brand_primary } else { c.text_primary }
+              if has_collapsed_draft() { c.fg_brand_primary } else { c.text_secondary }
             },
             hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
           )
           if tight {
             comma_ui::tooltip_node(layer, reply_btn, fn() { "回复" }, side=view::Side::Bottom, shortcut=["R"])
           }
-          let _ = comma_ui::button_node(
+
+          let reply_all_btn = iv_button_node(
             grp,
-            fn() { if tight { "全回" } else { "全部回复" } },
+            fn() { "全部回复" },
             fn() { state.open_reply(reply_all=true) },
+            invar_icons::reply_all(),
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
-            height=26.0,
+            icon_only=tight,
+            height=30.0,
+            icon_side=15.0,
             words=comma_tokens::type_mini,
-            corner=comma_ui::toolbar_item_radius,
+            corner=comma_tokens::radius_md,
             disabled=fn() { !can_quick_reply() },
-            rest_ink=fn() { comma_ui::colors().text_primary },
+            rest_ink=fn() { comma_ui::colors().text_secondary },
             hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
           )
+          if tight {
+            comma_ui::tooltip_node(layer, reply_all_btn, fn() { "全部回复" }, side=view::Side::Bottom, shortcut=["A"])
+          }
+
           let fwd_btn = iv_button_node(
             grp,
             fn() { "转发" },
@@ -318,12 +333,12 @@ fn read_top_bar(
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
             icon_only=tight,
-            height=26.0,
-            icon_side=14.0,
+            height=30.0,
+            icon_side=15.0,
             words=comma_tokens::type_mini,
-            corner=comma_ui::toolbar_item_radius,
+            corner=comma_tokens::radius_md,
             disabled=fn() { !has_sel() },
-            rest_ink=fn() { comma_ui::colors().text_primary },
+            rest_ink=fn() { comma_ui::colors().text_secondary },
             hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
           )
           if tight {
@@ -361,157 +376,167 @@ fn read_top_bar(
       contents=true,
     )
 
-    // Right toolbar group: Star / Archive / Spam / Toggle Read / Trash
-    let _ = comma_ui::toolbar_group_node(bar, height=32.0, pad=2.0, gap=1.0, fn(grp : view::View) -> Unit {
-      // Star toggle (filled amber when starred)
-      let star_btn = comma_ui::icon_button_control_node(
-        grp,
-        fn() { if sel_is_starred() { "取消标星" } else { "标星" } },
-        fn(_v : view::View) { state.toggle_star_selected() },
-        width=26.0,
-        height=26.0,
-        radius=comma_ui::toolbar_item_radius,
-        disabled=fn() { !has_sel() },
-        ground=fn() { 0L },
-        fn(b : view::View, btn : headless::Button) -> Unit {
-          let _ = b.ground(view::Live::By(fn() {
-            if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
-          }))
-          let _ = iv_icon_node(
-            b,
-            invar_icons::star(),
-            15.0,
+    // Right cluster: spacious unboxed ghost buttons (`标星`, `归档`, `移至回收站`, `更多操作 ⋯`)
+    bar.pick(
+      fn() {
+        let ww = ui::window_size_now().0
+        ww > 0.0 && ww < 740.0
+      },
+      fn(right_slot : view::View, tight : Bool) -> Unit {
+        let btn_sz = if tight { 28.0 } else { 32.0 }
+        let glyph_sz = if tight { 15.0 } else { 16.0 }
+        let _ = right_slot.box(fn(grp : view::View) -> Unit {
+          let _ = grp
+          .row(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(if tight { 4.0 } else { 6.0 }))
+
+          // 1. Star toggle (`S`, live `StateMorph` amber fill)
+          let star_btn = comma_ui::icon_button_control_node(
+            grp,
+            fn() { if sel_is_starred() { "取消标星" } else { "标星" } },
+            fn(_v : view::View) { state.toggle_star_selected() },
+            width=btn_sz,
+            height=btn_sz,
+            radius=comma_tokens::radius_md,
+            disabled=fn() { !has_sel() },
+            ground=fn() { 0L },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let _ = b.ground(view::Live::By(fn() {
+                if has_sel() && (b.pointed() || btn.pressed()) { comma_ui::colors().bg_secondary_hover } else { 0L }
+              }))
+              let _ = iv_icon_node(
+                b,
+                invar_icons::star(),
+                glyph_sz,
+                fn() {
+                  let c = comma_ui::colors()
+                  if !has_sel() {
+                    c.text_disabled
+                  } else if sel_is_starred() {
+                    starred_amber_ink()
+                  } else if b.pointed() || btn.pressed() {
+                    c.text_primary
+                  } else {
+                    c.button_tertiary_fg
+                  }
+                },
+                hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
+                press=fn() { has_sel() && btn.pressed() },
+                active=sel_is_starred,
+              )
+            },
+          )
+          comma_ui::tooltip_node(
+            layer,
+            star_btn,
+            fn() { if sel_is_starred() { "取消标星" } else { "标星" } },
+            side=view::Side::Bottom,
+            shortcut=["S"],
+          )
+
+          // 2. Archive / Unarchive (`E`)
+          let arch_btn = iv_button_node(
+            grp,
+            fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
+            fn() { state.archive_selected() },
+            invar_icons::archive(),
+            hierarchy=comma_ui::Hierarchy::TertiaryGray,
+            size=comma_ui::Size::Xs,
+            icon_only=true,
+            height=btn_sz,
+            icon_side=glyph_sz,
+            corner=comma_tokens::radius_md,
+            disabled=fn() { !has_sel() },
+            hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
+          )
+          comma_ui::tooltip_node(
+            layer,
+            arch_btn,
+            fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
+            side=view::Side::Bottom,
+            shortcut=["E"],
+          )
+
+          // 3. Move to Trash (`#`)
+          let trash_btn = iv_button_node(
+            grp,
+            fn() { "移至回收站" },
+            fn() { state.trash_selected() },
+            invar_icons::trash(),
+            hierarchy=comma_ui::Hierarchy::TertiaryGray,
+            size=comma_ui::Size::Xs,
+            icon_only=true,
+            height=btn_sz,
+            icon_side=glyph_sz,
+            corner=comma_tokens::radius_md,
+            disabled=fn() { !has_sel() },
+            hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
+          )
+          comma_ui::tooltip_node(
+            layer,
+            trash_btn,
+            fn() { "移至回收站" },
+            side=view::Side::Bottom,
+            shortcut=["#"],
+          )
+
+          // 4. More actions (`⋯`: Mark Read/Unread `U`, Spam/Not Spam `!`)
+          let more_btn = iv_button_node(
+            grp,
+            fn() { "更多操作" },
             fn() {
-              let c = comma_ui::colors()
-              if !has_sel() {
-                c.fg_disabled
-              } else if sel_is_starred() {
-                starred_amber_ink()
-              } else if b.pointed() {
-                c.text_primary
-              } else {
-                c.fg_tertiary
+              if has_sel() {
+                state.more_actions_menu_open.set(!state.more_actions_menu_open.untracked())
               }
             },
-            hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
-            press=fn() { has_sel() && btn.pressed() },
-            active=sel_is_starred,
+            invar_icons::more_horizontal(),
+            hierarchy=comma_ui::Hierarchy::TertiaryGray,
+            size=comma_ui::Size::Xs,
+            icon_only=true,
+            height=btn_sz,
+            icon_side=glyph_sz,
+            corner=comma_tokens::radius_md,
+            disabled=fn() { !has_sel() },
+            hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
           )
-        },
-      )
-      comma_ui::tooltip_node(
-        layer,
-        star_btn,
-        fn() { if sel_is_starred() { "取消标星" } else { "标星" } },
-        side=view::Side::Bottom,
-        shortcut=["S"],
-      )
-
-      // Archive / Unarchive (E)
-      let arch_btn = iv_button_node(
-        grp,
-        fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
-        fn() { state.archive_selected() },
-        invar_icons::archive(),
-        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-        size=comma_ui::Size::Xs,
-        icon_only=true,
-        height=26.0,
-        icon_side=15.0,
-        corner=comma_ui::toolbar_item_radius,
-        disabled=fn() { !has_sel() },
-        hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
-      )
-      comma_ui::tooltip_node(
-        layer,
-        arch_btn,
-        fn() { if sel_is_archive() { "移回收件箱" } else { "归档" } },
-        side=view::Side::Bottom,
-        shortcut=["E"],
-      )
-
-      // Spam / Not Spam (!)
-      let spam_btn = iv_button_node(
-        grp,
-        fn() { if sel_is_spam() { "非垃圾邮件" } else { "标为垃圾邮件" } },
-        fn() { state.spam_selected() },
-        invar_icons::alert_triangle(),
-        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-        size=comma_ui::Size::Xs,
-        icon_only=true,
-        height=26.0,
-        icon_side=15.0,
-        corner=comma_ui::toolbar_item_radius,
-        disabled=fn() { !has_sel() },
-        hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
-      )
-      comma_ui::tooltip_node(
-        layer,
-        spam_btn,
-        fn() { if sel_is_spam() { "非垃圾邮件" } else { "标为垃圾邮件" } },
-        side=view::Side::Bottom,
-        shortcut=["!"],
-      )
-
-      // Mark read / unread (U)
-      let read_btn = comma_ui::icon_button_control_node(
-        grp,
-        fn() { if sel_is_unread() { "标为已读" } else { "标为未读" } },
-        fn(_v : view::View) { state.toggle_read_selected() },
-        width=26.0,
-        height=26.0,
-        radius=comma_ui::toolbar_item_radius,
-        disabled=fn() { !has_sel() },
-        fn(b : view::View, btn : headless::Button) -> Unit {
-          let _ = b.ground(view::Live::By(fn() {
-            if has_sel() && b.pointed() { comma_ui::colors().bg_secondary_hover } else { 0L }
-          }))
-          b.switch_by(sel_is_unread, fn(slot : view::View, unread : Bool) -> Unit {
-            let _ = iv_icon_node(
-              slot,
-              if unread { invar_icons::mail_open() } else { invar_icons::mail() },
-              15.0,
-              fn() {
-                let c = comma_ui::colors()
-                if !has_sel() { c.fg_disabled } else if b.pointed() { c.text_primary } else { c.fg_tertiary }
-              },
-              hover=fn() { has_sel() && (b.pointed() || b.focus_shown()) },
-              press=fn() { has_sel() && btn.pressed() },
-            )
-          })
-        },
-      )
-      comma_ui::tooltip_node(
-        layer,
-        read_btn,
-        fn() { if sel_is_unread() { "标为已读" } else { "标为未读" } },
-        side=view::Side::Bottom,
-        shortcut=["U"],
-      )
-
-      // Move to Trash (#)
-      let trash_btn = iv_button_node(
-        grp,
-        fn() { "移至回收站" },
-        fn() { state.trash_selected() },
-        invar_icons::trash(),
-        hierarchy=comma_ui::Hierarchy::TertiaryGray,
-        size=comma_ui::Size::Xs,
-        icon_only=true,
-        height=26.0,
-        icon_side=15.0,
-        corner=comma_ui::toolbar_item_radius,
-        disabled=fn() { !has_sel() },
-        hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
-      )
-      comma_ui::tooltip_node(
-        layer,
-        trash_btn,
-        fn() { "移至回收站" },
-        side=view::Side::Bottom,
-        shortcut=["#"],
-      )
-    })
+          comma_ui::tooltip_node(
+            layer,
+            more_btn,
+            fn() { "更多操作" },
+            side=view::Side::Bottom,
+          )
+          comma_ui::menu_node(
+            layer,
+            more_btn,
+            state.more_actions_menu_open,
+            fn() {
+              let unread = sel_is_unread()
+              let spam = sel_is_spam()
+              [
+                comma_ui::menu_item(
+                  if unread { "标为已读" } else { "标为未读" },
+                  fn() { state.toggle_read_selected() },
+                  leading=iv_menu_lead(if unread { invar_icons::mail_open() } else { invar_icons::mail() }),
+                ),
+                comma_ui::menu_item(
+                  if spam { "非垃圾邮件" } else { "标为垃圾邮件" },
+                  fn() { state.spam_selected() },
+                  leading=iv_menu_lead(if spam { invar_icons::inbox() } else { invar_icons::alert_triangle() }),
+                  divided=true,
+                ),
+              ]
+            },
+            label="更多邮件操作",
+            width=176.0,
+            live=true,
+          )
+        })
+      },
+      at_once=true,
+      contents=true,
+    )
 
     // Custom window caption controls on Windows & Linux (`— / □ / ×` with Win11 Snap Layouts)
     bar.show(

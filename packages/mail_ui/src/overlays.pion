@@ -1569,6 +1569,7 @@ fn mount_shortcuts_dialog(layer : comma_ui::Layer, state : MailUiState) -> Unit 
     (fn() { "U" }, "切换已读 / 未读"),
     (fn() { "Shift + I" }, "当前列表全部标为已读"),
     (fn() { if is_mac_platform() { "/ 或 ⌘K" } else { "/ 或 Ctrl + K" } }, "聚焦搜索框"),
+    (fn() { if is_mac_platform() { "⌘B" } else { "Ctrl + B" } }, "显示 / 隐藏侧边栏"),
     (fn() { if is_mac_platform() { "⌘↵" } else { "Ctrl + ↵" } }, "发送回复或新邮件"),
     (fn() { if is_mac_platform() { "⌘Z" } else { "Ctrl + Z" } }, "撤销上一步操作"),
   ]

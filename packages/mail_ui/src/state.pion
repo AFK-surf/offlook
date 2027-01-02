@@ -228,8 +228,9 @@ pub struct MailUiState {
   pub filter_starred : signals::Signal[Bool]
   ///| Thread explicitly opened by the user while in `未读` view, kept visible until scope/filter changes.
   filter_kept_thread_id : signals::Signal[Option[String]]
-  ///| Narrow-window sidebar visibility toggle.
+  ///| Narrow-window sidebar drawer visibility toggle & desktop wide-window sidebar collapse state.
   pub sidebar_drawer_open : signals::Signal[Bool]
+  pub sidebar_collapsed : signals::Signal[Bool]
   ///| Message IDs explicitly unfolded in a multi-message thread.
   pub expanded_messages : signals::Signal[Array[String]]
   ///| Message IDs whose quoted older messages are expanded.
@@ -288,6 +289,7 @@ pub struct MailUiState {
   pub read_scroll : view::Scroll
   pub settings_menu_open : signals::Signal[Bool]
   pub compose_from_menu_open : signals::Signal[Bool]
+  pub more_actions_menu_open : signals::Signal[Bool]
   pub compose_dialog : DialogFlag
   pub add_dialog : DialogFlag
   pub agent_dialog : DialogFlag
@@ -420,6 +422,7 @@ fn make_state_core(
     filter_starred: signals::signal(false),
     filter_kept_thread_id: signals::signal(None),
     sidebar_drawer_open: signals::signal(false),
+    sidebar_collapsed: signals::signal(false),
     expanded_messages: signals::signal([]),
     expanded_quotes: signals::signal([]),
     allowed_images: signals::signal([]),
@@ -460,6 +463,7 @@ fn make_state_core(
     read_scroll: view::Scroll::new(),
     settings_menu_open: signals::signal(false),
     compose_from_menu_open: signals::signal(false),
+    more_actions_menu_open: signals::signal(false),
     compose_dialog: DialogFlag::new(),
     add_dialog: DialogFlag::new(),
     agent_dialog: DialogFlag::new(),
@@ -2346,6 +2350,18 @@ pub fn MailUiState::open_link(self : MailUiState, href : String) -> Unit {
   match self.callbacks.on_open_link {
     Some(f) => f(href)
     None => ()
+  }
+}
+
+///| Toggles the left sidebar (collapses/expands inline sidebar on desktop `>= 960pt`, or toggles drawer on `< 960pt`).
+pub fn MailUiState::toggle_sidebar(self : MailUiState) -> Unit {
+  if is_narrow_window() {
+    self.sidebar_drawer_open.set(!self.sidebar_drawer_open.untracked())
+  } else {
+    if self.sidebar_drawer_open.untracked() {
+      self.sidebar_drawer_open.set(false)
+    }
+    self.sidebar_collapsed.set(!self.sidebar_collapsed.untracked())
   }
 }
 

@@ -20,6 +20,29 @@ import "view"
 
 let max_ram_media_entries : Int = 64
 let boot_snapshot_file : String = "boot_snapshot.json"
+let ui_prefs_file : String = "ui_prefs.json"
+
+pub fn load_ui_prefs_file(data_dir : String) -> (Bool, mail_ui::ThemeMode) {
+  if data_dir.trim() == "" {
+    return (false, mail_ui::ThemeMode::System)
+  }
+  match fs_ops::read_under_nofollow(data_dir, ui_prefs_file) {
+    Ok(ur) => {
+      if ur.data.length() == 0 || ur.data.length() > 65536 {
+        return (false, mail_ui::ThemeMode::System)
+      }
+      decode_ui_prefs(ur.data.as_view().to_string())
+    }
+    Err(_) => (false, mail_ui::ThemeMode::System)
+  }
+}
+
+pub fn save_ui_prefs_file(data_dir : String, raw_json : String) -> Unit {
+  if data_dir.trim() == "" || raw_json == "" {
+    return
+  }
+  let _ = fs_ops::write_atomic_under_nofollow(data_dir, ui_prefs_file, raw_json.to_bytes(), mode=0)
+}
 
 pub fn load_boot_snapshot_file(data_dir : String) -> Option[mail_core::MailboxSnapshot] {
   if data_dir.trim() == "" {
@@ -238,6 +261,7 @@ pub fn main(world : World) -> Int {
   let ms_secret = hostapi::env("OFFLOOK_MICROSOFT_CLIENT_SECRET").trim()
   let _ = fs_ops::mkdir_p(data_dir, mode=448)
   let boot_snap = load_boot_snapshot_file(data_dir)
+  let (init_sidebar_collapsed, init_theme_mode) = load_ui_prefs_file(data_dir)
   let (boot_acct, boot_folder, boot_starred, boot_sel_tid) = match boot_snap {
     Some(bs) => (bs.active_account_id, bs.active_folder, bs.starred_only, bs.selected_thread_id)
     None => (None, mail_core::FolderKind::Inbox, false, None)
@@ -402,6 +426,7 @@ pub fn main(world : World) -> Int {
             Err(_) => ()
           }
         }
+        .SaveUiPrefs(_collapsed, raw_prefs) => save_ui_prefs_file(bg_dir, raw_prefs)
       }
       flush_worker_notices(notice_bridge, last_badge, reply)
     })
@@ -501,7 +526,16 @@ pub fn main(world : World) -> Int {
         }
         let _ = worker.send(.Command(seq, encode_command(cmd)))
       },
+      theme_mode=signals::signal(init_theme_mode),
       callbacks=cbs,
+    )
+    state.sidebar_collapsed.set(init_sidebar_collapsed)
+    root.reacts(
+      fn() { (state.sidebar_collapsed.get(), state.theme_mode.get()) },
+      fn(pair : (Bool, mail_ui::ThemeMode)) -> Unit {
+        let _ = worker.send(.SaveUiPrefs(pair.0, encode_ui_prefs(pair.0, pair.1)))
+      },
+      at_start=false,
     )
     state.seq_fenced.v = true
     if !has_boot_cache {
