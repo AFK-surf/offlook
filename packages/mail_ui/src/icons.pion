@@ -10,9 +10,119 @@ import "invar_icons"
 import "invar_logos"
 import "mail_core"
 import "paint"
+import "signals"
 import "ui"
 import "ui_svg"
 import "view"
+
+///| Zero-idle-cost lazy hover/press mix (`0.0 .. 1.0`): allocates `comma_ui::Eased` only on first hover/focus/press
+///| so unhovered virtual list rows and idle toolbar buttons allocate zero timers (`laid == 0`, `idle == 0`).
+#render_thread
+pub fn lazy_hover_mix(
+  v : view::View,
+  hot : () -> Bool,
+  ms_in~ : Double = 120.0,
+  ms_out~ : Double = 80.0,
+) -> () -> Double {
+  let eased : signals::Ref[Option[comma_ui::Eased]] = signals::ref_new(None)
+  v.reacts(
+    hot,
+    fn(on : Bool) -> Unit {
+      match eased.v {
+        Some(e) =>
+        if on {
+          e.go(v, 1.0, ms_in, comma_tokens::ease_smooth_out)
+        } else {
+          e.go(v, 0.0, ms_out, comma_tokens::ease_smooth_out)
+        }
+        None =>
+        if on {
+          let e = comma_ui::Eased::new(0.0)
+          eased.v = Some(e)
+          e.go(v, 1.0, ms_in, comma_tokens::ease_smooth_out)
+        }
+      }
+    },
+    at_start=false,
+  )
+  fn() -> Double {
+    let on = hot()
+    match eased.v {
+      Some(e) => e.shown(v)
+      None => if on { 1.0 } else { 0.0 }
+    }
+  }
+}
+
+let mail_cause_armed : signals::Ref[Bool] = signals::ref_new(false)
+
+pub fn reset_mail_cause() -> Unit {
+  mail_cause_armed.v = false
+}
+
+///| Runs a user-initiated UI state mutation inside `view::transition` while arming `mail_cause_armed`
+///| across both synchronous `reacts` exits and next-frame `Tree::structured_by` `View::show` entrances,
+///| while keeping initial tree construction, window resizes, and worker snapshots 0ms instant.
+pub fn mail_cause(f : () -> Unit) -> Unit {
+  mail_cause_armed.v = true
+  view::transition(f)
+}
+
+pub fn mail_cause_now() -> Bool {
+  mail_cause_armed.v && view::transition_now()
+}
+
+///| Pure compositor slide/fade transition (`laid == 0` on every mid-transition frame, `idle == 0` at rest,
+///| zero untracked signal reads during node creation, and 0ms instant settle outside `mail_cause`).
+#render_thread
+pub fn slide_fade_motion(
+  v : view::View,
+  open : () -> Bool,
+  dx~ : Double = 0.0,
+  dy~ : Double = 0.0,
+  ms_in~ : Double = 160.0,
+  ms_out~ : Double = 120.0,
+  fade~ : Bool = false,
+  ease_in~ : comma_tokens::Bezier = comma_tokens::ease_surface_smooth_out,
+) -> () -> Double {
+  let animate_mount = signals::untracked(fn() { mail_cause_now() && !ui::reduced_motion() })
+  let init_open = signals::untracked(open)
+  let start_val = if animate_mount {
+    if init_open { 0.0 } else { 1.0 }
+  } else {
+    if init_open { 1.0 } else { 0.0 }
+  }
+  let e = comma_ui::Eased::new(start_val)
+  let first_fire = signals::ref_new(true)
+  v.reacts(
+    open,
+    fn(now : Bool) -> Unit {
+      let is_first = first_fire.v
+      first_fire.v = false
+      if is_first && !animate_mount {
+        return
+      }
+      let target = if now { 1.0 } else { 0.0 }
+      if !is_first && !mail_cause_now() {
+        e.go(v, target, 1.0, comma_tokens::ease_smooth_out)
+        return
+      }
+      let dur = if now { ms_in } else { ms_out }
+      let curve = if now { ease_in } else { comma_tokens::ease_smooth_out }
+      e.go(v, target, dur, curve)
+    },
+  )
+  if dx != 0.0 || dy != 0.0 {
+    let _ = v.offset(view::Live::By(fn() {
+      let k = 1.0 - e.shown(v)
+      (dx * k, dy * k)
+    }))
+  }
+  if fade {
+    let _ = v.alpha(view::Live::By(fn() { e.shown(v) }))
+  }
+  fn() -> Double { e.shown(v) }
+}
 
 let iv_shape_cache : Map[Int64, Array[paint::Shape]] = Map::new()
 
@@ -211,6 +321,8 @@ pub fn iv_button_node(
 
       let is_hot = fn() -> Bool { !is_disabled() && (v.pointed() || v.focus_shown()) }
       let is_down = fn() -> Bool { !is_disabled() && b.pressed() }
+      let hot_mix = lazy_hover_mix(v, fn() { is_hot() || is_down() })
+      comma_ui::press_scale(v, 0.97, on=fn() { !is_disabled() })
 
       let ground_fn = fn() -> Int64 {
         let c = comma_ui::colors()
@@ -220,13 +332,12 @@ pub fn iv_button_node(
             .Primary | .SecondaryGray | .SecondaryColor | .Destructive => c.bg_disabled
             _ => 0L
           }
-        } else if is_hot() || is_down() {
-          match hover_ground {
+        } else {
+          let target = match hover_ground {
             Some(hg) => hg()
             None => on0.0
           }
-        } else {
-          rest0.0
+          comma_ui::mix(target, hot_mix(), rest0.0)
         }
       }
 
@@ -247,10 +358,8 @@ pub fn iv_button_node(
               comma_tokens::border_width_default,
               if is_disabled() {
                 c.border_secondary
-              } else if is_hot() || is_down() {
-                on0.1
               } else {
-                rest0.1
+                comma_ui::mix(on0.1, hot_mix(), rest0.1)
               },
             )
           },
@@ -281,14 +390,11 @@ pub fn iv_button_node(
           return c.text_disabled
         }
         let (rest0, on0) = comma_ui::button_looks(hierarchy, c)
-        if is_hot() || is_down() {
-          on0.2
-        } else {
-          match rest_ink {
-            Some(ri) => ri()
-            None => rest0.2
-          }
+        let base_ink = match rest_ink {
+          Some(ri) => ri()
+          None => rest0.2
         }
+        comma_ui::mix(on0.2, hot_mix(), base_ink)
       }
 
       let _ = desktop_ui::AnimatedGlyph(
@@ -336,6 +442,8 @@ pub fn iv_shell_icon_button_node(
     label,
     fn(_v : view::View) { on_press() },
     fn(v : view::View, b : headless::Button) -> Unit {
+      let hot_mix = lazy_hover_mix(v, fn() { v.pointed() || v.focus_shown() || b.pressed() })
+      comma_ui::press_scale(v, 0.95)
       let _ = v
       .fixed(28.0, 28.0)
       .shrink(view::Live::Is(0.0))
@@ -343,7 +451,7 @@ pub fn iv_shell_icon_button_node(
       .radius(view::Live::Is(comma_tokens::radius_sm))
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .ground(view::Live::By(fn() {
-        if b.pressed() || v.pointed() { comma_ui::colors().sidebar_bg_item } else { 0L }
+        comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hot_mix())
       }))
 
       let _ = desktop_ui::AnimatedGlyph(
@@ -352,7 +460,7 @@ pub fn iv_shell_icon_button_node(
         size=16.0,
         ink_by=fn() {
           let c = comma_ui::colors()
-          if v.pointed() || b.pressed() { c.text_primary } else { c.sidebar_icon_secondary }
+          comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary)
         },
         hover=fn() { v.pointed() || v.focus_shown() },
         press=fn() { b.pressed() },

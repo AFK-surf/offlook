@@ -1677,7 +1677,7 @@ pub fn MailUiState::open_manage_accounts(self : MailUiState) -> Unit {
 ///| Initiates OAuth binding for Google or Microsoft (transitions to `OAuthWaiting` and invokes `callbacks.on_add_account`).
 pub fn MailUiState::start_oauth(self : MailUiState, kind : AddAccountKind) -> Unit {
   self.add_attempt_seq.v = self.add_attempt_seq.v + 1
-  self.add_step.set(AddAccountStep::OAuthWaiting(kind))
+  mail_cause(fn() { self.add_step.set(AddAccountStep::OAuthWaiting(kind)) })
   let req = AddAccountRequest::{
     kind,
     email: "",
@@ -1724,7 +1724,7 @@ pub fn MailUiState::cancel_add_account(self : MailUiState) -> Unit {
     None => ()
   }
   self.clear_add_account_secrets()
-  self.add_step.set(AddAccountStep::PickProvider)
+  mail_cause(fn() { self.add_step.set(AddAccountStep::PickProvider) })
 }
 
 ///| Moves selection by `delta` (+1 next, -1 previous) across visible threads and keeps row in view.
@@ -1808,8 +1808,23 @@ pub fn MailUiState::is_thread_checked(self : MailUiState, tid : String) -> Bool 
 
 ///| Clears active multi-selection back to single-thread mode.
 pub fn MailUiState::clear_multi_selection(self : MailUiState) -> Unit {
-  if !self.selected_thread_ids.untracked().is_empty() {
-    self.selected_thread_ids.set([])
+  let cur = self.selected_thread_ids.untracked()
+  if !cur.is_empty() {
+    if cur.length() > 1 {
+      mail_cause(fn() { self.selected_thread_ids.set([]) })
+    } else {
+      self.selected_thread_ids.set([])
+    }
+  }
+}
+
+fn MailUiState::set_multi_selection(self : MailUiState, next : Array[String]) -> Unit {
+  let was_multi = self.selected_thread_ids.untracked().length() > 1
+  let now_multi = next.length() > 1
+  if was_multi != now_multi {
+    mail_cause(fn() { self.selected_thread_ids.set(next) })
+  } else {
+    self.selected_thread_ids.set(next)
   }
 }
 
@@ -1845,7 +1860,7 @@ pub fn MailUiState::click_thread_row(self : MailUiState, tid : String, mods : In
       }
       self.selection_anchor_tid.v = Some(anchor)
       if range.length() > 1 {
-        self.selected_thread_ids.set(range)
+        self.set_multi_selection(range)
       } else {
         self.select_thread(tid)
       }
@@ -1874,18 +1889,18 @@ pub fn MailUiState::click_thread_row(self : MailUiState, tid : String, mods : In
         }
       }
       if next.length() <= 1 {
-        self.selected_thread_ids.set([])
+        self.set_multi_selection([])
         if next.length() == 1 {
           self.select_thread(next[0])
         }
       } else {
-        self.selected_thread_ids.set(next)
+        self.set_multi_selection(next)
       }
     } else {
       base.push(tid)
       self.selection_anchor_tid.v = Some(tid)
       if base.length() > 1 {
-        self.selected_thread_ids.set(base)
+        self.set_multi_selection(base)
       } else {
         self.select_thread(tid)
       }
@@ -2084,7 +2099,7 @@ pub fn MailUiState::mark_all_read_in_view(self : MailUiState) -> Unit {
 ///| Begins lightweight inline rename for an account inside the Manage Accounts modal.
 pub fn MailUiState::start_rename_account(self : MailUiState, aid : String, current_name : String) -> Unit {
   self.rename_account_field.set(current_name)
-  self.renaming_account_id.set(Some(aid))
+  mail_cause(fn() { self.renaming_account_id.set(Some(aid)) })
   self.rename_account_field.focus()
 }
 
@@ -2093,7 +2108,7 @@ pub fn MailUiState::commit_rename_account(self : MailUiState) -> Unit {
   match self.renaming_account_id.untracked() {
     Some(aid) => {
       let next_name = self.rename_account_field.text().trim().to_string()
-      self.renaming_account_id.set(None)
+      mail_cause(fn() { self.renaming_account_id.set(None) })
       self.rename_account_field.let_go()
       self.emit(.RenameAccount(aid, next_name))
     }
@@ -2103,7 +2118,7 @@ pub fn MailUiState::commit_rename_account(self : MailUiState) -> Unit {
 
 ///| Cancels inline account rename without emitting a command.
 pub fn MailUiState::cancel_rename_account(self : MailUiState) -> Unit {
-  self.renaming_account_id.set(None)
+  mail_cause(fn() { self.renaming_account_id.set(None) })
   self.rename_account_field.let_go()
 }
 
@@ -2150,8 +2165,11 @@ pub fn MailUiState::open_reply(self : MailUiState, reply_all~ : Bool = false) ->
       }
       self.sync_reply_owner(Some((t.account_id, t.thread_id)))
       self.reply_all.set(reply_all)
-      self.reply_open_for.set(Some(t.thread_id))
+      if self.reply_open_for.untracked() != Some(t.thread_id) {
+        mail_cause(fn() { self.reply_open_for.set(Some(t.thread_id)) })
+      }
       self.reply_field.focus()
+      signals::after_flush(fn() { self.reply_field.focus() })
     }
     None => ()
   }
@@ -2161,7 +2179,7 @@ pub fn MailUiState::open_reply(self : MailUiState, reply_all~ : Bool = false) ->
 pub fn MailUiState::close_reply(self : MailUiState) -> Unit {
   self.save_current_reply_draft()
   if self.reply_open_for.untracked() is Some(_) {
-    self.reply_open_for.set(None)
+    mail_cause(fn() { self.reply_open_for.set(None) })
   }
   if self.reply_override_agent.untracked() is Some(_) {
     self.reply_override_agent.set(None)
@@ -2278,7 +2296,7 @@ pub fn MailUiState::toggle_message_expanded(self : MailUiState, msg_id : String)
   if !had {
     next.push(msg_id)
   }
-  self.expanded_messages.set(next)
+  mail_cause(fn() { self.expanded_messages.set(next) })
 }
 
 ///| Toggles quoted history for a message.
@@ -2296,7 +2314,7 @@ pub fn MailUiState::toggle_quote(self : MailUiState, msg_id : String) -> Unit {
   if !had {
     next.push(msg_id)
   }
-  self.expanded_quotes.set(next)
+  mail_cause(fn() { self.expanded_quotes.set(next) })
 }
 
 ///| Toggles remote image display for a thread.
@@ -2329,7 +2347,7 @@ pub fn MailUiState::set_editing_rsvp(self : MailUiState, msg_id : String, editin
   if editing {
     next.push(msg_id)
   }
-  self.editing_rsvp_ids.set(next)
+  mail_cause(fn() { self.editing_rsvp_ids.set(next) })
 }
 
 ///| Delegates attachment download to host callback.
@@ -2355,14 +2373,16 @@ pub fn MailUiState::open_link(self : MailUiState, href : String) -> Unit {
 
 ///| Toggles the left sidebar (collapses/expands inline sidebar on desktop `>= 960pt`, or toggles drawer on `< 960pt`).
 pub fn MailUiState::toggle_sidebar(self : MailUiState) -> Unit {
-  if is_narrow_window() {
-    self.sidebar_drawer_open.set(!self.sidebar_drawer_open.untracked())
-  } else {
-    if self.sidebar_drawer_open.untracked() {
-      self.sidebar_drawer_open.set(false)
+  mail_cause(fn() {
+    if is_narrow_window() {
+      self.sidebar_drawer_open.set(!self.sidebar_drawer_open.untracked())
+    } else {
+      if self.sidebar_drawer_open.untracked() {
+        self.sidebar_drawer_open.set(false)
+      }
+      self.sidebar_collapsed.set(!self.sidebar_collapsed.untracked())
     }
-    self.sidebar_collapsed.set(!self.sidebar_collapsed.untracked())
-  }
+  })
 }
 
 ///| Checks if any modal dialog is currently open.

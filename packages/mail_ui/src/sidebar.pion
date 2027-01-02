@@ -120,6 +120,8 @@ pub fn sidebar_pane(
 
   let _ = parent.box(fn(side : view::View) -> Unit {
     let _ = side
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
     .width(view::Live::By(fn() {
       if in_drawer {
         return Some(sidebar_w_wide)
@@ -131,7 +133,6 @@ pub fn sidebar_pane(
         Some(sidebar_w_wide)
       }
     }))
-    .shrink(view::Live::Is(0.0))
     .min_height(view::Live::Is(Some(0.0)))
     .padding(view::Live::By(fn() {
       let top = if !in_drawer && ui::window_keys_left_now() && !ui::full_screen() {
@@ -187,9 +188,9 @@ pub fn sidebar_pane(
           height=28.0,
           radius=comma_tokens::radius_md,
           fn(b : view::View, btn : headless::Button) -> Unit {
+            let hot_mix = lazy_hover_mix(b, fn() { b.pointed() || b.focus_shown() || btn.pressed() })
             let _ = b.ground(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if btn.pressed() || b.pointed() { c.sidebar_bg_item } else { 0L }
+              comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hot_mix())
             }))
             b.switch_by(fn() { any_syncing.get() }, fn(slot : view::View, syncing : Bool) -> Unit {
               let ic = iv_icon_node(
@@ -198,7 +199,7 @@ pub fn sidebar_pane(
                 15.0,
                 fn() {
                   let c = comma_ui::colors()
-                  if syncing { c.button_primary_bg } else if b.pointed() || btn.pressed() { c.text_primary } else { c.sidebar_icon_secondary }
+                  if syncing { c.button_primary_bg } else { comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary) }
                 },
                 hover=fn() { !syncing && (b.pointed() || b.focus_shown()) },
                 press=fn() { !syncing && btn.pressed() },
@@ -222,7 +223,7 @@ pub fn sidebar_pane(
           fn() { "收起侧边栏" },
           fn() {
             if in_drawer {
-              state.sidebar_drawer_open.set(false)
+              mail_cause(fn() { state.sidebar_drawer_open.set(false) })
             } else {
               state.toggle_sidebar()
             }
@@ -531,6 +532,8 @@ fn sidebar_folder_row(
     fn() { label },
     fn(_v : view::View) { on_press() },
     fn(row : view::View, b : headless::Button) -> Unit {
+      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() || b.pressed() })
+      comma_ui::press_scale(row, 0.985)
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -544,10 +547,8 @@ fn sidebar_folder_row(
         let c = comma_ui::colors()
         if active() || b.pressed() {
           if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
-        } else if row.pointed() {
-          comma_ui::alpha(c.sidebar_bg_item, 0.45)
         } else {
-          0L
+          comma_ui::alpha(c.sidebar_bg_item, 0.45 * hot_mix())
         }
       }))
 
@@ -558,7 +559,7 @@ fn sidebar_folder_row(
           16.0,
           fn() {
             let c = comma_ui::colors()
-            if active() || row.pointed() { c.text_primary } else { c.sidebar_icon_secondary }
+            if active() { c.text_primary } else { comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary) }
           },
           active=active,
         )
@@ -570,7 +571,7 @@ fn sidebar_folder_row(
             16.0,
             fn() {
               let c = comma_ui::colors()
-              if is_on || row.pointed() { c.text_primary } else { c.sidebar_icon_secondary }
+              if is_on { c.text_primary } else { comma_ui::mix(c.text_primary, hot_mix(), c.sidebar_icon_secondary) }
             },
             hover=fn() { row.pointed() || row.focus_shown() },
             press=fn() { b.pressed() },
@@ -662,6 +663,8 @@ fn sidebar_account_row(
       }
     },
     fn(row : view::View, b : headless::Button) -> Unit {
+      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() || b.pressed() })
+      comma_ui::press_scale(row, 0.985)
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -674,10 +677,8 @@ fn sidebar_account_row(
         let c = comma_ui::colors()
         if is_active() || b.pressed() {
           if comma_ui::is_dark() { c.bg_tertiary } else { comma_ui::mix(c.sidebar_bg_item, 0.65, c.bg_window) }
-        } else if row.pointed() {
-          comma_ui::alpha(c.sidebar_bg_item, 0.45)
         } else {
-          0L
+          comma_ui::alpha(c.sidebar_bg_item, 0.45 * hot_mix())
         }
       }))
 

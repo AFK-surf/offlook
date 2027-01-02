@@ -30,6 +30,20 @@ test "graph_resolve_url rejects cross-host, scheme downgrade, and protocol-relat
     graph_resolve_url(base, "//evil.example.net/steal") is Err(ProtoError::InvalidInput(_)),
     "protocol-relative URL rejected",
   )
+  expect_test(
+    epoch_ms_to_utc_date_iso(0L) == "1970-01-01T00:00:00Z",
+    "epoch 0 formats as 1970-01-01T00:00:00Z",
+  )
+  expect_test(
+    epoch_ms_to_utc_date_iso(1798872000000L - 30L * 86400000L) == "2026-12-03T00:00:00Z",
+    "30-day Graph sync window cutoff formats as 2026-12-03T00:00:00Z",
+  )
+  expect_test(
+    graph_initial_delta_path(50, 1798872000000L).contains(
+      "$filter=receivedDateTime%20ge%202026-12-03T00:00:00Z&$orderby=receivedDateTime%20desc&$top=50",
+    ),
+    "30-day Graph initial delta path includes $filter and $orderby desc",
+  )
 }
 
 fn graph_msg1_json(is_read : Bool) -> json::JsonValue {
@@ -439,6 +453,7 @@ test "microsoft graph delta nextLink, cross-origin rejection, 410 full_reset, mo
   for entry in logs {
     if entry.starts_with("DELTA_PAGE1:") &&
     entry.contains("IdType=\"ImmutableId\"") &&
+    entry.contains("odata.maxpagesize=50") &&
     entry.contains("internetMessageHeaders") {
       saw_prefer_select = true
     }

@@ -19,6 +19,7 @@ pub struct GraphConfig {
   pub access_token : String
   pub base_url : String
   pub timeout_ms : Int
+  pub now_ms : Int64
   pub tls : TlsOptions
 }
 
@@ -31,6 +32,7 @@ pub fn GraphConfig::new(
   account_name~ : String = "",
   base_url~ : String = GRAPH_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
+  now_ms~ : Int64 = 0L,
 ) -> GraphConfig {
   GraphConfig::{
     account_id,
@@ -39,6 +41,7 @@ pub fn GraphConfig::new(
     access_token,
     base_url: strs::trim_suffix(base_url, "/"),
     timeout_ms,
+    now_ms,
     tls,
   }
 }
@@ -93,7 +96,7 @@ fn GraphProvider::graph_request_with_ct(
   let headers : Array[http_client::Header] = [
     http_client::Header::new("Authorization", "Bearer " + self.config.access_token),
     http_client::Header::new("Accept", "application/json"),
-    http_client::Header::new("Prefer", "IdType=\"ImmutableId\""),
+    http_client::Header::new("Prefer", "IdType=\"ImmutableId\", odata.maxpagesize=50"),
   ]
   if content_type != "" {
     headers.push(http_client::Header::new("Content-Type", content_type))
@@ -478,9 +481,40 @@ fn GraphProvider::graph_fetch_attachments(
 }
 
 let GRAPH_DELTA_SELECT : String = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,internetMessageHeaders"
+let GRAPH_SYNC_WINDOW_MS : Int64 = 30L * 86400000L
 
-fn graph_initial_delta_path(limit : Int) -> String {
-  "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
+///| Formats a positive Unix epoch millisecond timestamp as `"YYYY-MM-DDT00:00:00Z"` in UTC.
+pub fn epoch_ms_to_utc_date_iso(ms : Int64) -> String {
+  let z = ms / 86400000L + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let mut y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  if m <= 2L {
+    y = y + 1L
+  }
+  let pad2 = fn(n : Int64) -> String {
+    if n < 10L { "0" + n.to_string() } else { n.to_string() }
+  }
+  y.to_string() + "-" + pad2(m) + "-" + pad2(d) + "T00:00:00Z"
+}
+
+fn graph_initial_delta_path(limit : Int, now_ms : Int64) -> String {
+  if now_ms > GRAPH_SYNC_WINDOW_MS {
+    let cutoff = epoch_ms_to_utc_date_iso(now_ms - GRAPH_SYNC_WINDOW_MS)
+    "/me/mailFolders/inbox/messages/delta?$filter=receivedDateTime%20ge%20" +
+    cutoff +
+    "&$orderby=receivedDateTime%20desc&$top=" +
+    limit.to_string() +
+    "&$select=" +
+    GRAPH_DELTA_SELECT
+  } else {
+    "/me/mailFolders/inbox/messages/delta?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
+  }
 }
 
 ///| Syncs Microsoft Graph inbox messages via `/me/mailFolders/inbox/messages/delta`,
@@ -493,7 +527,7 @@ pub fn GraphProvider::sync_delta(
   max_results : Int,
 ) -> Result[SyncBatch, ProtoError] {
   let limit = if max_results > 0 { max_results } else { 50 }
-  let initial_path = graph_initial_delta_path(limit)
+  let initial_path = graph_initial_delta_path(limit, self.config.now_ms)
   let mut next_url = match cursor {
     Some(mail_core::SyncCursor::GraphDelta(link)) =>
     if link.trim() != "" {
@@ -667,20 +701,42 @@ pub fn GraphProvider::unspam_message(
   self.graph_move_message(remote_id, "inbox")
 }
 
-///| Fetches recent messages from Microsoft Graph's `junkemail` well-known folder.
-pub fn GraphProvider::fetch_spam_messages(
+///| Fetches recent messages from a Microsoft Graph well-known folder (`junkemail`, `sentitems`, `archive`, `drafts`).
+pub fn GraphProvider::fetch_folder_messages(
   self : GraphProvider,
+  well_known : String,
+  folder : mail_core::FolderKind,
   max_results : Int,
 ) -> Result[Array[mail_core::Message], ProtoError] {
-  let limit = if max_results > 0 { max_results } else { 25 }
-  let path = "/me/mailFolders/junkemail/messages?$top=" + limit.to_string() + "&$select=" + GRAPH_DELTA_SELECT
+  let limit = if max_results > 0 { max_results } else { 50 }
+  let path = if self.config.now_ms > GRAPH_SYNC_WINDOW_MS && folder != .Drafts {
+    let cutoff = epoch_ms_to_utc_date_iso(self.config.now_ms - GRAPH_SYNC_WINDOW_MS)
+    "/me/mailFolders/" +
+    well_known +
+    "/messages?$filter=receivedDateTime%20ge%20" +
+    cutoff +
+    "&$orderby=receivedDateTime%20desc&$top=" +
+    limit.to_string() +
+    "&$select=" +
+    GRAPH_DELTA_SELECT
+  } else {
+    "/me/mailFolders/" +
+    well_known +
+    "/messages?$top=" +
+    limit.to_string() +
+    "&$select=" +
+    GRAPH_DELTA_SELECT
+  }
   let resp = self.graph_request("GET", path, "")?
+  if resp.status == 404 {
+    return Ok([])
+  }
   if resp.status < 200 || resp.status >= 300 {
     return Err(ProtoError::Http(resp.status, resp.body.to_string()))
   }
   let doc = match json::parse(resp.body.to_string()) {
     Ok(v) => v
-    Err(e) => return Err(ProtoError::Parse("invalid graph junkemail JSON: " + e))
+    Err(e) => return Err(ProtoError::Parse("invalid graph folder JSON: " + e))
   }
   let messages : Array[mail_core::Message] = []
   match json::obj_get(doc, "value") {
@@ -688,8 +744,24 @@ pub fn GraphProvider::fetch_spam_messages(
     match json::as_arr(vv) {
       Some(items) => {
         for item in items {
-          let msg = graph_parse_message_json(self.config.account_id, item)?
-          messages.push(mail_core::Message::{ ..msg, folder: .Spam })
+          let mut msg = graph_parse_message_json(self.config.account_id, item)?
+          let has_att = match json::obj_get(item, "hasAttachments") {
+            Some(v) => json::as_bool(v).unwrap_or(false)
+            None => false
+          }
+          if has_att && msg.attachments.is_empty() {
+            match self.graph_fetch_attachments(msg.id) {
+              Ok((atts, ics)) => {
+                let final_ics = match msg.ical_raw {
+                  Some(_) => msg.ical_raw
+                  None => ics
+                }
+                msg = mail_core::Message::{ ..msg, attachments: atts, ical_raw: final_ics }
+              }
+              Err(_) => ()
+            }
+          }
+          messages.push(mail_core::Message::{ ..msg, folder })
         }
       }
       None => ()
@@ -697,6 +769,36 @@ pub fn GraphProvider::fetch_spam_messages(
     None => ()
   }
   Ok(messages)
+}
+
+///| Fetches recent messages from Microsoft Graph's `junkemail` well-known folder.
+pub fn GraphProvider::fetch_spam_messages(
+  self : GraphProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  self.fetch_folder_messages("junkemail", .Spam, if max_results > 0 { max_results } else { 25 })
+}
+
+///| Backfills recent 30-day secondary folders (`junkemail`, `sentitems`, `archive`, `drafts`) for an Outlook account.
+pub fn GraphProvider::fetch_secondary_folders(
+  self : GraphProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 50 }
+  let out : Array[mail_core::Message] = []
+  let targets : Array[(String, mail_core::FolderKind)] = [
+    ("junkemail", .Spam),
+    ("sentitems", .Sent),
+    ("archive", .Archive),
+    ("drafts", .Drafts),
+  ]
+  for pair in targets {
+    let msgs = self.fetch_folder_messages(pair.0, pair.1, limit)?
+    for m in msgs {
+      out.push(m)
+    }
+  }
+  Ok(out)
 }
 
 ///| Updates `isRead` on a Graph message via `PATCH /me/messages/{id}`.
