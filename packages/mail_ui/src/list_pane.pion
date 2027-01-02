@@ -682,8 +682,10 @@ fn thread_row(
     },
     fn(_v : view::View) { state.click_thread_row(tid, ui::mods_held()) },
     fn(body : view::View, rb : headless::Button) -> Unit {
-      let lower_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let acts_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let exact_hit = fn(w : Double, h : Double, _at : Double) -> Array[(Double, Double, Double, Double)] {
+        [(0.0, 0.0, w, h)]
+      }
       let is_wide = fn() -> Bool {
         let ww = ui::window_size_now().0
         ww == 0.0 || ww >= 960.0
@@ -694,16 +696,18 @@ fn thread_row(
           None => false
         }
       }
+      let hover_mix = lazy_hover_mix(body, fn() { pointer_hovered_in(body) || body.focus_shown() || rb.pressed() })
       let show_actions = fn() -> Bool {
         is_wide() && ((pointer_hovered_in(body) && !rb.pressed()) || acts_focused())
       }
       // If a quick-action button holds keyboard focus when the window shrinks < 960pt, return focus to `body`
-      // so focus never drops to `None` when `acts` becomes inert.
+      // while preserving its visibility so the focus ring never disappears or drops to `None`.
       body.reacts(
         is_wide,
         fn(wide : Bool) -> Unit {
           if !wide && acts_focused() {
-            let _ = body.ask_focus()
+            let was_visible = body.tree.focused_now().1
+            let _ = body.ask_focus(visible=was_visible)
           }
         },
         at_start=false,
@@ -714,21 +718,29 @@ fn thread_row(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Start)))
       .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
-      .gap(view::Live::Is(0.0))
+      .gap(view::Live::Is(10.0))
       .radius(view::Live::Is(comma_tokens::radius_md))
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .edge(view::Live::By(fn() {
         if is_checked() { (1.0, comma_ui::colors().border_brand) } else { (0.0, 0L) }
       }))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if is_checked() {
+          if comma_ui::is_dark() { 0x1A2644FFL } else { 0xEEF4FFFFL }
+        } else if is_selected() {
+          if comma_ui::is_dark() { c.bg_quaternary } else { 0xEFEFF1FFL }
+        } else {
+          let hover_bg = if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary }
+          comma_ui::alpha(hover_bg, hover_mix())
+        }
+      }))
 
-      // Left 28x28 circular sender avatar top-aligned to first line of text; right padding carries the 10pt
-      // avatar-to-text gap and its own `on_press` isolates it from `dot_btn`'s 36pt touch-reach expansion.
-      let av_wrap = body.box(fn(av_wrap : view::View) -> Unit {
+      // Left 28x28 circular sender avatar top-aligned to first line of text
+      let _ = body.box(fn(av_wrap : view::View) -> Unit {
         let _ = av_wrap
         .shrink(view::Live::Is(0.0))
-        .padding(view::Live::Is((0.0, 2.0, 10.0, 0.0)))
-        .on_press(fn() { state.click_thread_row(tid, ui::mods_held()) })
-        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+        .padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
         let _ = comma_ui::avatar_node(
           av_wrap,
           fn() { thread_avatar_name(item()) },
@@ -746,12 +758,12 @@ fn thread_row(
         )
       })
       // Right 3-line content column
-      let content_col = body.box(fn(col : view::View) -> Unit {
+      let _ = body.box(fn(col : view::View) -> Unit {
         let _ = col
         .grow(view::Live::Is(1.0))
         .shrink(view::Live::Is(1.0))
         .min_width(view::Live::Is(Some(0.0)))
-        .gap(view::Live::Is(0.0))
+        .gap(view::Live::Is(1.0))
 
         // Line 1: [clickable unread dot] + Sender(s) + [count pill] + fixed-width right slot (timestamp / quick actions)
         let _ = col.box(fn(l1 : view::View) -> Unit {
@@ -777,6 +789,7 @@ fn thread_row(
                   .shrink(view::Live::Is(0.0))
                   .center()
                   .radius(view::Live::Is(6.0))
+                  .takes(exact_hit)
                   .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
                   let _ = btn.box(fn(d : view::View) -> Unit {
                     let _ = d
@@ -907,7 +920,7 @@ fn thread_row(
                 fn(b : view::View, btn : headless::Button) -> Unit {
                   let is_hot = fn() -> Bool { pointer_hovered(b) || b.focus_shown() }
                   let hot_mix = lazy_hover_mix(b, fn() { is_hot() || btn.pressed() })
-                  let _ = b.ground(view::Live::By(fn() {
+                  let _ = b.takes(exact_hit).ground(view::Live::By(fn() {
                     comma_ui::alpha(comma_ui::colors().bg_quaternary, hot_mix())
                   }))
                   let _ = iv_icon_node(
@@ -932,7 +945,7 @@ fn thread_row(
                 fn(b : view::View, btn : headless::Button) -> Unit {
                   let is_hot = fn() -> Bool { pointer_hovered(b) || b.focus_shown() }
                   let hot_mix = lazy_hover_mix(b, fn() { is_hot() || btn.pressed() })
-                  let _ = b.ground(view::Live::By(fn() {
+                  let _ = b.takes(exact_hit).ground(view::Live::By(fn() {
                     comma_ui::alpha(comma_ui::colors().bg_quaternary, hot_mix())
                   }))
                   let _ = iv_icon_node(
@@ -956,7 +969,7 @@ fn thread_row(
                 fn(b : view::View, btn : headless::Button) -> Unit {
                   let is_hot = fn() -> Bool { pointer_hovered(b) || b.focus_shown() }
                   let hot_mix = lazy_hover_mix(b, fn() { is_hot() || btn.pressed() })
-                  let _ = b.ground(view::Live::By(fn() {
+                  let _ = b.takes(exact_hit).ground(view::Live::By(fn() {
                     comma_ui::alpha(comma_ui::colors().bg_quaternary, hot_mix())
                   }))
                   let _ = iv_icon_node(
@@ -974,15 +987,11 @@ fn thread_row(
           })
         })
 
-        // Lines 2 & 3: top padding abuts Line 1 with zero gap and lightweight `on_press` prevents Line 1's
-        // 36pt small-button touch-reach from bleeding down into the subject line (no duplicate Tab stop).
-        let lower = col.box(fn(lower : view::View) -> Unit {
+        // Lines 2 & 3
+        let _ = col.box(fn(lower : view::View) -> Unit {
           let _ = lower
           .fills_across(view::Live::Is(true))
-          .padding(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
           .gap(view::Live::Is(2.0))
-          .on_press(fn() { state.click_thread_row(tid, ui::mods_held()) })
-          .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
 
           // Line 2: Subject + right-aligned star & attachment/invite icons
           let _ = lower.box(fn(l2 : view::View) -> Unit {
@@ -1132,31 +1141,7 @@ fn thread_row(
             })
           })
         })
-        lower_ref.v = Some(lower)
       })
-      let _ = content_col
-      // Attach `lazy_hover_mix` after `av_wrap` and `lower` exist so `body.reacts` subscribes to all three
-      // press signals immediately on mount (giving `Pointing::Finger` instant press feedback anywhere on the row).
-      let row_pressed = fn() -> Bool {
-        rb.pressed() ||
-        av_wrap.pressed() ||
-        (match lower_ref.v {
-          Some(v) => v.pressed()
-          None => false
-        })
-      }
-      let hover_mix = lazy_hover_mix(body, fn() { pointer_hovered_in(body) || body.focus_shown() || row_pressed() })
-      let _ = body.ground(view::Live::By(fn() {
-        let c = comma_ui::colors()
-        if is_checked() {
-          if comma_ui::is_dark() { 0x1A2644FFL } else { 0xEEF4FFFFL }
-        } else if is_selected() {
-          if comma_ui::is_dark() { c.bg_quaternary } else { 0xEFEFF1FFL }
-        } else {
-          let hover_bg = if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary }
-          comma_ui::alpha(hover_bg, hover_mix())
-        }
-      }))
       comma_ui::ring_node(body, ink=comma_ui::focus_ink_gray())
     },
   )

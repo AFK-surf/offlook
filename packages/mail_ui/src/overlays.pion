@@ -380,7 +380,7 @@ fn mount_compose_dialog(root : view::View, layer : comma_ui::Layer, state : Mail
           state.compose_from_menu_open.set(false)
           return true
         }
-        if k.code == ui::key_code_enter && k.mods == platform_cmd_mod() {
+        if k.code == ui::key_code_enter && k.mods == platform_cmd_mod() && !state.compose_from_menu_open.untracked() {
           submit_compose(state)
           return true
         }

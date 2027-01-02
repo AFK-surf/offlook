@@ -3457,23 +3457,34 @@ test "Hover audit: menu full-width pixel sweep never hijacks tree.pointed (setti
   assert(state.compose_to_field.text() == "alex@example.com")
   assert(state.compose_body_field.text() == "Draft body kept safe")
 
-  // Re-open via real trigger click, then click top-right Close dialog -> must ONLY close menu
+  // Re-open via real trigger click, then click top-right Close dialog button (strictly inside Role::Dialog,
+  // sized < 48x48 so we never match the 1280x800 outer scrim) -> must ONLY close menu
   t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
   t.advance(250.0)
   step_frames(t)
   assert(state.compose_from_menu_open.untracked())
-  let close_d = must_drawn(t, "Close dialog", role=view::Role::Button)
+  let dlg_d = must_drawn(t, "新邮件", role=view::Role::Dialog)
+  let close_d = must_drawn_in(t, tree, dlg_d.id, "Close dialog", role=view::Role::Button)
+  assert(close_d.w < 48.0 && close_d.h < 48.0)
   t.tap(close_d.x + close_d.w * 0.5, close_d.y + close_d.h * 0.5)
   t.advance(250.0)
   step_frames(t)
   assert(state.compose_dialog.open.untracked())
   assert(!state.compose_from_menu_open.untracked())
 
-  // Re-open via real trigger click, then click outer scrim (20, 20) -> must ONLY close menu
+  // Re-open via real trigger click, then press Cmd/Ctrl+Enter -> must NOT send while From menu is open
   t.tap(from_trigger.x + from_trigger.w * 0.5, from_trigger.y + from_trigger.h * 0.5)
   t.advance(250.0)
   step_frames(t)
   assert(state.compose_from_menu_open.untracked())
+  t.key(ui::key_code_enter, mods=platform_cmd_mod())
+  t.advance(250.0)
+  step_frames(t)
+  assert(queue_sends.v == 0)
+  assert(state.compose_dialog.open.untracked())
+  assert(state.compose_from_menu_open.untracked())
+
+  // Click outer scrim (20, 20) -> must ONLY close menu
   t.tap(20.0, 20.0)
   t.advance(250.0)
   step_frames(t)
@@ -3499,7 +3510,18 @@ test "Hover audit: menu full-width pixel sweep never hijacks tree.pointed (setti
 test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0/idle==0, reach guard, focus & click guards" {
   let prev_ptr = comma_ui::pointer_cursors()
   comma_ui::set_pointer_cursors(true)
-  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let trash_cmds = signals::ref_new(0)
+  let select_cmds = signals::ref_new(0)
+  let state = MailUiState::demo(
+    theme_mode=ThemeMode::Light,
+    observer=fn(cmd) {
+      match cmd {
+        .TrashThreads(_) => trash_cmds.v = trash_cmds.v + 1
+        .SelectThread(_) => select_cmds.v = select_cmds.v + 1
+        _ => ()
+      }
+    },
+  )
   let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
@@ -3610,40 +3632,64 @@ test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0
     }
   }
 
-  // P1-2: Subject top-edge anti-accidental-delete guard!
-  // Hover row1 so Line 1 buttons (dot, Star, Archive, Trash) are active, then click Line 2 subject top edge
-  // (`y = subj.y + 1.0` and `subj.y + 4.0`) directly beneath Trash, Archive, Star, and dot_btn.
+  // P1-2: Perimeter anti-accidental-hit guard (exact hit rects on dot, Star, Archive, Trash)!
+  // Hover row1 so Line 1 buttons are active, then click:
+  //   - Line 2 subject top edge (`y = subj.y + 1.0`, `+ 4.0`) beneath Trash, Archive, Star, and dot_btn
+  //   - Right padding beside Trash (`trash_d.x + trash_d.w + 1.0` & `+ 5.0`, `subj.y + 5.0`)
+  //   - Top padding above Trash (`trash_d.x + trash_d.w * 0.5`, `row1_d.y + 2.0`)
+  //   - First sender character right of unread dot (`dot_d.x + dot_d.w + 7.0`, `dot_d.y + dot_d.h * 0.5`)
   // Must ONLY select `th1` — NEVER trash, archive, star, or mark read!
   let subj_d = must_drawn(t, th1.subject)
   let orig_count = state.visible_threads_untracked().length()
   let orig_starred = th1.starred
-  let danger_xs = [
-    trash_d.x + trash_d.w * 0.5,
-    arch_d.x + arch_d.w * 0.5,
-    star_d.x + star_d.w * 0.5,
-    dot_d.x + dot_d.w * 0.5,
+  let danger_pts : Array[(Double, Double)] = [
+    (trash_d.x + trash_d.w * 0.5, subj_d.y + 1.0),
+    (arch_d.x + arch_d.w * 0.5, subj_d.y + 1.0),
+    (star_d.x + star_d.w * 0.5, subj_d.y + 1.0),
+    (dot_d.x + dot_d.w * 0.5, subj_d.y + 1.0),
+    (trash_d.x + trash_d.w * 0.5, subj_d.y + 4.0),
+    (arch_d.x + arch_d.w * 0.5, subj_d.y + 4.0),
+    (star_d.x + star_d.w * 0.5, subj_d.y + 4.0),
+    (dot_d.x + dot_d.w * 0.5, subj_d.y + 4.0),
+    (trash_d.x + trash_d.w + 1.0, subj_d.y + 5.0),
+    (trash_d.x + trash_d.w + 5.0, subj_d.y + 5.0),
+    (trash_d.x + trash_d.w * 0.5, row1_d.y + 2.0),
+    (dot_d.x + dot_d.w + 7.0, dot_d.y + dot_d.h * 0.5),
   ]
-  for dy in [1.0, 4.0] {
-    for dx in danger_xs {
-      state.select_thread(th0.thread_id)
-      // Keep th1 unread before each probe so `dot_btn` stays mounted and active on Line 1.
-      if !state.is_thread_unread(state.visible_threads_untracked()[1]) {
-        state.toggle_read_thread(th1.thread_id, false)
-      }
-      step_frames(t)
-      assert(state.is_thread_unread(state.visible_threads_untracked()[1]))
-      t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
-      step_frames(t)
-      t.tap(dx, subj_d.y + dy)
-      step_frames(t)
-      // Clicking subject top edge MUST select `th1` (never hit dot_btn which toggles read WITHOUT selecting,
-      // and never hit Trash/Archive/Star).
-      assert(state.visible_threads_untracked().length() == orig_count)
-      assert(state.visible_threads_untracked()[1].thread_id == th1.thread_id)
-      assert(state.visible_threads_untracked()[1].starred == orig_starred)
-      assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
+  for dp in danger_pts {
+    let (dx, dy) = dp
+    state.select_thread(th0.thread_id)
+    // Keep th1 unread before each probe so `dot_btn` stays mounted and active on Line 1.
+    if !state.is_thread_unread(state.visible_threads_untracked()[1]) {
+      state.toggle_read_thread(th1.thread_id, false)
     }
+    step_frames(t)
+    assert(state.is_thread_unread(state.visible_threads_untracked()[1]))
+    t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+    step_frames(t)
+    t.tap(dx, dy)
+    step_frames(t)
+    assert(state.visible_threads_untracked().length() == orig_count)
+    assert(state.visible_threads_untracked()[1].thread_id == th1.thread_id)
+    assert(state.visible_threads_untracked()[1].starred == orig_starred)
+    assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
   }
+
+  // Multi-select perimeter guard: with th0+th1 checked, clicking right-below Trash emits SelectThread, ZERO TrashThreads
+  state.click_thread_row(th0.thread_id, 0)
+  state.click_thread_row(th1.thread_id, ui::mod_shift_key)
+  step_frames(t)
+  assert(state.selected_thread_ids.untracked().length() >= 2)
+  let trash_before = trash_cmds.v
+  let select_before = select_cmds.v
+  t.move_to(row1_d.x + 80.0, row1_d.y + 18.0)
+  step_frames(t)
+  t.tap(trash_d.x + trash_d.w + 5.0, subj_d.y + 5.0)
+  step_frames(t)
+  assert(trash_cmds.v == trash_before)
+  assert(select_cmds.v > select_before)
+  assert(state.visible_threads_untracked().length() == orig_count)
+  assert(state.effective_selected_tid_untracked() == Some(th1.thread_id))
 
   // Hover exit must also have laid == 0 and settle to idle == 0
   t.move_to(5.0, 5.0)
@@ -3714,8 +3760,8 @@ test "Hover audit: thread_row full-area sweep, 2px gap zero-oscillation, laid==0
   }
   t.resize(800.0, 600.0)
   step_frames(t)
-  if tree.focused_now().0 != Some(row1_d.id) {
-    panic("expected focus to return to thread row body when shrinking < 960pt, got None or wrong node")
+  if tree.focused_now() != (Some(row1_d.id), true) {
+    panic("expected visible keyboard focus to return to thread row body when shrinking < 960pt")
   }
 
   // Hidden quick-action click guard in narrow window (< 960pt):
