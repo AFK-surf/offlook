@@ -18,6 +18,11 @@ pub fn MailAppView(
   state : MailUiState,
   body_slot? : MessageBodySlot,
 ) -> Unit {
+  // Align headless `Tester::tree` with `ui::run`: structural & leave transitions animate ONLY for explicit
+  // user causes (`mail_cause` -> `view::transition`), while initial layout, window resizes, and background snapshots settle in 0ms.
+  reset_mail_cause()
+  let _ = root.transitions_only()
+
   // Synchronize Offlook `ThemeMode` with `comma_ui::set_dark` and provide `invar-ui` dynamic icon motion context
   root.reacts(
     fn() { state.theme_mode.get() },
@@ -73,6 +78,7 @@ pub fn MailAppView(
 
   let shell = root
   .fill()
+  .clips(view::Live::Is(true))
   .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
   .row(view::Live::Is(true))
 
@@ -116,16 +122,25 @@ pub fn MailAppView(
       } else if boot_mode == 1 {
         onboarding_view(slot, state, layer=layer)
       } else {
-        // Left Comma sidebar inline on wide windows (>= 960pt) unless collapsed; floating drawer on narrow windows
-        slot.pick(
-          fn() { !is_narrow_window() && !state.sidebar_collapsed.get() },
-          fn(side_slot : view::View, show_inline : Bool) -> Unit {
-            if show_inline {
-              sidebar_pane(side_slot, layer, state)
-            }
-          },
+        let sidebar_open = fn() -> Bool {
+          let ww = ui::window_size_now().0
+          ww >= 960.0 && !state.sidebar_collapsed.get()
+        }
+        let sidebar_room_w = fn() -> Double {
+          let ww = ui::window_size_now().0
+          if ww > 0.0 && ww < 1080.0 { 188.0 } else { 224.0 }
+        }
+
+        // Reserve sidebar room in 1 layout step on Frame 0 (zero per-frame WebView2 reflows: `laid == 0` during slide)
+        slot.show(
+          sidebar_open,
           at_once=true,
-          contents=true,
+          fn(room : view::View) -> Unit {
+            let _ = room
+            .shrink(view::Live::Is(0.0))
+            .points(view::Live::Is(false))
+            .width(view::Live::By(fn() { Some(sidebar_room_w()) }))
+          },
         )
 
         // Right 16pt rounded elevated workbench (`list_pane` | 0.5pt hairline | `read_pane`)
@@ -161,31 +176,75 @@ pub fn MailAppView(
           })
         })
 
-        // Narrow-window floating sidebar drawer overlay (scrim tap or Esc closes cleanly)
-        slot.pick(
-          fn() { is_narrow_window() && state.sidebar_drawer_open.get() },
-          fn(drawer_slot : view::View, open : Bool) -> Unit {
-            if open {
+        // Left Comma sidebar surface sliding on the compositor (`laid == 0` mid-slide, `idle == 0` at rest)
+        let _ = slot.box(fn(holder : view::View) -> Unit {
+          let _ = holder.over(view::Live::Is(true))
+          holder.show(
+            sidebar_open,
+            leave=150.0,
+            fn(side_holder : view::View) -> Unit {
+              let _ = side_holder
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+              .width(view::Live::By(fn() { Some(sidebar_room_w()) }))
+              .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+              .points(view::Live::By(sidebar_open))
+              let _ = slide_fade_motion(
+                side_holder,
+                sidebar_open,
+                dx=-224.0,
+                ms_in=180.0,
+                ms_out=140.0,
+                fade=false,
+              )
+              sidebar_pane(side_holder, layer, state)
+            },
+          )
+        })
+
+        // Narrow-window floating sidebar drawer overlay (smooth slide + scrim fade, `laid == 0`, `idle == 0` at rest)
+        let drawer_open = fn() -> Bool { is_narrow_window() && state.sidebar_drawer_open.get() }
+        let _ = slot.box(fn(drawer_holder : view::View) -> Unit {
+          let _ = drawer_holder.over(view::Live::Is(true))
+          drawer_holder.show(
+            drawer_open,
+            leave=140.0,
+            fn(drawer_slot : view::View) -> Unit {
+              let _ = drawer_slot
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+              .points(view::Live::By(drawer_open))
               let _ = drawer_slot.box(fn(backdrop : view::View) -> Unit {
                 let _ = backdrop
-                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+                .fill()
                 .row(view::Live::Is(true))
-                .ground(view::Live::By(fn() {
-                  if comma_ui::is_dark() {
+
+                let mut scrim_k : () -> Double = fn() { 1.0 }
+                let _ = backdrop.box(fn(drawer : view::View) -> Unit {
+                  let _ = drawer
+                  .fills_across(view::Live::Is(true))
+                  .width(view::Live::Is(Some(224.0)))
+                  .shrink(view::Live::Is(0.0))
+                  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+                  .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+                  scrim_k = slide_fade_motion(
+                    drawer,
+                    drawer_open,
+                    dx=-224.0,
+                    ms_in=180.0,
+                    ms_out=130.0,
+                    fade=false,
+                    ease_in=comma_tokens::ease_drawer,
+                  )
+                  sidebar_pane(drawer, layer, state, in_drawer=true)
+                })
+
+                let _ = backdrop.ground(view::Live::By(fn() {
+                  let base = if comma_ui::is_dark() {
                     comma_tokens::palette_alpha_black30
                   } else {
                     comma_tokens::palette_alpha_black10
                   }
+                  comma_ui::alpha(base, scrim_k())
                 }))
-
-                let _ = backdrop.box(fn(drawer : view::View) -> Unit {
-                  let _ = drawer
-                  .fills_across(view::Live::Is(true))
-                  .shrink(view::Live::Is(0.0))
-                  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
-                  .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-                  sidebar_pane(drawer, layer, state, in_drawer=true)
-                })
 
                 let _ = backdrop.box(fn(scrim : view::View) -> Unit {
                   let _ = scrim
@@ -193,14 +252,14 @@ pub fn MailAppView(
                   .shrink(view::Live::Is(1.0))
                   .fills_across(view::Live::Is(true))
                   .says(view::Live::Is(Some(view::said(view::Role::Button, label="关闭导航栏"))))
-                  .on_press(fn() { state.sidebar_drawer_open.set(false) })
+                  .on_press(fn() {
+                    mail_cause(fn() { state.sidebar_drawer_open.set(false) })
+                  })
                 })
               })
-            }
-          },
-          at_once=true,
-          contents=true,
-        )
+            },
+          )
+        })
       }
     },
     at_once=true,
@@ -346,7 +405,7 @@ pub fn MailAppView(
       return true
     }
     if is_narrow_window() && state.sidebar_drawer_open.untracked() {
-      state.sidebar_drawer_open.set(false)
+      mail_cause(fn() { state.sidebar_drawer_open.set(false) })
       return true
     }
     if !can_run_main_shortcut(state) { return false }

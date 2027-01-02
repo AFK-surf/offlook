@@ -2121,14 +2121,27 @@ test "P2-2: Narrow windows (800x600 and 640x600) collapse sidebar into drawer wi
     step_frames(t)
     assert_comma_clean(t, "narrow-\{w}x\{h}")
 
-    // Sidebar is collapsed by default; tapping drawer toggle opens it with ZERO squeeze faults, Esc closes it
+    // Sidebar is collapsed by default; tapping drawer toggle slides it in smoothly with ZERO squeeze faults, pointer taps hit drawer items, and Esc closes it
     assert_not_contains_text(t, "写邮件")
     t.tap_by_name("展开导航栏")
+    t.frame()
+    t.advance(250.0)
     step_frames(t)
     assert_contains_text(t, "写邮件")
     assert_contains_text(t, "草稿")
     assert_comma_clean(t, "narrow-drawer-open-\{w}x\{h}")
+    t.tap_text("草稿")
+    t.frame()
+    t.advance(250.0)
+    step_frames(t)
+    assert(state.effective_folder_untracked() == .Drafts)
+    t.tap_by_name("展开导航栏")
+    t.frame()
+    t.advance(250.0)
+    step_frames(t)
     t.key(ui::key_escape)
+    t.frame()
+    t.advance(300.0)
     step_frames(t)
     assert_not_contains_text(t, "写邮件")
     t.dispose()
@@ -2726,6 +2739,8 @@ test "UX Phase 2: default-hidden reply bar, monotonic nav_seq race fence, Spam f
   assert_contains_text(t, "展开写信")
   state.reply_field.set("先暂存不发")
   t.key(ui::key_escape)
+  t.frame()
+  t.advance(350.0)
   step_frames(t)
   assert(state.reply_open_for.untracked() is None)
   assert_not_contains_text(t, "展开写信")
@@ -2946,8 +2961,20 @@ test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_to
   assert_contains_text(t, "写邮件")
   assert_comma_clean(t, "spacious-topbar-initial-light")
 
-  // 1. Click "收起侧边栏" in sidebar header -> collapses inline sidebar and exposes "展开侧边栏" in list_pane
+  // 1. Click "收起侧边栏" in sidebar header -> smoothly collapses inline sidebar (`along_row=true`) and exposes "展开侧边栏"
   t.tap_by_name("收起侧边栏")
+  t.frame()
+  if !t.wanted_after().is_finite() {
+    panic("expected desktop sidebar collapse to schedule smooth 240Hz along_row transition frames")
+  }
+  t.advance(80.0)
+  t.frame()
+  let mid_collapse = t.frame_perf()
+  let mid_collapse_laid = if mid_collapse.tree_laid > mid_collapse.laid { mid_collapse.tree_laid } else { mid_collapse.laid }
+  if mid_collapse_laid != 0 {
+    panic("expected mid-collapse sidebar transition frame to run with laid == 0, got \{mid_collapse_laid}")
+  }
+  t.advance(350.0)
   step_frames(t)
   assert(state.sidebar_collapsed.untracked())
   assert_not_contains_text(t, "写邮件")
@@ -2955,8 +2982,20 @@ test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_to
   assert_comma_clean(t, "desktop-sidebar-collapsed-light")
   assert_idle_and_laid_zero(t, "desktop-sidebar-collapsed-idle")
 
-  // 2. Click "展开侧边栏" -> restores inline sidebar cleanly
+  // 2. Click "展开侧边栏" -> smoothly restores inline sidebar cleanly
   t.tap_by_name("展开侧边栏")
+  t.frame()
+  if !t.wanted_after().is_finite() {
+    panic("expected desktop sidebar expand to schedule smooth 240Hz along_row transition frames")
+  }
+  t.advance(80.0)
+  t.frame()
+  let mid_expand = t.frame_perf()
+  let mid_expand_laid = if mid_expand.tree_laid > mid_expand.laid { mid_expand.tree_laid } else { mid_expand.laid }
+  if mid_expand_laid != 0 {
+    panic("expected mid-expand sidebar transition frame to run with laid == 0, got \{mid_expand_laid}")
+  }
+  t.advance(350.0)
   step_frames(t)
   assert(!state.sidebar_collapsed.untracked())
   assert_contains_text(t, "写邮件")
@@ -2966,14 +3005,38 @@ test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_to
   state.focus_search()
   step_frames(t)
   t.key(ui::key_of_char('b'), mods=ui::mod_cmd)
+  t.frame()
+  t.advance(350.0)
   step_frames(t)
   assert(state.sidebar_collapsed.untracked())
   assert_not_contains_text(t, "写邮件")
   t.key(ui::key_of_char('\\'), mods=ui::mod_cmd)
+  t.frame()
+  t.advance(350.0)
   step_frames(t)
   assert(!state.sidebar_collapsed.untracked())
   assert_contains_text(t, "写邮件")
   state.clear_search()
+  step_frames(t)
+
+  // Hovering a read email row never mounts a hollow "标为未读" circle or shifts the sender name sideways
+  assert(state.visible_threads_untracked()[0].unread_count == 0)
+  let sender_pos_of = fn(name : String) -> (Double, Double) {
+    for d in t.drawn() {
+      if d.words == name {
+        return (d.x, d.y)
+      }
+    }
+    (-1.0, -1.0)
+  }
+  let first_sender = state.visible_threads_untracked()[0].participants[0].display()
+  let (x_before, y_before) = sender_pos_of(first_sender)
+  assert(x_before > 0.0 && y_before > 0.0)
+  t.move_to(x_before + 12.0, y_before + 4.0)
+  step_frames(t)
+  assert(!t.a11y_dump().contains("标为未读"))
+  assert((sender_pos_of(first_sender).0 - x_before).abs() < 0.01)
+  t.move_to(0.0, 0.0)
   step_frames(t)
 
   // 4. Spacious `read_top_bar` `更多操作` (`⋯`) menu exposes `标为未读` (U) and `标为垃圾邮件` (!) cleanly
@@ -2990,9 +3053,37 @@ test "Desktop sidebar collapse/expand (button + ⌘B/⌘\\) and spacious read_to
   step_frames(t)
   assert(!state.more_actions_menu_open.untracked())
 
+  // 5. Quick-reply bar open (`R`) and close (`Esc`) animate smoothly (`laid == 0` mid-slide, `idle == 0` settled)
+  t.key(ui::key_of_char('r'))
+  t.frame()
+  if !t.wanted_after().is_finite() {
+    panic("expected quick-reply open to schedule smooth vertical transition frames")
+  }
+  t.advance(350.0)
+  step_frames(t)
+  assert_contains_text(t, "展开写信")
+  t.key(ui::key_escape, mods=0)
+  t.frame()
+  if !t.wanted_after().is_finite() {
+    panic("expected quick-reply close to schedule smooth vertical exit frames")
+  }
+  t.advance(80.0)
+  t.frame()
+  let mid_reply = t.frame_perf()
+  let mid_reply_laid = if mid_reply.tree_laid > mid_reply.laid { mid_reply.tree_laid } else { mid_reply.laid }
+  if mid_reply_laid != 0 {
+    panic("expected mid-close quick-reply frame to run with laid == 0, got \{mid_reply_laid}")
+  }
+  t.advance(350.0)
+  step_frames(t)
+  assert_not_contains_text(t, "展开写信")
+  assert_idle_and_laid_zero(t, "quick-reply-closed-idle")
+
   // Dark mode contrast & steady-state audit with collapsed sidebar too
   state.theme_mode.set(ThemeMode::Dark)
   state.toggle_sidebar()
+  t.frame()
+  t.advance(350.0)
   step_frames(t)
   assert_idle_and_laid_zero(t, "desktop-sidebar-collapsed-dark-idle")
   assert_comma_clean(t, "desktop-sidebar-collapsed-dark")

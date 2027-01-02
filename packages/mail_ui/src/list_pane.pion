@@ -110,40 +110,39 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
         }
       }))
 
-      search_wrap.pick(
+      search_wrap.show(
         sidebar_hidden,
-        fn(slot : view::View, show_expand : Bool) -> Unit {
-          if show_expand {
-            let expand_label = fn() -> String {
-              if is_narrow_window() {
-                if state.sidebar_drawer_open.get() { "收起导航栏" } else { "展开导航栏" }
-              } else {
-                "展开侧边栏"
-              }
-            }
-            let expand_btn = iv_button_node(
-              slot,
-              expand_label,
-              fn() { state.toggle_sidebar() },
-              invar_icons::panel_open(),
-              hierarchy=comma_ui::Hierarchy::TertiaryGray,
-              size=comma_ui::Size::Xs,
-              icon_only=true,
-              height=34.0,
-              icon_side=16.0,
-              corner=comma_tokens::radius_md,
-            )
-            comma_ui::tooltip_node(
-              layer,
-              expand_btn,
-              expand_label,
-              side=view::Side::Bottom,
-              shortcut_by=fn() { if is_mac_platform() { ["⌘", "B"] } else { ["Ctrl", "B"] } },
-            )
-          }
-        },
         at_once=true,
-        contents=true,
+        fn(slot : view::View) -> Unit {
+          let _ = slot.shrink(view::Live::Is(0.0))
+          let _ = slide_fade_motion(slot, sidebar_hidden, dx=-8.0, ms_in=150.0, ms_out=100.0, fade=false)
+          let expand_label = fn() -> String {
+            if is_narrow_window() {
+              if state.sidebar_drawer_open.get() { "收起导航栏" } else { "展开导航栏" }
+            } else {
+              "展开侧边栏"
+            }
+          }
+          let expand_btn = iv_button_node(
+            slot,
+            expand_label,
+            fn() { state.toggle_sidebar() },
+            invar_icons::panel_open(),
+            hierarchy=comma_ui::Hierarchy::TertiaryGray,
+            size=comma_ui::Size::Xs,
+            icon_only=true,
+            height=34.0,
+            icon_side=16.0,
+            corner=comma_tokens::radius_md,
+          )
+          comma_ui::tooltip_node(
+            layer,
+            expand_btn,
+            expand_label,
+            side=view::Side::Bottom,
+            shortcut_by=fn() { if is_mac_platform() { ["⌘", "B"] } else { ["Ctrl", "B"] } },
+          )
+        },
       )
 
       let _ = search_wrap.box(fn(inp_host : view::View) -> Unit {
@@ -305,78 +304,87 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
     agent_banner(panel, state)
 
     // Multi-selection batch action bar (shown when 2+ threads are selected via Ctrl/⌘-click or Shift-click)
-    panel.pick(
-      fn() { state.selected_thread_ids.get().length() > 1 },
-      fn(batch_slot : view::View, show_batch : Bool) -> Unit {
-        if show_batch {
-          let _ = batch_slot.box(fn(wrap : view::View) -> Unit {
-            let _ = wrap
-            .fills_across(view::Live::Is(true))
-            .shrink(view::Live::Is(0.0))
-            .padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
-
-            let _ = wrap.box(fn(bar : view::View) -> Unit {
-              let _ = bar
-              .fills_across(view::Live::Is(true))
-              .row(view::Live::Is(true))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .padding(view::Live::Is((10.0, 4.0, 6.0, 4.0)))
-              .gap(view::Live::Is(4.0))
-              .radius(view::Live::Is(comma_tokens::radius_md))
-              .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-              .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-
-              let _ = bar.box(fn(lbl : view::View) -> Unit {
-                let _ = lbl
-                .grow(view::Live::Is(1.0))
-                .shrink(view::Live::Is(1.0))
-                .min_width(view::Live::Is(Some(0.0)))
-                .words(
-                  view::Live::By(fn() { "已选 \{state.selected_thread_ids.get().length()} 封" }),
-                  look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_semibold, max_lines=1),
-                )
-                .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
-              })
-
-              let _ = comma_ui::button_node(
-                bar,
-                fn() { "已读" },
-                fn() { state.batch_set_read(true) },
-                hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                size=comma_ui::Size::Xs,
-                height=24.0,
-                words=comma_tokens::type_micro,
-              )
-              let _ = comma_ui::button_node(
-                bar,
-                fn() { "归档" },
-                fn() { state.archive_selected() },
-                hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                size=comma_ui::Size::Xs,
-                height=24.0,
-                words=comma_tokens::type_micro,
-              )
-              let _ = comma_ui::button_node(
-                bar,
-                fn() { "删除" },
-                fn() { state.trash_selected() },
-                hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                size=comma_ui::Size::Xs,
-                height=24.0,
-                words=comma_tokens::type_micro,
-              )
-              let _ = comma_ui::close_button_node(
-                bar,
-                fn() { "取消多选" },
-                fn() { state.clear_multi_selection() },
-                size=comma_ui::CloseSize::CloseSm,
-              )
-            })
-          })
+    let last_multi_count = signals::ref_new(2)
+    panel.show(
+      fn() {
+        let n = state.selected_thread_ids.get().length()
+        if n > 1 {
+          last_multi_count.v = n
+          true
+        } else {
+          false
         }
       },
-      at_once=true,
-      contents=true,
+      fn(batch_slot : view::View) -> Unit {
+        let _ = batch_slot.box(fn(wrap : view::View) -> Unit {
+          let _ = wrap
+          .fills_across(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
+
+          let _ = wrap.box(fn(bar : view::View) -> Unit {
+            let _ = bar
+            .fills_across(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((10.0, 4.0, 6.0, 4.0)))
+            .gap(view::Live::Is(4.0))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+            let _ = bar.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .grow(view::Live::Is(1.0))
+              .shrink(view::Live::Is(1.0))
+              .min_width(view::Live::Is(Some(0.0)))
+              .words(
+                view::Live::By(fn() {
+                  let n = state.selected_thread_ids.get().length()
+                  let shown_n = if n > 1 { n } else { last_multi_count.v }
+                  "已选 \{shown_n} 封"
+                }),
+                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_semibold, max_lines=1),
+              )
+              .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+            })
+
+            let _ = comma_ui::button_node(
+              bar,
+              fn() { "已读" },
+              fn() { state.batch_set_read(true) },
+              hierarchy=comma_ui::Hierarchy::TertiaryGray,
+              size=comma_ui::Size::Xs,
+              height=24.0,
+              words=comma_tokens::type_micro,
+            )
+            let _ = comma_ui::button_node(
+              bar,
+              fn() { "归档" },
+              fn() { state.archive_selected() },
+              hierarchy=comma_ui::Hierarchy::TertiaryGray,
+              size=comma_ui::Size::Xs,
+              height=24.0,
+              words=comma_tokens::type_micro,
+            )
+            let _ = comma_ui::button_node(
+              bar,
+              fn() { "删除" },
+              fn() { state.trash_selected() },
+              hierarchy=comma_ui::Hierarchy::TertiaryGray,
+              size=comma_ui::Size::Xs,
+              height=24.0,
+              words=comma_tokens::type_micro,
+            )
+            let _ = comma_ui::close_button_node(
+              bar,
+              fn() { "取消多选" },
+              fn() { state.clear_multi_selection() },
+              size=comma_ui::CloseSize::CloseSm,
+            )
+          })
+        })
+      },
     )
 
     // Search result summary note when actively searching
@@ -525,10 +533,15 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
 }
 
 ///| Quiet empty state for search, filters, or empty folders.
-fn inbox_syncing(s : mail_core::MailboxSnapshot) -> Bool {
-  if s.active_folder != .Inbox && !s.starred_only { return false }
+fn inbox_syncing(
+  s : mail_core::MailboxSnapshot,
+  folder : mail_core::FolderKind,
+  starred_only : Bool,
+  acct_id : Option[String],
+) -> Bool {
+  if folder != .Inbox && !starred_only { return false }
   for a in s.accounts {
-    if s.active_account_id is None || s.active_account_id == Some(a.id) {
+    if acct_id is None || acct_id == Some(a.id) {
       match a.status {
         .Syncing | .Retrying(_) => return true
         _ => ()
@@ -551,19 +564,22 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
       box,
       fn() {
         let s = state.snapshot.get()
+        let folder = state.effective_folder()
+        let starred = state.effective_starred_only()
+        let acct = state.effective_account_id()
         let q = s.search_text.trim().to_string()
         if q != "" {
           "没有找到「\{q}」"
         } else if state.filter_unread.get() {
           "没有未读邮件"
-        } else if state.filter_starred.get() {
+        } else if starred {
           "暂无已加星邮件"
-        } else if inbox_syncing(s) {
+        } else if inbox_syncing(s, folder, starred, acct) {
           "正在同步收件箱"
-        } else if s.active_folder == .Inbox {
+        } else if folder == .Inbox {
           "收件箱已清空"
         } else {
-          "暂无\{folder_label_zh(s.active_folder)}邮件"
+          "暂无\{folder_label_zh(folder)}邮件"
         }
       },
       role=comma_tokens::type_regular,
@@ -575,15 +591,18 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
       box,
       fn() {
         let s = state.snapshot.get()
+        let folder = state.effective_folder()
+        let starred = state.effective_starred_only()
+        let acct = state.effective_account_id()
         if s.search_text.trim() != "" {
           "换个关键词试试，发件人、主题与正文均可检索。"
         } else if state.filter_unread.get() {
           "当前视角下所有邮件都已处理完。"
-        } else if state.filter_starred.get() {
+        } else if starred {
           "按 S 或点击邮件工具栏星标即可收藏重要往来。"
-        } else if inbox_syncing(s) {
+        } else if inbox_syncing(s, folder, starred, acct) {
           "第一批邮件下载后会显示在这里。"
-        } else if s.active_folder == .Inbox {
+        } else if folder == .Inbox {
           "已归档邮件仍保存在本地，随时可搜索。"
         } else {
           "切换文件夹或搜索可查看全部本地邮件。"
@@ -599,13 +618,15 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
         btn_row,
         fn() {
           let s = state.snapshot.get()
+          let folder = state.effective_folder()
+          let starred = state.effective_starred_only()
           if s.search_text.trim() != "" {
             "清除搜索"
           } else if state.filter_unread.get() {
             "查看全部邮件"
-          } else if state.filter_starred.get() {
+          } else if starred {
             "回到收件箱"
-          } else if s.active_folder == .Inbox {
+          } else if folder == .Inbox {
             "查看已归档"
           } else {
             "回到收件箱"
@@ -617,12 +638,12 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
             state.clear_search()
           } else if state.filter_unread.untracked() {
             state.set_filter_unread(false)
-          } else if state.filter_starred.untracked() {
-            state.set_filter_starred(false)
-          } else if s.active_folder == .Inbox {
-            state.emit(.SelectFolder(.Archive))
+          } else if state.effective_starred_only_untracked() {
+            state.select_folder(.Inbox)
+          } else if state.effective_folder_untracked() == .Inbox {
+            state.select_folder(.Archive)
           } else {
-            state.emit(.SelectFolder(.Inbox))
+            state.select_folder(.Inbox)
           }
         },
         hierarchy=comma_ui::Hierarchy::SecondaryGray,
@@ -652,6 +673,7 @@ fn thread_row(
   let cm = comma_ui::ContextMenu::new()
 
   let row_box = parent.box(fn(body : view::View) -> Unit {
+    let hover_mix = lazy_hover_mix(body, fn() { body.pointed_in() })
     let _ = body
     .fills_across(view::Live::Is(true))
     .height(view::Live::Is(Some(thread_row_height)))
@@ -669,10 +691,9 @@ fn thread_row(
         if comma_ui::is_dark() { 0x1A2644FFL } else { 0xEEF4FFFFL }
       } else if is_selected() {
         if comma_ui::is_dark() { c.bg_quaternary } else { 0xEFEFF1FFL }
-      } else if body.pointed_in() {
-        if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary }
       } else {
-        0L
+        let hover_bg = if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary }
+        comma_ui::alpha(hover_bg, hover_mix())
       }
     }))
 
@@ -712,50 +733,31 @@ fn thread_row(
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(6.0))
 
-        // Interactive unread dot (sibling of content button so clicking toggles read WITHOUT selecting thread)
-        l1.pick(
-          fn() {
-            if is_unread() {
-              2
-            } else if body.pointed_in() {
-              1
-            } else {
-              0
-            }
-          },
-          fn(dot_slot : view::View, mode : Int) -> Unit {
-            if mode > 0 {
-              let _ = headless::button(
-                dot_slot,
-                fn() { if is_unread() { "标为已读" } else { "标为未读" } },
-                fn(_v : view::View) { state.toggle_read_thread(tid, is_unread()) },
-                fn(btn : view::View, _b : headless::Button) -> Unit {
-                  let _ = btn
-                  .fixed(12.0, 18.0)
-                  .shrink(view::Live::Is(0.0))
-                  .center()
-                  .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-                  if mode == 2 {
-                    let _ = btn.box(fn(d : view::View) -> Unit {
-                      let _ = d
-                      .fixed(6.0, 6.0)
-                      .radius(view::Live::Is(3.0))
-                      .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-                    })
-                  } else {
-                    let _ = btn.box(fn(r : view::View) -> Unit {
-                      let _ = r
-                      .fixed(6.0, 6.0)
-                      .radius(view::Live::Is(3.0))
-                      .edge(view::Live::By(fn() { (1.2, comma_ui::colors().fg_quaternary) }))
-                    })
-                  }
-                },
-              )
-            }
-          },
+        // Interactive unread dot (shown ONLY for unread threads; never mounts a hover hollow ring on read rows)
+        l1.show(
+          is_unread,
           at_once=true,
           contents=true,
+          fn(dot_slot : view::View) -> Unit {
+            let _ = headless::button(
+              dot_slot,
+              fn() { "标为已读" },
+              fn(_v : view::View) { state.toggle_read_thread(tid, true) },
+              fn(btn : view::View, _b : headless::Button) -> Unit {
+                let _ = btn
+                .fixed(12.0, 18.0)
+                .shrink(view::Live::Is(0.0))
+                .center()
+                .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                let _ = btn.box(fn(d : view::View) -> Unit {
+                  let _ = d
+                  .fixed(6.0, 6.0)
+                  .radius(view::Live::Is(3.0))
+                  .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                })
+              },
+            )
+          },
         )
 
         // Clickable main area for Line 1..3 combined via sibling trigger on Line 1 sender & lines 2/3

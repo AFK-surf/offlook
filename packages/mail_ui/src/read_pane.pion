@@ -8,6 +8,7 @@
 
 import "comma_tokens"
 import "comma_ui"
+import "desktop_ui"
 import "headless"
 import "invar_icons"
 import "mail_core"
@@ -178,28 +179,35 @@ pub fn read_pane(
 
     // Bottom quick reply composer: hidden by default (`reply_open_for == None`), opened only on explicit
     // `回复` / `全部回复` / `R` / `A` or when returning to a thread with an unsent reply draft.
-    panel.pick(
-      fn() {
-        let snap = state.snapshot.get()
-        let msgs = state.effective_active_messages()
-        let open_tid = state.reply_open_for.get()
-        match cur_thread.get() {
-          Some(t) if open_tid == Some(t.thread_id) &&
-          !t.thread_id.starts_with("agent-") &&
-          !msgs.is_empty() &&
-          (pending_for(snap, t.thread_id) is None || state.reply_override_agent.get() == Some(t.thread_id)) =>
-          Some((t.account_id, t.thread_id))
-          _ => None
+    // Animates smoothly via `panel.show` when opened/closed (`view::transition`), while retaining the last
+    // `(aid, tid)` during exit so its header never flickers empty mid-slide.
+    let last_reply_owner : signals::Ref[(String, String)] = signals::ref_new(("", ""))
+    let reply_open_fn = fn() -> Bool {
+      let snap = state.snapshot.get()
+      let msgs = state.effective_active_messages()
+      let open_tid = state.reply_open_for.get()
+      match cur_thread.get() {
+        Some(t) if open_tid == Some(t.thread_id) &&
+        !t.thread_id.starts_with("agent-") &&
+        !msgs.is_empty() &&
+        (pending_for(snap, t.thread_id) is None || state.reply_override_agent.get() == Some(t.thread_id)) => {
+          last_reply_owner.v = (t.account_id, t.thread_id)
+          true
+        }
+        _ => false
+      }
+    }
+    panel.show(
+      reply_open_fn,
+      leave=130.0,
+      fn(slot : view::View) -> Unit {
+        let _ = slot.clips(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        let _ = slide_fade_motion(slot, reply_open_fn, dy=16.0, ms_in=160.0, ms_out=120.0, fade=false)
+        let (aid, tid) = last_reply_owner.v
+        if aid != "" && tid != "" {
+          pinned_quick_reply_bar(slot, layer, state, aid, tid)
         }
       },
-      fn(slot : view::View, active_owner : Option[(String, String)]) -> Unit {
-        match active_owner {
-          Some((aid, tid)) => pinned_quick_reply_bar(slot, layer, state, aid, tid)
-          None => ()
-        }
-      },
-      at_once=true,
-      contents=true,
     )
   })
 }
@@ -403,8 +411,9 @@ fn read_top_bar(
             disabled=fn() { !has_sel() },
             ground=fn() { 0L },
             fn(b : view::View, btn : headless::Button) -> Unit {
+              let hot_mix = lazy_hover_mix(b, fn() { has_sel() && (b.pointed() || b.focus_shown() || btn.pressed()) })
               let _ = b.ground(view::Live::By(fn() {
-                if has_sel() && (b.pointed() || btn.pressed()) { comma_ui::colors().bg_secondary_hover } else { 0L }
+                comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hot_mix())
               }))
               let _ = iv_icon_node(
                 b,
@@ -849,68 +858,62 @@ fn thread_folded_history_card(parent : view::View, state : MailUiState) -> Unit 
     false
   }
 
-  parent.pick(
+  parent.show(
     has_folded,
-    fn(slot : view::View, show_folded : Bool) -> Unit {
-      if show_folded {
-        let _ = slot.box(fn(card_wrap : view::View) -> Unit {
-          let _ = card_wrap
+    fn(slot : view::View) -> Unit {
+      let _ = slot.box(fn(card_wrap : view::View) -> Unit {
+        let _ = card_wrap
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((0.0, 0.0, 0.0, 12.0)))
+
+        let _ = card_wrap.box(fn(card : view::View) -> Unit {
+          let _ = card
           .fills_across(view::Live::Is(true))
-          .padding(view::Live::Is((0.0, 0.0, 0.0, 12.0)))
+          .radius(view::Live::Is(comma_tokens::radius_xl))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if comma_ui::is_dark() { c.bg_tertiary } else { 0xF8F8F9FFL }
+          }))
+          .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
 
-          let _ = card_wrap.box(fn(card : view::View) -> Unit {
-            let _ = card
-            .fills_across(view::Live::Is(true))
-            .radius(view::Live::Is(comma_tokens::radius_xl))
-            .clips(view::Live::Is(true))
-            .ground(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if comma_ui::is_dark() { c.bg_tertiary } else { 0xF8F8F9FFL }
-            }))
-            .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
-
-            card.each(
-              fn() {
-                let msgs = state.effective_active_messages()
-                let out : Array[mail_core::Message] = []
-                for m in msgs {
-                  if !is_message_expanded_in_thread(state, msgs, m.id, m) {
-                    out.push(m)
-                  }
+          card.each(
+            fn() {
+              let msgs = state.effective_active_messages()
+              let out : Array[mail_core::Message] = []
+              for m in msgs {
+                if !is_message_expanded_in_thread(state, msgs, m.id, m) {
+                  out.push(m)
                 }
-                out
-              },
-              fn(m : mail_core::Message) { m.id },
-              fn(row_slot : view::View, msg_sig : signals::Signal[mail_core::Message]) -> Unit {
-                let mid = msg_sig.untracked().id
-                row_slot.show(
-                  fn() {
-                    let msgs = state.effective_active_messages()
-                    let mut first_folded = ""
-                    for m in msgs {
-                      if !is_message_expanded_in_thread(state, msgs, m.id, m) {
-                        first_folded = m.id
-                        break
-                      }
+              }
+              out
+            },
+            fn(m : mail_core::Message) { m.id },
+            fn(row_slot : view::View, msg_sig : signals::Signal[mail_core::Message]) -> Unit {
+              let mid = msg_sig.untracked().id
+              row_slot.show(
+                fn() {
+                  let msgs = state.effective_active_messages()
+                  let mut first_folded = ""
+                  for m in msgs {
+                    if !is_message_expanded_in_thread(state, msgs, m.id, m) {
+                      first_folded = m.id
+                      break
                     }
-                    first_folded != "" && first_folded != mid
-                  },
-                  at_once=true,
-                  fn(div_slot : view::View) -> Unit {
-                    let _ = comma_ui::divider_node(div_slot)
-                  },
-                )
-                folded_message(row_slot, state, fn() { msg_sig.get() })
-              },
-              at_once=true,
-              contents=true,
-            )
-          })
+                  }
+                  first_folded != "" && first_folded != mid
+                },
+                at_once=true,
+                fn(div_slot : view::View) -> Unit {
+                  let _ = comma_ui::divider_node(div_slot)
+                },
+              )
+              folded_message(row_slot, state, fn() { msg_sig.get() })
+            },
+          )
         })
-      }
+      })
     },
-    at_once=true,
-    contents=true,
   )
 }
 
@@ -1048,6 +1051,7 @@ fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_
     },
     fn(_v : view::View) { state.toggle_message_expanded(mid) },
     fn(row : view::View, _b : headless::Button) -> Unit {
+      let hot_mix = lazy_hover_mix(row, fn() { row.pointed() || row.focus_shown() })
       let _ = row
       .fills_across(view::Live::Is(true))
       .row(view::Live::Is(true))
@@ -1062,7 +1066,7 @@ fn folded_message(parent : view::View, state : MailUiState, msg_fn : () -> mail_
       .gap(view::Live::By(fn() { if is_narrow_window() { 8.0 } else { 14.0 } }))
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .ground(view::Live::By(fn() {
-        if row.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
+        comma_ui::alpha(comma_ui::colors().bg_quaternary, hot_mix())
       }))
 
       let _ = row.box(fn(who : view::View) -> Unit {
@@ -1474,42 +1478,38 @@ fn expanded_message(
                 words=comma_tokens::type_mini,
               )
             })
-            qwrap.pick(
+            qwrap.show(
               is_open,
-              fn(qslot : view::View, open : Bool) -> Unit {
-                if open {
-                  let _ = qslot.box(fn(qbox : view::View) -> Unit {
-                    let _ = qbox
-                    .row(view::Live::Is(true))
-                    .fills_across(view::Live::Is(true))
-                    .max_width(view::Live::Is(Some(620.0)))
-                    .gap(view::Live::Is(12.0))
-                    let _ = qbox.box(fn(bar : view::View) -> Unit {
-                      let _ = bar
-                      .width(view::Live::Is(Some(2.0)))
-                      .shrink(view::Live::Is(0.0))
-                      .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-                    })
-                    let _ = qbox.box(fn(qtext : view::View) -> Unit {
-                      let _ = qtext.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(6.0))
-                      let (_, _, quoted) = split_quoted_body(signals::untracked(msg_fn).body_text)
-                      for line in quoted.split("\n") {
-                        let s = line.to_string().trim().to_string()
-                        if s != "" {
-                          let _ = comma_ui::text_node(
-                            qtext,
-                            fn() { s },
-                            role=comma_tokens::type_small,
-                            ink=fn() { comma_ui::colors().text_tertiary },
-                          )
-                        }
-                      }
-                    })
+              fn(qslot : view::View) -> Unit {
+                let _ = qslot.box(fn(qbox : view::View) -> Unit {
+                  let _ = qbox
+                  .row(view::Live::Is(true))
+                  .fills_across(view::Live::Is(true))
+                  .max_width(view::Live::Is(Some(620.0)))
+                  .gap(view::Live::Is(12.0))
+                  let _ = qbox.box(fn(bar : view::View) -> Unit {
+                    let _ = bar
+                    .width(view::Live::Is(Some(2.0)))
+                    .shrink(view::Live::Is(0.0))
+                    .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
                   })
-                }
+                  let _ = qbox.box(fn(qtext : view::View) -> Unit {
+                    let _ = qtext.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(6.0))
+                    let (_, _, quoted) = split_quoted_body(signals::untracked(msg_fn).body_text)
+                    for line in quoted.split("\n") {
+                      let s = line.to_string().trim().to_string()
+                      if s != "" {
+                        let _ = comma_ui::text_node(
+                          qtext,
+                          fn() { s },
+                          role=comma_tokens::type_small,
+                          ink=fn() { comma_ui::colors().text_tertiary },
+                        )
+                      }
+                    }
+                  })
+                })
               },
-              at_once=true,
-              contents=true,
             )
           })
         }
@@ -1799,8 +1799,9 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
 
       let _ = main.box(fn(acts : view::View) -> Unit {
         let _ = acts.padding(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
-        acts.pick(
-          fn() {
+        let _ = desktop_ui::ContentSwap(
+          acts,
+          by=fn() {
             let m = msg_fn()
             let editing = state.editing_rsvp_ids.get().contains(m.id)
             let st = match m.invite {
@@ -1809,7 +1810,7 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
             }
             (st, editing)
           },
-          fn(slot : view::View, pair : (mail_core::RsvpStatus, Bool)) -> Unit {
+          children=fn(slot : view::View, pair : (mail_core::RsvpStatus, Bool)) -> Unit {
             let (status, editing) = pair
             let m = signals::untracked(msg_fn)
             let uid = match m.invite {
@@ -1896,8 +1897,6 @@ fn calendar_invite_card(parent : view::View, state : MailUiState, msg_fn : () ->
               }
             })
           },
-          at_once=true,
-          contents=true,
         )
       })
     })
@@ -2108,6 +2107,8 @@ fn pinned_quick_reply_bar(
           fn(_v : view::View) { state.send_reply() },
           disabled=fn() { !can_send() },
           fn(btn : view::View, _b : headless::Button) -> Unit {
+            let hot_mix = lazy_hover_mix(btn, fn() { can_send() && (btn.pointed() || btn.focus_shown() || _b.pressed()) })
+            comma_ui::press_scale(btn, 0.94, on=can_send)
             let _ = btn
             .fixed(30.0, 30.0)
             .shrink(view::Live::Is(0.0))
@@ -2117,7 +2118,7 @@ fn pinned_quick_reply_bar(
             .ground(view::Live::By(fn() {
               let c = comma_ui::colors()
               if can_send() {
-                if btn.pointed() { c.button_primary_bg_hover } else { c.button_primary_bg }
+                comma_ui::mix(c.button_primary_bg_hover, hot_mix(), c.button_primary_bg)
               } else {
                 c.ai_input_panel_bg_disabled
               }

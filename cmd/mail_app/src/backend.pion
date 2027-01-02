@@ -461,7 +461,9 @@ pub fn AppBackend::open(
     }
   }
   // Normalize any legacy persisted transient/rate-limit errors (e.g. raw HTTP 403 rateLimitExceeded JSON)
-  // so reopening an existing DB never displays a false re-auth error before sync resumes.
+  // so reopening an existing DB never displays a false re-auth error before sync resumes, and run a one-time
+  // 30-day Graph backfill reset for existing Outlook accounts whose initial sync previously skipped to latest delta.
+  let need_outlook_30d_backfill = store.timestamp("outlook_30d_backfill_v1") == 0L
   match store.list_accounts() {
     Ok(accts) => {
       for acc in accts {
@@ -472,9 +474,17 @@ pub fn AppBackend::open(
           }
           _ => ()
         }
+        if need_outlook_30d_backfill && acc.provider == .Outlook {
+          let _ = store.update_cursor(acc.id, None, now_ms=0L)
+          let _ = store.set_account_initial_sync_done(acc.id, false, now_ms=0L)
+          let _ = store.put_meta("spam_backfill:" + acc.id, "0")
+        }
       }
     }
     Err(_) => ()
+  }
+  if need_outlook_30d_backfill {
+    let _ = store.put_meta("outlook_30d_backfill_v1", "1")
   }
   Ok(AppBackend::{
     outbox_key:load_outbox_key(creds),
@@ -726,6 +736,7 @@ fn AppBackend::build_provider(
         self.tls,
         account_name=account.display_name,
         base_url=base_url,
+        now_ms=now_ms,
       )
       Ok(mail_proto::MailProvider::Graph(mail_proto::GraphProvider::new(mcfg)))
     }
@@ -1114,7 +1125,8 @@ pub fn AppBackend::sync_account(
         seq,
         base_url,
         token,
-        limit: if account.cursor is None { 5 } else { 20 },
+        limit: if account.provider == .Outlook { 50 } else if account.cursor is None { 5 } else { 20 },
+        now_ms,
         spam_only: false,
         quiet: effective_quiet,
       }
@@ -1231,6 +1243,8 @@ fn AppBackend::finish_download(
   let n = self.apply_sync_page(account, initial_done, batch, !keep_paging, now_ms, emit, quiet=page.quiet)?
   if keep_paging {
     let _ = self.sync_account(aid, now_ms, emit, quiet=page.quiet)
+  } else if account.provider == .Outlook && self.store.timestamp("spam_backfill:" + aid) == 0L {
+    self.sync_spam_folder(Some(aid), false, now_ms, emit)
   }
   Ok(n)
 }
@@ -1319,6 +1333,7 @@ fn AppBackend::sync_spam_folder(
   force : Bool,
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
+  only_outlook~ : Bool = false,
 ) -> Unit {
   let start = match self.download {
     Some(s) => s
@@ -1330,6 +1345,9 @@ fn AppBackend::sync_spam_folder(
   }
   for acc in accounts {
     if only_account_id is Some(target) && acc.id != target {
+      continue
+    }
+    if only_outlook && acc.provider != .Outlook {
       continue
     }
     if acc.provider == .Imap || self.downloads.contains(acc.id) {
@@ -1353,7 +1371,14 @@ fn AppBackend::sync_spam_folder(
     let _ = self.store.update_sync_status(acc.id, .Syncing, now_ms=now_ms)
     emit(.SyncStatusChanged(acc.id, .Syncing))
     let job = SyncDownload::{
-      account: acc, seq, base_url, token, limit: 25, spam_only: true, quiet: false,
+      account: acc,
+      seq,
+      base_url,
+      token,
+      limit: if acc.provider == .Outlook { 50 } else { 25 },
+      now_ms,
+      spam_only: true,
+      quiet: !force,
     }
     if !start(job) {
       self.downloads.remove(acc.id)
@@ -1930,6 +1955,8 @@ pub fn AppBackend::handle_command(
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
       if folder == .Spam {
         self.sync_spam_folder(self.active_account_id, false, now_ms, emit)
+      } else if folder == .Sent || folder == .Archive || folder == .Drafts {
+        self.sync_spam_folder(self.active_account_id, false, now_ms, emit, only_outlook=true)
       }
     }
     .SelectStarred(on) => {
