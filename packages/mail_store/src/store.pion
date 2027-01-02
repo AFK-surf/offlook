@@ -2016,9 +2016,13 @@ pub fn MailStore::get_thread_folder(
     Ok(_) =>
     match stmt.step() {
       Ok(sqlite::StepResult::Row) =>
-      match folder_from_str(stmt.column_text(0)) {
-        Ok(f) => res = Ok(Some(f))
-        Err(e) => res = Err(e)
+      match stmt.column_text(0) {
+        Ok(s) =>
+        match folder_from_str(s) {
+          Ok(f) => res = Ok(Some(f))
+          Err(e) => res = Err(e)
+        }
+        Err(e) => res = Err(map_sql_err(e))
       }
       Ok(sqlite::StepResult::Done) => ()
       Err(e) => res = Err(map_sql_err(e))
