@@ -424,6 +424,16 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
 }
 
 ///| Quiet empty state for search, filters, or empty folders.
+fn inbox_syncing(s : mail_core::MailboxSnapshot) -> Bool {
+  if s.active_folder != .Inbox { return false }
+  for a in s.accounts {
+    if (s.active_account_id is None || s.active_account_id == Some(a.id)) && a.status == .Syncing {
+      return true
+    }
+  }
+  false
+}
+
 #render_thread
 fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
   let _ = parent.box(fn(box : view::View) -> Unit {
@@ -444,6 +454,8 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
           "没有未读邮件"
         } else if state.filter_starred.get() {
           "暂无已加星邮件"
+        } else if inbox_syncing(s) {
+          "正在同步收件箱"
         } else if s.active_folder == .Inbox {
           "收件箱已清空"
         } else {
@@ -465,6 +477,8 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
           "当前视角下所有邮件都已处理完。"
         } else if state.filter_starred.get() {
           "按 S 或点击邮件工具栏星标即可收藏重要往来。"
+        } else if inbox_syncing(s) {
+          "第一批邮件下载后会显示在这里。"
         } else if s.active_folder == .Inbox {
           "已归档邮件仍保存在本地，随时可搜索。"
         } else {

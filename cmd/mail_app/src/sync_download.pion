@@ -1,0 +1,74 @@
+import "json"
+import "mail_core"
+import "mail_proto"
+
+struct SyncDownload {
+  account : mail_core::Account
+  seq : Int
+  base_url : String
+  token : String
+  limit : Int
+}
+
+struct SyncPage {
+  account_id : String
+  seq : Int
+  data : Result[String, String]
+  cursor : Option[mail_core::SyncCursor]
+  more : Bool
+  reset : Bool
+}
+
+fn sync_error(e : mail_proto::ProtoError) -> String {
+  match e {
+    .Auth(_) | .Http(401, _) => "授权已失效，请重新授权"
+    .Http(429, _) => "同步请求过于频繁，稍后会自动重试"
+    .Http(403, body) if body.contains("rateLimitExceeded") || body.contains("userRateLimitExceeded") =>
+      "同步请求过于频繁，稍后会自动重试"
+    _ => e.to_string()
+  }
+}
+
+fn SyncDownload::fetch(self : SyncDownload, tls : mail_proto::TlsOptions) -> SyncPage {
+  let a = self.account
+  let result = match a.provider {
+    .Gmail => {
+      let cfg = mail_proto::GmailConfig::new(
+        a.id, a.email, self.token, tls, account_name=a.display_name, base_url=self.base_url,
+      )
+      mail_proto::GmailProvider::new(cfg).sync_delta(a.cursor, self.limit)
+    }
+    .Outlook => {
+      let cfg = mail_proto::GraphConfig::new(
+        a.id, a.email, self.token, tls, account_name=a.display_name, base_url=self.base_url,
+      )
+      mail_proto::GraphProvider::new(cfg).sync_delta(a.cursor, self.limit)
+    }
+    .Imap => Err(mail_proto::ProtoError::InvalidConfig("Expected OAuth account"))
+  }
+  let page = SyncPage::{
+    account_id: a.id, seq: self.seq, data: Ok(""), cursor: None, more: false, reset: false,
+  }
+  match result {
+    Err(e) => SyncPage::{ ..page, data: Err(sync_error(e)) }
+    Ok(batch) => {
+      let raw = json::stringify(json::JsonValue::JObj([
+        json::field("active_messages", enc_messages(batch.messages)),
+        json::field("deleted", enc_strs(batch.deleted_ids)),
+      ]))
+      SyncPage::{ ..page, data: Ok(raw), cursor: batch.next_cursor, more: batch.has_more, reset: batch.full_reset }
+    }
+  }
+}
+
+fn SyncPage::unpack(self : SyncPage) -> Result[mail_proto::SyncBatch, String] {
+  let raw = self.data?
+  let doc = json::parse(raw)?
+  Ok(mail_proto::SyncBatch::{
+    messages: dec_messages(doc),
+    deleted_ids: j_strs(doc, "deleted"),
+    next_cursor: self.cursor,
+    has_more: self.more,
+    full_reset: self.reset,
+  })
+}

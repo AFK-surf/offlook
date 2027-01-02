@@ -205,6 +205,8 @@ pub fn OAuthConfig::authorization_url(
   if self.provider_id == "google" {
     qp.append("access_type", "offline")
     qp.append("prompt", "consent")
+  } else if self.provider_id == "microsoft" {
+    qp.append("prompt", "select_account")
   }
   let sep = if self.auth_endpoint.contains("?") { "&" } else { "?" }
   self.auth_endpoint + sep + qp.to_string()

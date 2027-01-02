@@ -429,6 +429,9 @@ pub struct AppBackend {
   pending_sends : Array[PendingSendTrack]
   delivered_notices : Map[String, Array[String]]
   mut next_send_undo_id : Int64
+  mut download : Option[(SyncDownload) -> Bool]
+  downloads : Map[String, Int]
+  mut next_download : Int
 }
 
 ///| Opens a production `AppBackend` backed by `data_dir` (SQLite WAL + `attachments/` cache).
@@ -472,6 +475,9 @@ pub fn AppBackend::open(
     pending_sends: [],
     delivered_notices: Map::new(),
     next_send_undo_id: -1L,
+    download: None,
+    downloads: Map::new(),
+    next_download: 0,
   })
 }
 
@@ -746,8 +752,9 @@ pub fn AppBackend::bind_imap_account(
     Ok(_) => ()
     Err(e) => return Err("保存账号失败：" + e.message())
   }
-  let _ = self.sync_account(account_id, now_ms, emit)
+  self.downloads.remove(account_id)
   emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  let _ = self.sync_account(account_id, now_ms, emit)
   Ok(account)
 }
 
@@ -844,8 +851,9 @@ pub fn AppBackend::bind_oauth_account(
     Ok(_) => ()
     Err(e) => return Err("保存账号失败：" + e.message())
   }
-  let _ = self.sync_account(account_id, now_ms, emit)
+  self.downloads.remove(account_id)
   emit(.SnapshotUpdated(self.snapshot(now_ms)))
+  let _ = self.sync_account(account_id, now_ms, emit)
   Ok(account)
 }
 
@@ -918,6 +926,7 @@ pub fn AppBackend::remove_account(
     Ok(_) => ()
     Err(e) => return Err("移除本地账号数据失败：" + e.message())
   }
+  self.downloads.remove(account_id)
   // 5. Delete on-disk attachment cache directory.
   let _ = self.cache.delete_account(account_id)
   if self.active_account_id == Some(account_id) {
@@ -940,95 +949,139 @@ pub fn AppBackend::sync_account(
   now_ms : Int64,
   emit : (mail_core::AppEvent) -> Unit,
 ) -> Result[Int, String] {
+  if self.downloads.contains(account_id) {
+    return Ok(0)
+  }
   let account = match self.store.get_account(account_id) {
     Ok(Some(a)) => a
     Ok(None) => return Err("账号不存在：" + account_id)
     Err(e) => return Err(e.message())
   }
-  let initial_done = self.store.get_account_initial_sync_done(account_id).unwrap_or(false)
   let _ = self.store.update_sync_status(account_id, .Syncing, now_ms=now_ms)
   emit(.SyncStatusChanged(account_id, .Syncing))
 
   let provider = match self.build_provider(account, now_ms) {
     Ok(p) => p
-    Err(e) => {
-      let msg = match e {
-        mail_proto::ProtoError::Auth(_) => "授权已失效，请重新授权"
-        _ => e.to_string()
-      }
-      let _ = self.store.update_sync_status(account_id, .Error(msg), now_ms=now_ms)
-      emit(.SyncStatusChanged(account_id, .Error(msg)))
-      return Err(msg)
-    }
+    Err(e) => return self.sync_failed(account_id, sync_error(e), now_ms, emit)
   }
 
+  match self.download {
+    Some(start) if account.provider != .Imap => {
+      let (token, base_url) = match provider {
+        .Gmail(p) => (p.config.access_token, p.config.base_url)
+        .Graph(p) => (p.config.access_token, p.config.base_url)
+        .ImapSmtp(_) => return Err("Expected OAuth account")
+      }
+      self.next_download = self.next_download + 1
+      let seq = self.next_download
+      self.downloads.set(account_id, seq)
+      let job = SyncDownload::{
+        account, seq, base_url, token, limit: if account.cursor is None { 5 } else { 20 },
+      }
+      if start(job) {
+        return Ok(0)
+      }
+      self.downloads.remove(account_id)
+      return self.sync_failed(account_id, "无法启动邮件同步任务", now_ms, emit)
+    }
+    _ => ()
+  }
+  let initial_done = self.store.get_account_initial_sync_done(account_id).unwrap_or(false)
   let mut cur_cursor = account.cursor
   let mut total_hydrated = 0
-  let mut reached_end = false
-  let mut any_full_reset = false
-  let new_notify_candidates : Array[mail_core::Message] = []
-
   let mut page = 0
   while page < max_sync_pages_per_round {
     let batch = match provider.sync_delta(cur_cursor, 50) {
       Ok(b) => b
-      Err(e) => {
-        let msg = match e {
-          mail_proto::ProtoError::Auth(_) => "授权已失效，请重新授权"
-          mail_proto::ProtoError::Http(401, _) => "授权已失效，请重新授权"
-          _ => e.to_string()
-        }
-        let _ = self.store.update_sync_status(account_id, .Error(msg), now_ms=now_ms)
-        emit(.SyncStatusChanged(account_id, .Error(msg)))
-        return Err(msg)
-      }
+      Err(e) => return self.sync_failed(account_id, sync_error(e), now_ms, emit)
     }
-
-    if batch.full_reset {
-      any_full_reset = true
-    }
-    let may_notify = initial_done && !batch.full_reset && !account.muted
-    let hydrated : Array[mail_core::Message] = []
-    for raw_msg in batch.messages {
-      let m = hydrate_message_invite(raw_msg, account.email)
-      if may_notify && m.folder == .Inbox && m.unread && !m.is_bulk {
-        let existed = self.store.has_message(account_id, m.id).unwrap_or(false)
-        if !existed {
-          new_notify_candidates.push(m)
-        }
-      }
-      hydrated.push(m)
-    }
-
-    if !hydrated.is_empty() {
-      match self.store.upsert_messages(hydrated, now_ms=now_ms) {
-        Ok(_) => ()
-        Err(e) => {
-          let _ = self.store.update_sync_status(account_id, .Error(e.message()), now_ms=now_ms)
-          emit(.SyncStatusChanged(account_id, .Error(e.message())))
-          return Err(e.message())
-        }
-      }
-      total_hydrated = total_hydrated + hydrated.length()
-    }
-    if !batch.deleted_ids.is_empty() {
-      let _ = self.store.delete_messages(batch.deleted_ids, account_id=Some(account_id))
-    }
+    let last = !batch.has_more || page + 1 == max_sync_pages_per_round
+    let n = self.apply_sync_page(account, initial_done, batch, last, now_ms, emit)?
+    total_hydrated = total_hydrated + n
+    if last { break }
     cur_cursor = batch.next_cursor
-    let _ = self.store.update_cursor(account_id, cur_cursor, now_ms=now_ms)
-
-    if !batch.has_more {
-      reached_end = true
-      break
-    }
     page = page + 1
   }
+  Ok(total_hydrated)
+}
 
-  if !initial_done && reached_end && !any_full_reset {
+fn AppBackend::sync_failed(
+  self : AppBackend, account_id : String, msg : String, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit,
+) -> Result[Int, String] {
+  let _ = self.store.update_sync_status(account_id, .Error(msg), now_ms=now_ms)
+  emit(.SyncStatusChanged(account_id, .Error(msg)))
+  Err(msg)
+}
+
+fn AppBackend::finish_download(
+  self : AppBackend, page : SyncPage, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit,
+) -> Result[Int, String] {
+  let aid = page.account_id
+  if self.downloads.get(aid) != Some(page.seq) { return Ok(0) }
+  self.downloads.remove(aid)
+  let account = match self.store.get_account(aid) {
+    Ok(Some(a)) => a
+    _ => return Ok(0)
+  }
+  let batch = match page.unpack() {
+    Ok(b) => b
+    Err(msg) => return self.sync_failed(aid, msg, now_ms, emit)
+  }
+  let initial_done = self.store.get_account_initial_sync_done(aid).unwrap_or(false)
+  let n = self.apply_sync_page(account, initial_done, batch, !page.more, now_ms, emit)?
+  if page.more {
+    let _ = self.sync_account(aid, now_ms, emit)
+  }
+  Ok(n)
+}
+
+fn AppBackend::apply_sync_page(
+  self : AppBackend, account : mail_core::Account, initial_done : Bool, batch : mail_proto::SyncBatch,
+  last : Bool, now_ms : Int64, emit : (mail_core::AppEvent) -> Unit,
+) -> Result[Int, String] {
+  let account_id = account.id
+  let reached_end = !batch.has_more
+  let new_notify_candidates : Array[mail_core::Message] = []
+  let may_notify = initial_done && !batch.full_reset && !account.muted
+  let hydrated : Array[mail_core::Message] = []
+  for raw_msg in batch.messages {
+    let m = hydrate_message_invite(raw_msg, account.email)
+    if may_notify && m.folder == .Inbox && m.unread && !m.is_bulk {
+      let existed = self.store.has_message(account_id, m.id).unwrap_or(false)
+      if !existed {
+        new_notify_candidates.push(m)
+      }
+    }
+    hydrated.push(m)
+  }
+
+  if !hydrated.is_empty() {
+    match self.store.upsert_messages(hydrated, now_ms=now_ms) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = self.store.update_sync_status(account_id, .Error(e.message()), now_ms=now_ms)
+        emit(.SyncStatusChanged(account_id, .Error(e.message())))
+        return Err(e.message())
+      }
+    }
+  }
+  if !batch.deleted_ids.is_empty() {
+    match self.store.delete_messages(batch.deleted_ids, account_id=Some(account_id)) {
+      Ok(_) => ()
+      Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
+    }
+  }
+  match self.store.update_cursor(account_id, batch.next_cursor, now_ms=now_ms) {
+    Ok(_) => ()
+    Err(e) => return self.sync_failed(account_id, e.message(), now_ms, emit)
+  }
+  if !initial_done && reached_end && !batch.full_reset {
     let _ = self.store.set_account_initial_sync_done(account_id, true, now_ms=now_ms)
   }
-  let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
-  emit(.SyncStatusChanged(account_id, .Idle))
+  if last {
+    let _ = self.store.update_sync_status(account_id, .Idle, now_ms=now_ms)
+    emit(.SyncStatusChanged(account_id, .Idle))
+  }
 
   if reached_end {
     let _=self.store.put_meta("sync:"+account_id,now_ms.to_string())
@@ -1048,7 +1101,7 @@ pub fn AppBackend::sync_account(
   }
 
   emit(.SnapshotUpdated(self.snapshot(now_ms)))
-  Ok(total_hydrated)
+  Ok(hydrated.length())
 }
 
 ///| Syncs all accounts (or one specific account); single-account errors never block siblings.

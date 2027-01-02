@@ -8,6 +8,12 @@ import "http"
 import "json"
 import "mail_core"
 
+test "Gmail full reads only wait for the remaining interval" {
+  assert(gmail_read_delay(0L, 100L) == 0)
+  assert(gmail_read_delay(900L, 350L) == 550)
+  assert(gmail_read_delay(900L, 1100L) == 0)
+}
+
 fn gmail_stub_msg1_json(unread : Bool) -> String {
   let plain_b64 = base64::url_encode_no_pad("Hello Lin,\n这是中文正文与英文混合内容。".to_bytes())
   let html_b64 = base64::url_encode_no_pad("<p>Hello <b>Lin</b>，中文 HTML</p>".to_bytes())

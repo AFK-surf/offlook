@@ -896,6 +896,30 @@ pub fn http_execute(
 ) -> Result[http_client::ClientResponse, ProtoError] {
   let _ = validate_http_endpoint(req.url)?
   let effective_timeout = if timeout_ms > 0 { timeout_ms } else { DEFAULT_TIMEOUT_MS }
+  http_with_eof_retry(req.method, effective_timeout, fn(ms) { http_execute_once(req, ms, tls_opts) })
+}
+
+fn http_with_eof_retry[T](
+  method : String,
+  timeout_ms : Int,
+  attempt : (Int) -> Result[T, ProtoError],
+) -> Result[T, ProtoError] {
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let result = attempt(timeout_ms)
+  match result {
+    Err(.Transport(msg)) if method == "GET" && msg.contains("unexpected EOF") => {
+      let remaining = deadline - monotonic_ms()
+      if remaining > 0L { attempt(remaining.to_int()) } else { result }
+    }
+    _ => result
+  }
+}
+
+fn http_execute_once(
+  req : http_client::ClientRequest,
+  effective_timeout : Int,
+  tls_opts : TlsOptions,
+) -> Result[http_client::ClientResponse, ProtoError] {
   let base_cfg = http_client::PoolConfig::default()
   let cfg = http_client::PoolConfig::{
     ..base_cfg,
