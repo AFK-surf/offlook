@@ -23,62 +23,94 @@ pub fn mount_overlays(root : view::View, layer : comma_ui::Layer, state : MailUi
 
 ///| Centered 0-account onboarding card ("连接你的邮箱") shown when `snapshot.accounts.is_empty()`.
 #render_thread
-pub fn onboarding_view(parent : view::View, state : MailUiState) -> Unit {
-  let _ = parent.box(fn(stage : view::View) -> Unit {
-    let _ = stage
-    .fill()
-    .center()
-    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+pub fn onboarding_view(parent : view::View, state : MailUiState, layer? : comma_ui::Layer) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fill()
 
-    let _ = comma_ui::surface_node(stage, fn(card : view::View) -> Unit {
-      let _ = card
-      .width(view::Live::Is(Some(468.0)))
-      .max_width(view::Live::Is(Some(468.0)))
-      .padding(view::Live::Is((28.0, 28.0, 28.0, 28.0)))
-      .gap(view::Live::Is(20.0))
-      .ground(view::Live::By(fn() {
-        let c = comma_ui::colors()
-        if comma_ui::is_dark() { c.main_panel_bg } else { c.bg_primary }
-      }))
-
-      // Header: Offlook F1 app mark + title & subtitle
-      let _ = card.box(fn(head : view::View) -> Unit {
-        let _ = head.fills_across(view::Live::Is(true)).gap(view::Live::Is(14.0))
-        offlook_app_icon(head, size=48.0)
-        let _ = head.box(fn(copy : view::View) -> Unit {
-          let _ = copy.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
-          let _ = comma_ui::text_node(
-            copy,
-            fn() {
-              let effective = match state.add_step.get() {
-                .Connected(_) if state.snapshot.get().accounts.is_empty() => AddAccountStep::PickProvider
-                other => other
-              }
-              match effective {
-                .PickProvider => "连接你的邮箱"
-                .OAuthWaiting(.Google) => "用 Google 登录"
-                .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
-                .OAuthWaiting(.Imap) => "连接邮箱"
-                .ImapForm => "其他邮箱"
-                .Connecting(_) => "正在连接"
-                .Failed(_) => "连接未成功"
-                .Connected(_) => "已连接"
-              }
+    col.show(
+      fn() { ui::window_inset_now() },
+      at_once=true,
+      fn(bar_slot : view::View) -> Unit {
+        let _ = bar_slot.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .height(view::Live::Is(Some(38.0)))
+          .padding(view::Live::Is((12.0, 4.0, 10.0, 0.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .moves_window(view::Live::Is(true))
+          let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          bar.show(
+            fn() { ui::window_keys_own_now() },
+            at_once=true,
+            fn(keys : view::View) -> Unit {
+              let _ = comma_ui::window_buttons_node(keys, fn() { comma_ui::Locale::ZhCn }, layer?=layer)
             },
-            role=comma_tokens::type_title2,
-            weight=comma_tokens::weight_semibold,
-            ink=fn() { comma_ui::colors().text_primary },
-          )
-          let _ = comma_ui::text_node(
-            copy,
-            fn() { "Offlook 直接从你的邮箱服务同步到本地，无中转服务器。" },
-            role=comma_tokens::type_small,
-            ink=fn() { comma_ui::colors().text_tertiary },
           )
         })
-      })
+      },
+    )
 
-      account_binding_flow(card, state, embedded=true)
+    let _ = col.box(fn(stage : view::View) -> Unit {
+      let _ = stage
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .fills_across(view::Live::Is(true))
+      .center()
+      .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+      .moves_window(view::Live::Is(true))
+
+      let _ = comma_ui::surface_node(stage, fn(card : view::View) -> Unit {
+        let _ = card
+        .width(view::Live::Is(Some(468.0)))
+        .max_width(view::Live::Is(Some(468.0)))
+        .padding(view::Live::Is((28.0, 28.0, 28.0, 28.0)))
+        .gap(view::Live::Is(20.0))
+        .ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          if comma_ui::is_dark() { c.main_panel_bg } else { c.bg_primary }
+        }))
+
+        // Header: Offlook F1 app mark + title & subtitle
+        let _ = card.box(fn(head : view::View) -> Unit {
+          let _ = head.fills_across(view::Live::Is(true)).gap(view::Live::Is(14.0))
+          offlook_app_icon(head, size=48.0)
+          let _ = head.box(fn(copy : view::View) -> Unit {
+            let _ = copy.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+            let _ = comma_ui::text_node(
+              copy,
+              fn() {
+                let effective = match state.add_step.get() {
+                  .Connected(_) if state.snapshot.get().accounts.is_empty() => AddAccountStep::PickProvider
+                  other => other
+                }
+                match effective {
+                  .PickProvider => "连接你的邮箱"
+                  .OAuthWaiting(.Google) => "用 Google 登录"
+                  .OAuthWaiting(.Microsoft) => "用 Microsoft 登录"
+                  .OAuthWaiting(.Imap) => "连接邮箱"
+                  .ImapForm => "其他邮箱"
+                  .Connecting(_) => "正在连接"
+                  .Failed(_) => "连接未成功"
+                  .Connected(_) => "已连接"
+                }
+              },
+              role=comma_tokens::type_title2,
+              weight=comma_tokens::weight_semibold,
+              ink=fn() { comma_ui::colors().text_primary },
+            )
+            let _ = comma_ui::text_node(
+              copy,
+              fn() { "Offlook 直接从你的邮箱服务同步到本地，无中转服务器。" },
+              role=comma_tokens::type_small,
+              ink=fn() { comma_ui::colors().text_tertiary },
+            )
+          })
+        })
+
+        account_binding_flow(card, state, embedded=true)
+      })
     })
   })
 }

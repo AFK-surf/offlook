@@ -19,7 +19,7 @@ struct Operation {
 }
 
 let actions:Array[String]=["read","unread","star","unstar","archive"]
-let folders:Array[String]=["inbox","archive","sent","drafts","trash","all"]
+let folders:Array[String]=["inbox","archive","sent","drafts","spam","trash","all"]
 
 fn operations()->Array[Operation]{
   [

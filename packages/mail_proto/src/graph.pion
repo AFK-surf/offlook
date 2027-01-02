@@ -651,6 +651,22 @@ pub fn GraphProvider::trash_message(
   self.graph_move_message(remote_id, "deleteditems")
 }
 
+///| Moves a Graph message into `junkemail`.
+pub fn GraphProvider::spam_message(
+  self : GraphProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.graph_move_message(remote_id, "junkemail")
+}
+
+///| Moves a Graph message out of `junkemail` back into `inbox`.
+pub fn GraphProvider::unspam_message(
+  self : GraphProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.graph_move_message(remote_id, "inbox")
+}
+
 ///| Updates `isRead` on a Graph message via `PATCH /me/messages/{id}`.
 pub fn GraphProvider::set_read(
   self : GraphProvider,

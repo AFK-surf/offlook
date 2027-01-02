@@ -102,6 +102,30 @@ pub fn MailProvider::trash_message(
   }
 }
 
+///| Marks the remote message as Spam / Junk.
+pub fn MailProvider::spam_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.spam_message(remote_id)
+    Graph(p) => p.spam_message(remote_id)
+    ImapSmtp(p) => p.spam_message(remote_id)
+  }
+}
+
+///| Marks the remote message as Not Spam (moves back to Inbox).
+pub fn MailProvider::unspam_message(
+  self : MailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  match self {
+    Gmail(p) => p.unspam_message(remote_id)
+    Graph(p) => p.unspam_message(remote_id)
+    ImapSmtp(p) => p.unspam_message(remote_id)
+  }
+}
+
 ///| Updates the unread flag (`unread = true` marks unread, `false` marks read).
 pub fn MailProvider::set_read(
   self : MailProvider,

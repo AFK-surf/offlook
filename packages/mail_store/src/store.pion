@@ -1948,6 +1948,39 @@ pub fn MailStore::trash_threads(
   self.move_threads_to_folder(thread_ids, .Trash, "trash", label, now_ms, undo_ttl_ms)
 }
 
+///| Marks or unmarks all messages in `thread_ids` as Spam and records a reversible undo entry.
+pub fn MailStore::spam_threads(
+  self : MailStore,
+  thread_ids : Array[String],
+  is_spam : Bool,
+  now_ms~ : Int64 = 0L,
+  undo_ttl_ms~ : Int64 = default_undo_ttl_ms,
+) -> Result[Int64, StoreError] {
+  if is_spam {
+    let label = if thread_ids.length() == 1 {
+      "已标为垃圾邮件"
+    } else {
+      "已将 " + thread_ids.length().to_string() + " 封会话标为垃圾邮件"
+    }
+    self.move_threads_to_folder(thread_ids, .Spam, "spam", label, now_ms, undo_ttl_ms)
+  } else {
+    let label = if thread_ids.length() == 1 {
+      "已移回收件箱"
+    } else {
+      "已将 " + thread_ids.length().to_string() + " 封会话移回收件箱"
+    }
+    self.move_threads_to_folder(thread_ids, .Inbox, "unspam", label, now_ms, undo_ttl_ms)
+  }
+}
+
+///| Returns the total number of stored messages for `account_id`.
+pub fn MailStore::count_account_messages(
+  self : MailStore,
+  account_id : String,
+) -> Result[Int, StoreError] {
+  query_total_message_count(self.db, Some(account_id))
+}
+
 fn prune_pending_read_actions_tx(
   tx : sqlite::Db,
   account_id : String,
@@ -2694,7 +2727,7 @@ pub fn MailStore::complete_pending_read_with_failures(
       let mq = match
       tx.prepare(
         "SELECT id, undo_id, remote_ids_json FROM pending_actions " +
-        "WHERE account_id = ? AND state = 'pending' AND action IN ('archive', 'trash') ORDER BY id ASC;",
+        "WHERE account_id = ? AND state = 'pending' AND action IN ('archive', 'trash', 'spam', 'unspam') ORDER BY id ASC;",
       ) {
         Ok(s) => s
         Err(e) => return Err(map_sql_err(e))
@@ -2808,7 +2841,7 @@ pub fn MailStore::complete_pending_read_with_failures(
       if !aborted_undo_ids.is_empty() {
         let uq = match
         tx.prepare(
-          "SELECT id, payload_json FROM undo_log WHERE action_kind IN ('archive', 'trash') ORDER BY id ASC;",
+          "SELECT id, payload_json FROM undo_log WHERE action_kind IN ('archive', 'trash', 'spam', 'unspam') ORDER BY id ASC;",
         ) {
           Ok(s) => s
           Err(e) => return Err(map_sql_err(e))
@@ -3814,7 +3847,7 @@ fn MailStore::apply_undo_entry(
   payload_json : String,
   now_ms : Int64,
 ) -> Result[Bool, StoreError] {
-  if action_kind == "archive" || action_kind == "trash" {
+  if action_kind == "archive" || action_kind == "trash" || action_kind == "spam" || action_kind == "unspam" {
     let (_, items) = match decode_undo_folder_payload(payload_json) {
       Ok(p) => p
       Err(e) => return Err(e)
@@ -4435,6 +4468,7 @@ fn query_unread_by_folder(
   let mut sent = 0
   let mut drafts = 0
   let mut archive = 0
+  let mut spam = 0
   let mut trash = 0
   let mut err : Option[StoreError] = None
   while true {
@@ -4450,6 +4484,8 @@ fn query_unread_by_folder(
           drafts = cnt.to_int()
         } else if fstr == "archive" {
           archive = cnt.to_int()
+        } else if fstr == "spam" {
+          spam = cnt.to_int()
         } else if fstr == "trash" {
           trash = cnt.to_int()
         }
@@ -4478,6 +4514,7 @@ fn query_unread_by_folder(
       (.Sent, sent),
       (.Drafts, drafts),
       (.Archive, archive),
+      (.Spam, spam),
       (.Trash, trash),
     ])
   }
@@ -4715,8 +4752,8 @@ fn load_starred_light_rows(
   active_account_id : Option[String],
 ) -> Result[Array[LightListRow], StoreError] {
   let tid_sql = match active_account_id {
-    Some(_) => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash' AND account_id = ?;"
-    None => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash';"
+    Some(_) => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash' AND folder != 'spam' AND account_id = ?;"
+    None => "SELECT DISTINCT thread_id FROM messages WHERE starred != 0 AND folder != 'trash' AND folder != 'spam';"
   }
   let tid_stmt = sql_prep(db, tid_sql)?
   match active_account_id {
@@ -4759,9 +4796,9 @@ fn load_starred_light_rows(
   }
   let row_sql = match active_account_id {
     Some(_) =>
-    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND account_id = ? AND folder != 'trash' ORDER BY sent_at_ms ASC, id ASC;"
+    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND account_id = ? AND folder != 'trash' AND folder != 'spam' ORDER BY sent_at_ms ASC, id ASC;"
     None =>
-    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND folder != 'trash' ORDER BY sent_at_ms ASC, id ASC;"
+    "SELECT " + message_light_cols + " FROM messages WHERE thread_id = ? AND folder != 'trash' AND folder != 'spam' ORDER BY sent_at_ms ASC, id ASC;"
   }
   let row_stmt = sql_prep(db, row_sql)?
   let out : Array[LightListRow] = []
@@ -4808,8 +4845,8 @@ fn query_starred_thread_count(
   active_account_id : Option[String],
 ) -> Result[Int, StoreError] {
   let sql = match active_account_id {
-    Some(_) => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash' AND account_id = ?;"
-    None => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash';"
+    Some(_) => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash' AND folder != 'spam' AND account_id = ?;"
+    None => "SELECT COUNT(DISTINCT thread_id) FROM messages WHERE starred != 0 AND folder != 'trash' AND folder != 'spam';"
   }
   let stmt = sql_prep(db, sql)?
   match active_account_id {
@@ -4919,8 +4956,10 @@ fn load_search_candidate_rows(
     sb.write_string("folder = '"+folder_to_str(folder_from_str(folder_filter)?)+"'")
   }else if active_folder == .Trash {
     sb.write_string("folder = 'trash'")
+  } else if active_folder == .Spam {
+    sb.write_string("folder = 'spam'")
   } else {
-    sb.write_string("folder != 'trash'")
+    sb.write_string("folder != 'trash' AND folder != 'spam'")
   }
   match scoped_account_id {
     Some(_) => sb.write_string(" AND account_id = ?1")

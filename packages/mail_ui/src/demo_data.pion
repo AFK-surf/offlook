@@ -539,7 +539,7 @@ pub fn build_snapshot(
     }
     if keep {
       acct_msgs.push(m)
-      if m.folder != .Trash {
+      if m.folder != .Trash && m.folder != .Spam {
         non_trash_acct_msgs.push(m)
       }
     }
@@ -555,11 +555,20 @@ pub fn build_snapshot(
   let matching_msgs : Array[mail_core::Message] = []
   for m in search_pool {
     if searching {
-      if (active_folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m) {
+      let folder_ok = if query.folder is Some(_) {
+        true
+      } else if active_folder == .Trash {
+        m.folder == .Trash
+      } else if active_folder == .Spam {
+        m.folder == .Spam
+      } else {
+        m.folder != .Trash && m.folder != .Spam
+      }
+      if folder_ok && mail_core::matches_message(query, m) {
         matching_msgs.push(m)
       }
     } else if starred_only {
-      if m.folder != .Trash {
+      if m.folder != .Trash && m.folder != .Spam {
         matching_msgs.push(m)
       }
     } else if m.folder == active_folder {
@@ -619,6 +628,7 @@ pub fn build_snapshot(
   let mut unread_sent = 0
   let mut unread_drafts = 0
   let mut unread_archive = 0
+  let mut unread_spam = 0
   let mut unread_trash = 0
   for m in acct_msgs {
     if m.unread {
@@ -627,6 +637,7 @@ pub fn build_snapshot(
         .Sent => unread_sent = unread_sent + 1
         .Drafts => unread_drafts = unread_drafts + 1
         .Archive => unread_archive = unread_archive + 1
+        .Spam => unread_spam = unread_spam + 1
         .Trash => unread_trash = unread_trash + 1
       }
     }
@@ -664,6 +675,7 @@ pub fn build_snapshot(
       (.Sent, unread_sent),
       (.Drafts, unread_drafts),
       (.Archive, unread_archive),
+      (.Spam, unread_spam),
       (.Trash, unread_trash),
     ],
     unread_by_account,
@@ -1176,6 +1188,50 @@ pub fn build_demo_state(
         selected_tid.v = next_sel
         emit(.SnapshotUpdated(make_snap()))
       }
+      .SpamThreads(tids, is_spam) => {
+        let cur_snap = make_snap()
+        let mut next_sel = selected_tid.v
+        let moved : Array[String] = []
+        let mut prev_folder : mail_core::FolderKind = active_folder.v
+        for tid in tids {
+          for i, t in cur_snap.threads {
+            if t.thread_id == tid {
+              prev_folder = t.folder
+              for mid in t.message_ids {
+                moved.push(mid)
+              }
+              if selected_tid.v == Some(tid) {
+                if i + 1 < cur_snap.threads.length() {
+                  next_sel = Some(cur_snap.threads[i + 1].thread_id)
+                } else if i > 0 {
+                  next_sel = Some(cur_snap.threads[i - 1].thread_id)
+                } else {
+                  next_sel = None
+                }
+              }
+              break
+            }
+          }
+        }
+        if moved.is_empty() {
+          return
+        }
+        let target_folder : mail_core::FolderKind = if is_spam { .Spam } else { .Inbox }
+        let updated : Array[mail_core::Message] = []
+        for m in messages_ref.v {
+          if moved.contains(m.id) {
+            updated.push(mail_core::Message::{ ..m, folder: target_folder })
+          } else {
+            updated.push(m)
+          }
+        }
+        messages_ref.v = updated
+        let (st2, uid) = undo_stack.v.push(.Spam(moved, prev_folder), logical_now_ms.v)
+        undo_stack.v = st2
+        undo_labels.set(uid, if is_spam { "已标为垃圾邮件" } else { "已移回收件箱" })
+        selected_tid.v = next_sel
+        emit(.SnapshotUpdated(make_snap()))
+      }
       .TrashThreads(tids) => {
         let cur_snap = make_snap()
         let mut next_sel = selected_tid.v
@@ -1265,9 +1321,18 @@ pub fn build_demo_state(
             }
           }
           let scope_ok = if searching {
-            (folder == .Trash || m.folder != .Trash) && mail_core::matches_message(query, m)
+            let folder_ok = if query.folder is Some(_) {
+              true
+            } else if folder == .Trash {
+              m.folder == .Trash
+            } else if folder == .Spam {
+              m.folder == .Spam
+            } else {
+              m.folder != .Trash && m.folder != .Spam
+            }
+            folder_ok && mail_core::matches_message(query, m)
           } else if starred_only {
-            m.folder != .Trash
+            m.folder != .Trash && m.folder != .Spam
           } else {
             m.folder == folder
           }

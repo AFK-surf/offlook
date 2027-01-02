@@ -18,6 +18,7 @@ pub struct DraftPayload {
 #derive(Eq)
 pub enum UndoAction {
   Archive(Array[String], FolderKind)
+  Spam(Array[String], FolderKind)
   Trash(Array[String], FolderKind)
   MarkRead(Array[String], Bool)
   SendPending(DraftPayload, Int64)
@@ -96,6 +97,7 @@ pub fn UndoStack::schedule_send(
 fn entry_to_undo_effect(entry : UndoEntry, now_ms : Int64) -> Option[UndoEffect] {
   match entry.action {
     .Archive(ids, prev) => Some(.RestoreFolder(ids, prev))
+    .Spam(ids, prev) => Some(.RestoreFolder(ids, prev))
     .Trash(ids, prev) => Some(.RestoreFolder(ids, prev))
     .MarkRead(ids, prev_unread) => Some(.RestoreUnread(ids, prev_unread))
     .SendPending(draft, deadline_ms) =>

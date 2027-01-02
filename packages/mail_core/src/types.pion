@@ -13,6 +13,7 @@ pub enum FolderKind {
   Sent
   Drafts
   Archive
+  Spam
   Trash
 }
 
@@ -217,6 +218,7 @@ pub fn folder_label(folder : FolderKind) -> String {
     .Sent => "Sent"
     .Drafts => "Drafts"
     .Archive => "Archive"
+    .Spam => "Spam"
     .Trash => "Trash"
   }
 }

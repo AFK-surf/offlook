@@ -137,6 +137,8 @@ pub fn parse_query(input : String) -> SearchQuery {
           folder = Some(.Sent)
         } else if key == "in" && value == "archive" {
           folder = Some(.Archive)
+        } else if key == "in" && (value == "spam" || value == "junk") {
+          folder = Some(.Spam)
         } else if key == "in" && value == "trash" {
           folder = Some(.Trash)
         } else {
