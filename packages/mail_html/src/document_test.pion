@@ -17,7 +17,7 @@ test "render_html_email switches CSP, adds x-dns-prefetch-control, and applies l
   assert_eq(blocked_doc.stripped_tracker_count, 1)
   assert_eq(blocked_doc.referenced_cids, ["sig@example.com"])
   assert_eq(strs::index_of_from(blocked_doc.html, "x-dns-prefetch-control", 0) >= 0, true)
-  assert_eq(strs::index_of_from(blocked_doc.html, "#FAF9F7", 0) >= 0, true)
+  assert_eq(strs::index_of_from(blocked_doc.html, "#FFFFFF", 0) >= 0, true)
   assert_eq(strs::index_of_from(blocked_doc.html, "offlook-light", 0) >= 0, true)
   assert_eq(strs::index_of_from(blocked_doc.html, "img-src 'self' data: https:", 0), -1)
 
@@ -29,7 +29,7 @@ test "render_html_email switches CSP, adds x-dns-prefetch-control, and applies l
   assert_eq(allowed_dark.blocked_remote_images, 0)
   assert_eq(allowed_dark.stripped_tracker_count, 1)
   assert_eq(allowed_dark.referenced_cids, ["sig@example.com"])
-  assert_eq(strs::index_of_from(allowed_dark.html, "#141619", 0) >= 0, true)
+  assert_eq(strs::index_of_from(allowed_dark.html, "#18191B", 0) >= 0, true)
   assert_eq(strs::index_of_from(allowed_dark.html, "#EAECEF", 0) >= 0, true)
   assert_eq(strs::index_of_from(allowed_dark.html, "filter:brightness(0.88)", 0) >= 0, true)
   // Bare `#000` stripped in dark mode so body inherits `#EAECEF`.

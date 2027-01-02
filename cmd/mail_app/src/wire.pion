@@ -7,7 +7,7 @@ import "mail_ui"
 
 ///| Send-clean requests from render thread -> background worker thread.
 pub enum WorkerReq {
-  Command(String)
+  Command(Int64, String)
   BindImap(Int, String, String, String, String)
   BindOAuth(Int, String, String, String, String, String)
   CancelAdd(Int)
@@ -23,7 +23,7 @@ pub enum WorkerReq {
 
 ///| Send-clean responses from background worker thread -> render thread.
 pub enum WorkerResp {
-  Event(String)
+  Event(Int64, String)
   Downloaded(SyncPage)
   AddConnecting(Int, String)
   AddConnected(Int, String)
@@ -32,6 +32,7 @@ pub enum WorkerResp {
   RemoteImgReady(String, String, ImmBytes)
   RemoteImgFailed(String)
   ClearAccountCid(String)
+  AttachmentSaved(String, String)
   NoticeShow(String, String, String, String, Bool)
   NoticeCancel(String)
   SetBadge(Int)
@@ -62,6 +63,7 @@ fn folder_str(f : mail_core::FolderKind) -> String {
     .Sent => "sent"
     .Drafts => "drafts"
     .Archive => "archive"
+    .Spam => "spam"
     .Trash => "trash"
   }
 }
@@ -73,6 +75,8 @@ fn str_folder(s : String) -> mail_core::FolderKind {
     .Drafts
   } else if s == "archive" {
     .Archive
+  } else if s == "spam" {
+    .Spam
   } else if s == "trash" {
     .Trash
   } else {
@@ -296,6 +300,12 @@ pub fn encode_command(cmd : mail_core::AppCommand) -> String {
       json::field("t", json::JsonValue::JStr("archive")),
       json::field("tids", enc_strs(tids)),
     ])
+    .SpamThreads(tids, is_spam) =>
+    json::JsonValue::JObj([
+      json::field("t", json::JsonValue::JStr("spam")),
+      json::field("tids", enc_strs(tids)),
+      json::field("v", json::JsonValue::JBool(is_spam)),
+    ])
     .TrashThreads(tids) =>
     json::JsonValue::JObj([
       json::field("t", json::JsonValue::JStr("trash")),
@@ -392,6 +402,8 @@ pub fn decode_command(raw : String) -> Option[mail_core::AppCommand] {
     Some(.SyncNow(j_opt_str(doc, "id")))
   } else if t == "archive" {
     Some(.ArchiveThreads(j_strs(doc, "tids")))
+  } else if t == "spam" {
+    Some(.SpamThreads(j_strs(doc, "tids"), j_bool(doc, "v")))
   } else if t == "trash" {
     Some(.TrashThreads(j_strs(doc, "tids")))
   } else if t == "set_read" {

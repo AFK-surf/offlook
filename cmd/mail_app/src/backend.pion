@@ -19,6 +19,7 @@ import "strs"
 
 pub let undo_remote_window_ms : Int64 = 5000L
 let max_sync_pages_per_round : Int = 10
+let max_initial_sync_messages : Int = 500
 let max_send_retries : Int = 3
 let max_pending_action_retries : Int = 5
 let max_remote_image_bytes : Int = 10 * 1024 * 1024
@@ -535,6 +536,26 @@ fn AppBackend::record_delivered_notice(self : AppBackend, account_id : String, t
   }
 }
 
+fn extract_gmail_full_cursor_hid(cursor : Option[mail_core::SyncCursor]) -> Option[String] {
+  match cursor {
+    Some(mail_core::SyncCursor::GmailHistory(raw)) => {
+      let trimmed = raw.trim()
+      if !trimmed.starts_with("full:") {
+        return None
+      }
+      let rest = trimmed.slice(5, trimmed.length())
+      match strs::split_once(rest, "|page:") {
+        Some((hid_part, _)) => {
+          let hid = hid_part.trim()
+          if hid != "" { Some(hid) } else { None }
+        }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
 fn AppBackend::current_scope_key(self : AppBackend) -> String {
   let f = if self.starred_only {
     "starred"
@@ -544,6 +565,7 @@ fn AppBackend::current_scope_key(self : AppBackend) -> String {
       .Sent => "sent"
       .Drafts => "drafts"
       .Archive => "archive"
+      .Spam => "spam"
       .Trash => "trash"
     }
   }
@@ -1050,10 +1072,22 @@ pub fn AppBackend::sync_account(
     return Ok(0)
   }
   self.sync_retry_at.remove(account_id)
-  let account = match self.store.get_account(account_id) {
+  let mut account = match self.store.get_account(account_id) {
     Ok(Some(a)) => a
     Ok(None) => return Err("账号不存在：" + account_id)
     Err(e) => return Err(e.message())
+  }
+  // Cap initial full-history pagination at `max_initial_sync_messages` (500): if an account already
+  // has >= 500 messages stored locally and is still holding a resumable `full:<hid>|page:<tok>` cursor,
+  // immediately promote it to incremental `GmailHistory(<hid>)` instead of crawling years of archive.
+  match extract_gmail_full_cursor_hid(account.cursor) {
+    Some(hid) if self.store.count_account_messages(account_id).unwrap_or(0) >= max_initial_sync_messages => {
+      let next_cur = Some(mail_core::SyncCursor::GmailHistory(hid))
+      let _ = self.store.update_cursor(account_id, next_cur, now_ms=now_ms)
+      let _ = self.store.set_account_initial_sync_done(account_id, true, now_ms=now_ms)
+      account = mail_core::Account::{ ..account, cursor: next_cur }
+    }
+    _ => ()
   }
   let _ = self.store.update_sync_status(account_id, .Syncing, now_ms=now_ms)
   emit(.SyncStatusChanged(account_id, .Syncing))
@@ -1074,7 +1108,7 @@ pub fn AppBackend::sync_account(
       let seq = self.next_download
       self.downloads.set(account_id, seq)
       let job = SyncDownload::{
-        account, seq, base_url, token, limit: if account.cursor is None { 5 } else { 20 },
+        account, seq, base_url, token, limit: if account.cursor is None { 5 } else { 20 }, spam_only: false,
       }
       if start(job) {
         return Ok(0)
@@ -1151,13 +1185,44 @@ fn AppBackend::finish_download(
     Ok(Some(a)) => a
     _ => return Ok(0)
   }
-  let batch = match page.unpack() {
+  let mut batch = match page.unpack() {
     Ok(b) => b
     Err(msg) => return self.sync_failed(aid, msg, now_ms, emit)
   }
+  if page.spam_only {
+    let hydrated : Array[mail_core::Message] = []
+    for raw_msg in batch.messages {
+      hydrated.push(hydrate_message_invite(raw_msg, account.email))
+    }
+    if !hydrated.is_empty() {
+      let _ = self.store.upsert_messages(hydrated, now_ms=now_ms)
+    }
+    let _ = self.store.put_meta("spam_backfill:" + aid, now_ms.to_string())
+    let _ = self.store.update_sync_status(aid, .Idle, now_ms=now_ms)
+    emit(.SyncStatusChanged(aid, .Idle))
+    emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    return Ok(hydrated.length())
+  }
+  let mut keep_paging = page.more
+  if keep_paging {
+    let existing = self.store.count_account_messages(aid).unwrap_or(0)
+    if existing + batch.messages.length() >= max_initial_sync_messages {
+      match extract_gmail_full_cursor_hid(batch.next_cursor) {
+        Some(hid) => {
+          batch = mail_proto::SyncBatch::{
+            ..batch,
+            next_cursor: Some(mail_core::SyncCursor::GmailHistory(hid)),
+            has_more: false,
+          }
+          keep_paging = false
+        }
+        None => ()
+      }
+    }
+  }
   let initial_done = self.store.get_account_initial_sync_done(aid).unwrap_or(false)
-  let n = self.apply_sync_page(account, initial_done, batch, !page.more, now_ms, emit)?
-  if page.more {
+  let n = self.apply_sync_page(account, initial_done, batch, !keep_paging, now_ms, emit)?
+  if keep_paging {
     let _ = self.sync_account(aid, now_ms, emit)
   }
   Ok(n)
@@ -1231,6 +1296,57 @@ fn AppBackend::apply_sync_page(
 
   emit(.SnapshotUpdated(self.snapshot(now_ms)))
   Ok(hydrated.length())
+}
+
+///| Backfills or refreshes recent `SPAM` / `junkemail` messages for OAuth accounts without touching `cursor`.
+fn AppBackend::sync_spam_folder(
+  self : AppBackend,
+  only_account_id : Option[String],
+  force : Bool,
+  now_ms : Int64,
+  emit : (mail_core::AppEvent) -> Unit,
+) -> Unit {
+  let start = match self.download {
+    Some(s) => s
+    None => return
+  }
+  let accounts = match self.store.list_accounts() {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  for acc in accounts {
+    if only_account_id is Some(target) && acc.id != target {
+      continue
+    }
+    if acc.provider == .Imap || self.downloads.contains(acc.id) {
+      continue
+    }
+    if !force && self.store.timestamp("spam_backfill:" + acc.id) > 0L {
+      continue
+    }
+    let provider = match self.build_provider(acc, now_ms) {
+      Ok(p) => p
+      Err(_) => continue
+    }
+    let (token, base_url) = match provider {
+      .Gmail(p) => (p.config.access_token, p.config.base_url)
+      .Graph(p) => (p.config.access_token, p.config.base_url)
+      .ImapSmtp(_) => continue
+    }
+    self.next_download = self.next_download + 1
+    let seq = self.next_download
+    self.downloads.set(acc.id, seq)
+    let _ = self.store.update_sync_status(acc.id, .Syncing, now_ms=now_ms)
+    emit(.SyncStatusChanged(acc.id, .Syncing))
+    let job = SyncDownload::{
+      account: acc, seq, base_url, token, limit: 25, spam_only: true,
+    }
+    if !start(job) {
+      self.downloads.remove(acc.id)
+      let _ = self.store.update_sync_status(acc.id, .Idle, now_ms=now_ms)
+      emit(.SyncStatusChanged(acc.id, .Idle))
+    }
+  }
 }
 
 ///| Syncs all accounts (or one specific account); single-account errors never block siblings.
@@ -1601,7 +1717,7 @@ pub fn AppBackend::tick(
     let mut first_err : Option[mail_proto::ProtoError] = None
     match self.store.get_account(pa.account_id) {
       Ok(Some(acc)) => {
-        if acc.provider == .Imap && (pa.action == "archive" || pa.action == "trash") {
+        if acc.provider == .Imap && (pa.action == "archive" || pa.action == "trash" || pa.action == "spam" || pa.action == "unspam") {
           match self.store.pending_read_block_until_ms(pa.account_id, pa.remote_ids) {
             Ok(Some(until_ms)) => {
               let defer_to = if until_ms > now_ms + 1L { until_ms } else { now_ms + 1L }
@@ -1618,6 +1734,8 @@ pub fn AppBackend::tick(
               let res = match pa.action {
                 "archive" => prov.archive_message(mid)
                 "trash" => prov.trash_message(mid)
+                "spam" => prov.spam_message(mid)
+                "unspam" => prov.unspam_message(mid)
                 "star" | "unstar" => prov.set_starred(mid, pa.action == "star")
                 _ => Err(mail_proto::ProtoError::InvalidConfig("未知操作"))
               }
@@ -1795,6 +1913,9 @@ pub fn AppBackend::handle_command(
       self.active_folder = folder
       self.selected_thread_id = self.selected_by_scope.get(self.current_scope_key())
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
+      if folder == .Spam {
+        self.sync_spam_folder(self.active_account_id, false, now_ms, emit)
+      }
     }
     .SelectStarred(on) => {
       self.starred_only = on
@@ -1828,7 +1949,13 @@ pub fn AppBackend::handle_command(
       self.search_text = q
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }
-    .SyncNow(aid) => self.sync_all(aid, now_ms, emit)
+    .SyncNow(aid) => {
+      if self.active_folder == .Spam {
+        self.sync_spam_folder(aid, true, now_ms, emit)
+      } else {
+        self.sync_all(aid, now_ms, emit)
+      }
+    }
     .ArchiveThreads(tids) => {
       let targets : Array[(String, String)] = []
       for tid in tids {
@@ -1864,6 +1991,44 @@ pub fn AppBackend::handle_command(
           }
         }
         Err(e) => emit(.ErrorRaised("归档失败：" + e.message()))
+      }
+      emit(.SnapshotUpdated(self.snapshot(now_ms)))
+    }
+    .SpamThreads(tids, is_spam) => {
+      let targets : Array[(String, String)] = []
+      for tid in tids {
+        self.notifier.cancel_notice(tid)
+        match self.store.get_thread_message_ids(tid) {
+          Ok(pairs) => {
+            for p in pairs {
+              targets.push(p)
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      let act = if is_spam { "spam" } else { "unspam" }
+      match self.store.spam_threads(tids, is_spam, now_ms=now_ms, undo_ttl_ms=undo_remote_window_ms) {
+        Ok(uid) =>
+        if uid > 0L {
+          let grouped = group_targets_by_account(targets)
+          for aid in grouped.keys() {
+            match grouped.get(aid) {
+              Some(mids) => {
+                let _ = self.store.enqueue_pending_action(
+                  uid,
+                  aid,
+                  act,
+                  mids,
+                  now_ms + undo_remote_window_ms,
+                  now_ms,
+                )
+              }
+              None => ()
+            }
+          }
+        }
+        Err(e) => emit(.ErrorRaised((if is_spam { "标记垃圾邮件失败：" } else { "移回收件箱失败：" }) + e.message()))
       }
       emit(.SnapshotUpdated(self.snapshot(now_ms)))
     }

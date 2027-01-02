@@ -133,11 +133,18 @@ pub fn sidebar_pane(
     }))
     .shrink(view::Live::Is(0.0))
     .min_height(view::Live::Is(Some(0.0)))
-    .padding(view::Live::Is((12.0, 14.0, 12.0, 12.0)))
-    .gap(view::Live::Is(12.0))
+    .padding(view::Live::By(fn() {
+      let top = if !in_drawer && ui::window_keys_left_now() && !ui::full_screen() {
+        36.0
+      } else {
+        10.0
+      }
+      (12.0, top, 12.0, 10.0)
+    }))
+    .gap(view::Live::Is(10.0))
     .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="邮箱导航"))))
 
-    // Top brand header: Offlook F1 mark + wordmark + quiet sync trigger
+    // Top brand header: Offlook F1 mark + wordmark + quiet sync trigger (doubles as window drag strip)
     let _ = side.box(fn(brand : view::View) -> Unit {
       let _ = brand
       .row(view::Live::Is(true))
@@ -145,6 +152,7 @@ pub fn sidebar_pane(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::Is((4.0, 2.0, 2.0, 2.0)))
       .gap(view::Live::Is(10.0))
+      .moves_window(view::Live::Is(true))
 
       offlook_app_icon(brand, size=24.0)
 
@@ -272,6 +280,16 @@ pub fn sidebar_pane(
             comma_icons::outlined_archive_1,
             fn() { !state.effective_starred_only() && state.effective_folder() == .Archive },
             fn() { state.select_folder(.Archive) },
+          )
+
+          // 垃圾邮件
+          sidebar_folder_row(
+            folders,
+            "垃圾邮件",
+            comma_icons::outlined_exclamation_triangle,
+            fn() { !state.effective_starred_only() && state.effective_folder() == .Spam },
+            fn() { state.select_folder(.Spam) },
+            count=fn() { folder_unread_count(state.snapshot.get(), .Spam) },
           )
 
           // 回收站

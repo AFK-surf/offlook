@@ -21,6 +21,7 @@ pub struct GmailConfig {
   pub base_url : String
   pub timeout_ms : Int
   pub max_history_pages : Int
+  pub initial_sync_days : Int
   pub tls : TlsOptions
 }
 
@@ -34,6 +35,7 @@ pub fn GmailConfig::new(
   base_url~ : String = GMAIL_DEFAULT_BASE_URL,
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
   max_history_pages~ : Int = GMAIL_MAX_PAGES,
+  initial_sync_days~ : Int = 90,
 ) -> GmailConfig {
   GmailConfig::{
     account_id,
@@ -43,6 +45,7 @@ pub fn GmailConfig::new(
     base_url: strs::trim_suffix(base_url, "/"),
     timeout_ms,
     max_history_pages,
+    initial_sync_days,
     tls,
   }
 }
@@ -264,6 +267,7 @@ fn gmail_map_labels(labels : Array[String]) -> (mail_core::FolderKind, Bool, Boo
   let mut has_inbox = false
   let mut has_sent = false
   let mut has_draft = false
+  let mut has_spam = false
   let mut has_trash = false
   let mut unread = false
   let mut starred = false
@@ -274,6 +278,8 @@ fn gmail_map_labels(labels : Array[String]) -> (mail_core::FolderKind, Bool, Boo
       has_sent = true
     } else if l == "DRAFT" {
       has_draft = true
+    } else if l == "SPAM" {
+      has_spam = true
     } else if l == "TRASH" {
       has_trash = true
     } else if l == "UNREAD" {
@@ -284,6 +290,8 @@ fn gmail_map_labels(labels : Array[String]) -> (mail_core::FolderKind, Bool, Boo
   }
   let folder = if has_trash {
     mail_core::FolderKind::Trash
+  } else if has_spam {
+    mail_core::FolderKind::Spam
   } else if has_draft {
     mail_core::FolderKind::Drafts
   } else if has_sent && !has_inbox {
@@ -498,6 +506,10 @@ fn GmailProvider::gmail_full_sync(
     let rem = limit - messages.length()
     let qp = url::QueryParams::new()
     qp.append("maxResults", rem.to_string())
+    qp.append("includeSpamTrash", "true")
+    if self.config.initial_sync_days > 0 {
+      qp.append("q", "newer_than:" + self.config.initial_sync_days.to_string() + "d")
+    }
     match page_token {
       Some(tok) => qp.append("pageToken", tok)
       None => ()
@@ -776,6 +788,69 @@ pub fn GmailProvider::archive_message(
   remote_id : String,
 ) -> Result[Unit, ProtoError] {
   self.gmail_modify_labels(remote_id, [], ["INBOX"])
+}
+
+///| Marks a Gmail message as Spam (`add=["SPAM"]`, `remove=["INBOX"]`).
+pub fn GmailProvider::spam_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.gmail_modify_labels(remote_id, ["SPAM"], ["INBOX"])
+}
+
+///| Marks a Gmail message as Not Spam (`add=["INBOX"]`, `remove=["SPAM"]`).
+pub fn GmailProvider::unspam_message(
+  self : GmailProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.gmail_modify_labels(remote_id, ["INBOX"], ["SPAM"])
+}
+
+///| Fetches recent messages directly from Gmail's `SPAM` label without altering `historyId` cursor.
+pub fn GmailProvider::fetch_spam_messages(
+  self : GmailProvider,
+  max_results : Int,
+) -> Result[Array[mail_core::Message], ProtoError] {
+  let limit = if max_results > 0 { max_results } else { 25 }
+  let qp = url::QueryParams::new()
+  qp.append("labelIds", "SPAM")
+  qp.append("includeSpamTrash", "true")
+  qp.append("maxResults", limit.to_string())
+  let path = "/gmail/v1/users/me/messages?" + qp.to_string()
+  let resp = self.gmail_request("GET", path, "")?
+  if resp.status < 200 || resp.status >= 300 {
+    return Err(ProtoError::Http(resp.status, resp.body.to_string()))
+  }
+  let doc = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(ProtoError::Parse("invalid gmail spam list JSON: " + e))
+  }
+  let messages : Array[mail_core::Message] = []
+  match json::obj_get(doc, "messages") {
+    Some(mv) =>
+    match json::as_arr(mv) {
+      Some(items) => {
+        for item in items {
+          if messages.length() >= limit {
+            break
+          }
+          let mid = match json::obj_get(item, "id") {
+            Some(v) => json::as_str(v).unwrap_or("")
+            None => ""
+          }
+          if mid != "" {
+            match self.gmail_fetch_message(mid)? {
+              Some((msg, _)) => messages.push(mail_core::Message::{ ..msg, folder: .Spam })
+              None => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  Ok(messages)
 }
 
 ///| Moves a Gmail message to Trash via `/messages/{id}/trash`.

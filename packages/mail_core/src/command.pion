@@ -47,6 +47,7 @@ pub fn MailboxSnapshot::empty() -> MailboxSnapshot {
       (.Sent, 0),
       (.Drafts, 0),
       (.Archive, 0),
+      (.Spam, 0),
       (.Trash, 0),
     ],
     unread_by_account: [],
@@ -63,6 +64,7 @@ pub enum AppCommand {
   SetSearch(String)
   SyncNow(Option[String])
   ArchiveThreads(Array[String])
+  SpamThreads(Array[String], Bool)
   TrashThreads(Array[String])
   SetRead(Array[String], Bool)
   MarkAllRead(FolderKind, Option[String], String, Int64)

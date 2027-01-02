@@ -115,7 +115,7 @@ fn wrap_document_shell(body_html : String, csp : String, theme : ThemeMode) -> S
 fn build_theme_css(theme : ThemeMode) -> String {
   let common = "*,*::before,*::after{box-sizing:border-box}" +
   "html,body{margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.65;-webkit-font-smoothing:antialiased}" +
-  ".offlook-body{max-width:740px;margin:0 auto;padding:20px 24px 36px;word-break:break-word;overflow-wrap:anywhere}" +
+  ".offlook-body{max-width:880px;margin:0;padding:8px 4px 20px;word-break:break-word;overflow-wrap:anywhere}" +
   "p{margin:0 0 12px}" +
   "h1,h2,h3,h4{margin:18px 0 8px;font-weight:600;line-height:1.35}" +
   "ul,ol{margin:0 0 12px;padding-left:22px}" +
@@ -130,13 +130,13 @@ fn build_theme_css(theme : ThemeMode) -> String {
   "blockquote{margin:8px 0;padding-left:12px;border-left:2px solid var(--offlook-border);color:var(--offlook-muted)}"
   match theme {
     .Light =>
-    ":root{color-scheme:light;--offlook-bg:#FAF9F7;--offlook-fg:#1F2328;--offlook-muted:#57606A;--offlook-border:#E5E4E0;--offlook-surface-2:#F0EFEA;--offlook-link:#2563EB}" +
+    ":root{color-scheme:light;--offlook-bg:#FFFFFF;--offlook-fg:#1F2328;--offlook-muted:#57606A;--offlook-border:#E4E7EC;--offlook-surface-2:#F4F5F7;--offlook-link:#2563EB}" +
     "body{background:var(--offlook-bg);color:var(--offlook-fg)}" +
     "a{color:var(--offlook-link);text-decoration:none}a:hover{text-decoration:underline}" +
     "pre{background:var(--offlook-surface-2)}" +
     common
     .Dark =>
-    ":root{color-scheme:dark;--offlook-bg:#141619;--offlook-fg:#EAECEF;--offlook-muted:#9AA1AA;--offlook-border:#2A2E35;--offlook-surface-2:#1D2026;--offlook-link:#60A5FA}" +
+    ":root{color-scheme:dark;--offlook-bg:#18191B;--offlook-fg:#EAECEF;--offlook-muted:#9AA1AA;--offlook-border:#2A2E35;--offlook-surface-2:#222429;--offlook-link:#60A5FA}" +
     "body{background:var(--offlook-bg);color:var(--offlook-fg)}" +
     "a{color:var(--offlook-link);text-decoration:none}a:hover{text-decoration:underline}" +
     "pre{background:var(--offlook-surface-2)}" +

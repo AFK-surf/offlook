@@ -29,6 +29,7 @@ pub fn folder_to_str(f : mail_core::FolderKind) -> String {
     .Sent => "sent"
     .Drafts => "drafts"
     .Archive => "archive"
+    .Spam => "spam"
     .Trash => "trash"
   }
 }
@@ -42,6 +43,8 @@ fn folder_from_str(s : String) -> Result[mail_core::FolderKind, StoreError] {
     Ok(.Drafts)
   } else if s == "archive" {
     Ok(.Archive)
+  } else if s == "spam" {
+    Ok(.Spam)
   } else if s == "trash" {
     Ok(.Trash)
   } else {

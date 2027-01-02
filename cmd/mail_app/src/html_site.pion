@@ -252,8 +252,37 @@ pub fn serve_email_site_request(
   site_error(404, "not found")
 }
 
-///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site`.
-///| Mounts once per message and reloads in place on `allow_remote_images`, theme, or `media_rev` updates.
+fn estimate_html_body_height(msg : mail_core::Message, allow_images : Bool) -> Double {
+  let html = match msg.body_html {
+    Some(h) => h
+    None => return 200.0
+  }
+  let plain_len = msg.body_text.trim().length()
+  let mut line_breaks = 1
+  for _ in msg.body_text.split("\n") {
+    line_breaks = line_breaks + 1
+  }
+  let lower = strs::to_ascii_lower(html)
+  let mut img_count = 0
+  let mut pos = 0
+  while pos + 4 < lower.length() {
+    let idx = strs::index_of_from(lower, "<img", pos)
+    if idx < 0 {
+      break
+    }
+    img_count = img_count + 1
+    pos = idx + 4
+  }
+  let has_table = strs::index_of_from(lower, "<table", 0) >= 0
+  let text_h = (plain_len.to_double() / 48.0 + line_breaks.to_double()) * 22.0 + 48.0
+  let img_h = if allow_images { img_count.to_double() * 140.0 } else { img_count.to_double() * 24.0 }
+  let table_bonus = if has_table { 120.0 } else { 0.0 }
+  let est = text_h + img_h + table_bonus
+  if est < 180.0 { 180.0 } else { est }
+}
+
+///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site` for HTML
+///| messages and pure GPU `mail_ui::default_message_body` for plain-text messages.
 pub fn offlook_html_body_slot(
   is_dark_fn : () -> Bool,
   media_rev_fn : () -> Int,
@@ -268,63 +297,85 @@ pub fn offlook_html_body_slot(
       images_allowed : () -> Bool,
       on_open_link : (String) -> Unit,
     ) -> Unit {
-      let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
-        let msg = signals::untracked(msg_fn)
-        let allow_img = signals::untracked(images_allowed)
-        let dark = signals::untracked(is_dark_fn)
-        let resp = serve_email_site_request(
-          req.path,
-          msg,
-          allow_img,
-          dark,
-          load_cid,
-          register_rimg=register_rimg,
-          load_rimg=load_rimg,
-        )
-        let headers : Array[(String, String)] = [
-          ("Content-Type", resp.content_type),
-          ("Cache-Control", "no-store"),
-          ("X-Content-Type-Options", "nosniff"),
-        ]
-        if resp.content_type.starts_with("text/html") {
-          headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
-        }
-        reply.head(resp.status, headers)
-        if resp.body.length() > 0 {
-          reply.chunk(resp.body)
-        }
-        reply.end()
-      }
-      let leave = fn(href : String) -> Unit {
-        if is_allowed_external_url(href) {
-          on_open_link(href)
-        }
-      }
-      let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
-      let host = ui::native(parent, nv)
-      let _ = host
-      .fills_across(view::Live::Is(true))
-      .min_height(view::Live::Is(Some(360.0)))
-      .height(view::Live::Is(Some(480.0)))
-
-      // Reload the sandboxed site in place when remote-image permission, theme, body, or async
-      // `/cid/` / `/rimg/` cache revision changes without tearing down the mounted NativeView.
-      parent.reacts(
+      parent.pick(
         fn() {
-          let m = msg_fn()
-          let img = images_allowed()
-          let dark = is_dark_fn()
-          let rev = media_rev_fn()
-          let has_html = match m.body_html {
-            Some(h) => h.length()
-            None => 0
+          match msg_fn().body_html {
+            Some(h) => h.trim() != ""
+            None => false
           }
-          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + has_html.to_string() + "|" + rev.to_string()
         },
-        fn(_key : String) -> Unit {
-          nv.reload(bypass_cache=true)
+        fn(slot : view::View, has_html : Bool) -> Unit {
+          if !has_html {
+            mail_ui::default_message_body(slot, msg_fn, images_allowed, on_open_link)
+            return
+          }
+          let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+            let msg = signals::untracked(msg_fn)
+            let allow_img = signals::untracked(images_allowed)
+            let dark = signals::untracked(is_dark_fn)
+            let resp = serve_email_site_request(
+              req.path,
+              msg,
+              allow_img,
+              dark,
+              load_cid,
+              register_rimg=register_rimg,
+              load_rimg=load_rimg,
+            )
+            let headers : Array[(String, String)] = [
+              ("Content-Type", resp.content_type),
+              ("Cache-Control", "no-store"),
+              ("X-Content-Type-Options", "nosniff"),
+            ]
+            if resp.content_type.starts_with("text/html") {
+              headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
+            }
+            reply.head(resp.status, headers)
+            if resp.body.length() > 0 {
+              reply.chunk(resp.body)
+            }
+            reply.end()
+          }
+          let leave = fn(href : String) -> Unit {
+            if is_allowed_external_url(href) {
+              on_open_link(href)
+            }
+          }
+          let nv = ui::NativeView::site("/", serve, leave=leave, bridged=false)
+          nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
+          let host = ui::native(slot, nv)
+          let _ = host
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::By(fn() {
+            let m = msg_fn()
+            let est = estimate_html_body_height(m, images_allowed())
+            let wh = ui::window_size_now().1
+            let viewport_fill = if wh > 320.0 { wh - 168.0 } else { 560.0 }
+            let target = if est < viewport_fill { est } else { viewport_fill }
+            Some(if target < 200.0 { 200.0 } else { target })
+          }))
+
+          slot.reacts(
+            fn() {
+              let m = msg_fn()
+              let img = images_allowed()
+              let dark = is_dark_fn()
+              let rev = media_rev_fn()
+              let hlen = match m.body_html {
+                Some(h) => h.length()
+                None => 0
+              }
+              m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string() + "|" + rev.to_string()
+            },
+            fn(_key : String) -> Unit {
+              nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
+              nv.reload(bypass_cache=true)
+            },
+            at_start=false,
+          )
         },
-        at_start=false,
+        at_once=true,
+        contents=true,
       )
     },
   )

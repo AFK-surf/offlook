@@ -170,7 +170,7 @@ fn schedule_repeating(root : view::View, ms : Double, tick : () -> Unit) -> Unit
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   host::install()
-  hostapi::window_setup(120.0, 80.0, 1280.0, 800.0, inset=false)
+  hostapi::window_setup(120.0, 80.0, 1280.0, 800.0, inset=true)
 
   if has_demo_flag(args) {
     ui::run("Offlook", mail_ui::app_root, theme=mail_ui::comma_theme)
@@ -206,6 +206,7 @@ pub fn main(world : World) -> Int {
     let notice_bridge = NoticeSink::new()
     let last_badge : signals::Ref[Int] = signals::ref_new(-1)
     let cancelled_add_seqs : Array[Int] = []
+    let mut latest_client_seq : Int64 = 0L
     let backend = match
     AppBackend::open(
       bg_dir,
@@ -217,7 +218,7 @@ pub fn main(world : World) -> Int {
     ) {
       Ok(b) => b
       Err(err_msg) => {
-        ctx.emit(.Event(encode_event(.ErrorRaised(err_msg))))
+        ctx.emit(.Event(0L, encode_event(.ErrorRaised(err_msg))))
         return
       }
     }
@@ -235,24 +236,29 @@ pub fn main(world : World) -> Int {
     })
     // Local-first startup: emit initial SQLite snapshot immediately before any network sync (P1-7).
     let init_now = clock_now_ms(bg_world)
-    backend.poll_external(init_now,fn(ev){ctx.emit(.Event(encode_event(ev)))})
+    backend.poll_external(init_now,fn(ev){ctx.emit(.Event(0L, encode_event(ev)))})
     let init_snap = backend.snapshot(init_now)
-    ctx.emit(.Event(encode_event(.SnapshotUpdated(init_snap))))
+    ctx.emit(.Event(0L, encode_event(.SnapshotUpdated(init_snap))))
     flush_worker_notices(notice_bridge, last_badge, fn(r) { ctx.emit(r) })
     if !init_snap.accounts.is_empty() {
       backend.sync_all(None, init_now, fn(ev) {
-        ctx.emit(.Event(encode_event(ev)))
+        ctx.emit(.Event(0L, encode_event(ev)))
       })
       flush_worker_notices(notice_bridge, last_badge, fn(r) { ctx.emit(r) })
     }
 
     ctx.run_loop(fn(req : WorkerReq, reply : (WorkerResp) -> Unit) -> Unit {
       let now_ms = clock_now_ms(bg_world)
+      match req {
+        .Command(seq, _) => if seq > latest_client_seq { latest_client_seq = seq }
+        _ => ()
+      }
+      let cur_seq = latest_client_seq
       let emit_ev = fn(ev : mail_core::AppEvent) -> Unit {
-        reply(.Event(encode_event(ev)))
+        reply(.Event(cur_seq, encode_event(ev)))
       }
       match req {
-        .Command(raw_json) =>
+        .Command(_, raw_json) =>
         match decode_command(raw_json) {
           Some(cmd) => {
             backend.handle_command(cmd, now_ms, emit_ev)
@@ -315,7 +321,13 @@ pub fn main(world : World) -> Int {
           Err(_) => reply(.RemoteImgFailed(token))
         }
         .SaveAttachment(aid, mid, att_id, fname) => {
-          let _ = backend.save_attachment(aid, mid, att_id, fname, bg_downloads_dir, now_ms, emit_ev)
+          match backend.save_attachment(aid, mid, att_id, fname, bg_downloads_dir, now_ms, emit_ev) {
+            Ok(saved_name) => {
+              let full_path = mail_core::data_path(bg_downloads_dir, saved_name)
+              reply(.AttachmentSaved(full_path, saved_name))
+            }
+            Err(_) => ()
+          }
         }
       }
       flush_worker_notices(notice_bridge, last_badge, reply)
@@ -407,10 +419,15 @@ pub fn main(world : World) -> Int {
     let state = mail_ui::MailUiState::new(
       snapshot=snap_sig,
       on_command=fn(cmd : mail_core::AppCommand) -> Unit {
-        let _ = worker.send(.Command(encode_command(cmd)))
+        let seq = match state_ref.v {
+          Some(st) => st.nav_seq.v
+          None => 0L
+        }
+        let _ = worker.send(.Command(seq, encode_command(cmd)))
       },
       callbacks=cbs,
     )
+    state.seq_fenced.v = true
     let has_updater = match updates {
       Some(cfg) => {
         start_updates(app_world, cfg, root, state)
@@ -461,10 +478,10 @@ pub fn main(world : World) -> Int {
     worker.bind_in(root, fn(resp : WorkerResp) -> Unit {
       match resp {
         .Downloaded(page) => { let _ = worker.send(.Downloaded(page)) }
-        .Event(raw) =>
+        .Event(resp_seq, raw) =>
         match decode_event(raw) {
           Some(ev) => {
-            state.apply_event(ev)
+            state.apply_event(ev, client_seq=resp_seq)
             if ev is .SnapshotUpdated(_) {
               on_tray_snapshot_updated(state, tray_rt)
             }
@@ -503,6 +520,15 @@ pub fn main(world : World) -> Int {
           for k in kept {
             cid_order.push(k)
           }
+        }
+        .AttachmentSaved(full_path, saved_name) => {
+          state.notices.show(
+            fn() { "已保存 " + saved_name },
+            ms=5000.0,
+            id="offlook-toast",
+            action_label="打开文件夹",
+            on_action=fn() { let _ = hostapi::reveal_file(full_path) },
+          )
         }
         .NoticeShow(tag, title, body, opens, silent) =>
         host_show_notice(tag, title, body, opens, silent=silent)

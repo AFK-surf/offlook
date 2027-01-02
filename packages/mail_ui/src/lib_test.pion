@@ -2669,3 +2669,99 @@ test "UX Phase 1: 0ms optimistic sidebar/thread navigation, cross-folder Starred
   assert_comma_clean(t, "manage-accounts-reauth")
   t.dispose()
 }
+
+test "UX Phase 2: default-hidden reply bar, monotonic nav_seq race fence, Spam folder, and multi-select batch toolbar" {
+  // 1. Monotonic `nav_seq` fence blocks ABA nav races (`Drafts -> Archive -> Drafts`) and background-sync snapshots
+  let base_snap = demo_snapshot()
+  let fenced = MailUiState::new(
+    snapshot=signals::signal(base_snap),
+    on_command=fn(_) { () },
+    theme_mode=signals::signal(ThemeMode::Light),
+    now_ms=fn() { demo_anchor_ms },
+  )
+  fenced.seq_fenced.v = true
+  let tf = make_tester(fenced, body_slot=demo_body_slot())
+  step_frames(tf)
+
+  // Default state: quick reply input MUST NOT be rendered until explicitly opened
+  assert(fenced.reply_open_for.untracked() is None)
+  assert_not_contains_text(tf, "收起回复")
+  assert_not_contains_text(tf, "展开写信")
+  assert_comma_clean(tf, "phase2-default-no-reply-bar")
+
+  // Rapid ABA clicks: Drafts (seq 1) -> Archive (seq 2) -> Drafts (seq 3)
+  tf.tap_text("草稿")
+  assert(fenced.nav_seq.v == 1L)
+  tf.tap_text("归档")
+  assert(fenced.nav_seq.v == 2L)
+  tf.tap_text("草稿")
+  assert(fenced.nav_seq.v == 3L)
+  assert(fenced.effective_folder_untracked() == .Drafts)
+
+  // Stale response from seq 1 (Drafts) arrives first -> MUST NOT clear pending_nav!
+  let drafts_snap = mail_core::MailboxSnapshot::{ ..base_snap, active_folder: .Drafts, threads: [], selected_thread_id: None, active_messages: [] }
+  let archive_snap = mail_core::MailboxSnapshot::{ ..base_snap, active_folder: .Archive, threads: [], selected_thread_id: None, active_messages: [], synced_message_count: 42 }
+  fenced.apply_event(.SnapshotUpdated(drafts_snap), client_seq=1L)
+  // Stale response from seq 2 (Archive) arrives next -> MUST NOT flash UI back to Archive, while still updating synced count!
+  fenced.apply_event(.SnapshotUpdated(archive_snap), client_seq=2L)
+  step_frames(tf)
+  assert(fenced.effective_folder_untracked() == .Drafts)
+  assert(fenced.snapshot.untracked().synced_message_count == 42)
+  // Authoritative seq 3 arrives -> commits Drafts cleanly
+  fenced.apply_event(.SnapshotUpdated(mail_core::MailboxSnapshot::{ ..drafts_snap, synced_message_count: 42 }), client_seq=3L)
+  step_frames(tf)
+  assert(fenced.effective_folder_untracked() == .Drafts)
+  tf.dispose()
+
+  // 2. Reply bar open/close + saved draft `继续回复` + Spam (`垃圾邮件`) + Multi-select batch actions
+  let state = MailUiState::demo(theme_mode=ThemeMode::Light)
+  let t = make_tester(state, body_slot=demo_body_slot())
+  step_frames(t)
+  assert_contains_text(t, "垃圾邮件")
+  assert_not_contains_text(t, "展开写信")
+
+  // Press R -> opens reply bar; type draft -> Esc hides reply bar and shows `继续回复` in top toolbar
+  t.key(ui::key_of_char('r'))
+  step_frames(t)
+  assert_contains_text(t, "展开写信")
+  state.reply_field.set("先暂存不发")
+  t.key(ui::key_escape)
+  step_frames(t)
+  assert(state.reply_open_for.untracked() is None)
+  assert_not_contains_text(t, "展开写信")
+  assert_contains_text(t, "继续回复")
+  assert_comma_clean(t, "phase2-collapsed-reply-draft")
+
+  // Clear that draft, then mark active thread as Spam via `!` -> verify it moves to `垃圾邮件` and can be rescued via `非垃圾邮件`
+  let inbox_before = state.visible_threads_untracked().length()
+  let spam_tid = state.visible_threads_untracked()[0].thread_id
+  t.key(ui::key_of_char('!'))
+  step_frames(t)
+  assert(state.visible_threads_untracked().length() == inbox_before - 1)
+  t.tap_text("垃圾邮件")
+  step_frames(t)
+  assert(state.visible_threads_untracked().length() == 1)
+  assert(state.visible_threads_untracked()[0].thread_id == spam_tid)
+  assert_contains_text(t, "非垃圾邮件")
+  t.tap_text("非垃圾邮件")
+  step_frames(t)
+  assert(state.visible_threads_untracked().is_empty())
+  t.tap_text("收件箱")
+  step_frames(t)
+  assert(state.visible_threads_untracked().length() == inbox_before)
+
+  // Multi-select via Shift-click range -> shows `已选 2 封` batch toolbar -> batch archive
+  let vis = state.visible_threads_untracked()
+  assert(vis.length() >= 2)
+  state.click_thread_row(vis[0].thread_id, 0)
+  state.click_thread_row(vis[1].thread_id, ui::mod_shift_key)
+  step_frames(t)
+  assert(state.selected_thread_ids.untracked().length() == 2)
+  assert_contains_text(t, "已选 2 封")
+  assert_comma_clean(t, "phase2-multiselect-batch")
+  state.archive_selected()
+  step_frames(t)
+  assert(state.selected_thread_ids.untracked().is_empty())
+  assert(state.visible_threads_untracked().length() == inbox_before - 2)
+  t.dispose()
+}

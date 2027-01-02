@@ -135,6 +135,7 @@ pub struct ImapSmtpConfig {
   pub auth : ImapSmtpAuth
   pub inbox_folder : String
   pub archive_folder : String
+  pub spam_folder : String
   pub trash_folder : String
   pub timeout_ms : Int
   pub max_literal_bytes : Int
@@ -151,6 +152,7 @@ pub fn ImapSmtpConfig::new(
   account_name~ : String = "",
   inbox_folder~ : String = "INBOX",
   archive_folder~ : String = "Archive",
+  spam_folder~ : String = "Junk",
   trash_folder~ : String = "Trash",
   timeout_ms~ : Int = DEFAULT_TIMEOUT_MS,
   max_literal_bytes~ : Int = MAX_LITERAL_BYTES,
@@ -163,6 +165,7 @@ pub fn ImapSmtpConfig::new(
     auth,
     inbox_folder,
     archive_folder,
+    spam_folder,
     trash_folder,
     timeout_ms,
     max_literal_bytes,
@@ -939,6 +942,22 @@ pub fn ImapSmtpProvider::trash_message(
   remote_id : String,
 ) -> Result[Unit, ProtoError] {
   self.imap_move_to_folder(remote_id, self.config.trash_folder)
+}
+
+///| Moves an IMAP message into `spam_folder` via `UID MOVE` (or safe `UID COPY` + `\Deleted` + `UID EXPUNGE`).
+pub fn ImapSmtpProvider::spam_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.imap_move_to_folder(remote_id, self.config.spam_folder)
+}
+
+///| Moves an IMAP message out of `spam_folder` back into `inbox_folder`.
+pub fn ImapSmtpProvider::unspam_message(
+  self : ImapSmtpProvider,
+  remote_id : String,
+) -> Result[Unit, ProtoError] {
+  self.imap_move_to_folder(remote_id, self.config.inbox_folder)
 }
 
 ///| Updates the `\Seen` flag on an IMAP message via `UID STORE` after verifying `UIDVALIDITY`.

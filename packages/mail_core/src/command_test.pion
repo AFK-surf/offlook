@@ -3,8 +3,9 @@ test "MailboxSnapshot::empty initializes all standard folders" {
   assert_eq(snap.active_folder, .Inbox)
   assert_eq(snap.accounts.length(), 0)
   assert_eq(snap.threads.length(), 0)
-  assert_eq(snap.unread_by_folder.length(), 5)
+  assert_eq(snap.unread_by_folder.length(), 6)
   assert_eq(folder_label(.Archive), "Archive")
+  assert_eq(folder_label(.Spam), "Spam")
 }
 
 test "AppCommand and AppEvent variants preserve values" {

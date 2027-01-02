@@ -99,11 +99,13 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .key_context("MailSearch")
       .gap(view::Live::Is(8.0))
+      .moves_window(view::Live::Is(true))
       .padding(view::Live::By(fn() {
         if is_narrow_window() {
-          (10.0, 10.0, 10.0, 8.0)
+          let top = if ui::window_keys_left_now() && !ui::full_screen() { 34.0 } else { 8.0 }
+          (10.0, top, 10.0, 6.0)
         } else {
-          (14.0, 14.0, 14.0, 8.0)
+          (12.0, 8.0, 12.0, 6.0)
         }
       }))
 
@@ -279,6 +281,81 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
     update_banner(panel, state)
     agent_banner(panel, state)
 
+    // Multi-selection batch action bar (shown when 2+ threads are selected via Ctrl/⌘-click or Shift-click)
+    panel.pick(
+      fn() { state.selected_thread_ids.get().length() > 1 },
+      fn(batch_slot : view::View, show_batch : Bool) -> Unit {
+        if show_batch {
+          let _ = batch_slot.box(fn(wrap : view::View) -> Unit {
+            let _ = wrap
+            .fills_across(view::Live::Is(true))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
+
+            let _ = wrap.box(fn(bar : view::View) -> Unit {
+              let _ = bar
+              .fills_across(view::Live::Is(true))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((10.0, 4.0, 6.0, 4.0)))
+              .gap(view::Live::Is(4.0))
+              .radius(view::Live::Is(comma_tokens::radius_md))
+              .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              .edge(view::Live::By(fn() { (0.5, comma_ui::colors().border_primary) }))
+
+              let _ = bar.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl
+                .grow(view::Live::Is(1.0))
+                .shrink(view::Live::Is(1.0))
+                .min_width(view::Live::Is(Some(0.0)))
+                .words(
+                  view::Live::By(fn() { "已选 \{state.selected_thread_ids.get().length()} 封" }),
+                  look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_semibold, max_lines=1),
+                )
+                .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              })
+
+              let _ = comma_ui::button_node(
+                bar,
+                fn() { "已读" },
+                fn() { state.batch_set_read(true) },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=24.0,
+                words=comma_tokens::type_micro,
+              )
+              let _ = comma_ui::button_node(
+                bar,
+                fn() { "归档" },
+                fn() { state.archive_selected() },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=24.0,
+                words=comma_tokens::type_micro,
+              )
+              let _ = comma_ui::button_node(
+                bar,
+                fn() { "删除" },
+                fn() { state.trash_selected() },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Xs,
+                height=24.0,
+                words=comma_tokens::type_micro,
+              )
+              let _ = comma_ui::close_button_node(
+                bar,
+                fn() { "取消多选" },
+                fn() { state.clear_multi_selection() },
+                size=comma_ui::CloseSize::CloseSm,
+              )
+            })
+          })
+        }
+      },
+      at_once=true,
+      contents=true,
+    )
+
     // Search result summary note when actively searching
     panel.pick(
       fn() {
@@ -386,6 +463,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
                     .padding(view::Live::Is((0.0, 0.0, 0.0, thread_row_gap)))
                     thread_row(
                       container,
+                      layer,
                       state,
                       fn() { item_sig.get() },
                       is_row_selected,
@@ -532,10 +610,11 @@ fn list_empty_state(parent : view::View, state : MailUiState) -> Unit {
 }
 
 ///| Single Comma-styled 3-tier thread list row with avatar, clickable electric-blue unread dot,
-///| message count badge, star/attachment/invite icons, and colored provider source tag.
+///| multi-select, right-click context menu, hover quick actions, and colored provider source tag.
 #render_thread
 fn thread_row(
   parent : view::View,
+  layer : comma_ui::Layer,
   state : MailUiState,
   item : () -> mail_core::ThreadSummary,
   is_row_selected : (String) -> Bool,
@@ -544,8 +623,10 @@ fn thread_row(
   accounts_list : signals::Computed[Array[mail_core::Account]],
 ) -> Unit {
   let tid = signals::untracked(item).thread_id
-  let is_selected = fn() -> Bool { is_row_selected(tid) }
+  let is_checked = fn() -> Bool { state.is_thread_checked(tid) }
+  let is_selected = fn() -> Bool { is_row_selected(tid) || is_checked() }
   let is_unread = fn() -> Bool { state.is_thread_unread(item()) }
+  let cm = comma_ui::ContextMenu::new()
 
   let row_box = parent.box(fn(body : view::View) -> Unit {
     let _ = body
@@ -556,9 +637,14 @@ fn thread_row(
     .padding(view::Live::Is((10.0, 10.0, 12.0, 10.0)))
     .gap(view::Live::Is(10.0))
     .radius(view::Live::Is(comma_tokens::radius_xl))
+    .edge(view::Live::By(fn() {
+      if is_checked() { (1.0, comma_ui::colors().border_brand) } else { (0.0, 0L) }
+    }))
     .ground(view::Live::By(fn() {
       let c = comma_ui::colors()
-      if is_selected() {
+      if is_checked() {
+        if comma_ui::is_dark() { 0x1A2644FFL } else { 0xEEF4FFFFL }
+      } else if is_selected() {
         if comma_ui::is_dark() { c.bg_quaternary } else { 0xEFEFF1FFL }
       } else if body.pointed_in() {
         if comma_ui::is_dark() { c.bg_tertiary } else { c.bg_secondary }
@@ -656,7 +742,7 @@ fn thread_row(
             let t = item()
             "\{thread_who_label(t)} \{t.subject}"
           },
-          fn(_v : view::View) { state.select_thread(tid) },
+          fn(_v : view::View) { state.click_thread_row(tid, ui::mods_held()) },
           fn(who_btn : view::View, _b : headless::Button) -> Unit {
             let _ = who_btn
             .row(view::Live::Is(true))
@@ -722,20 +808,101 @@ fn thread_row(
 
             let _ = who_btn.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
 
-            let _ = who_btn.box(fn(ts : view::View) -> Unit {
-              let look = view::WordsLook::{
-                ..comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
-                tabular: Some(true),
-              }
-              let _ = ts
-              .shrink(view::Live::Is(0.0))
-              .words(
-                view::Live::By(fn() { format_list_time(item().latest_at_ms, (state.now_ms)(), (state.tz_offset_min)()) }),
-                look=look,
-              )
-              .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-            })
+            who_btn.show(
+              fn() {
+                let ww = ui::window_size_now().0
+                !(body.pointed_in() && (ww == 0.0 || ww >= 960.0))
+              },
+              at_once=true,
+              fn(ts_slot : view::View) -> Unit {
+                let _ = ts_slot.box(fn(ts : view::View) -> Unit {
+                  let look = view::WordsLook::{
+                    ..comma_ui::words_in(comma_tokens::type_micro, max_lines=1),
+                    tabular: Some(true),
+                  }
+                  let _ = ts
+                  .shrink(view::Live::Is(0.0))
+                  .words(
+                    view::Live::By(fn() { format_list_time(item().latest_at_ms, (state.now_ms)(), (state.tz_offset_min)()) }),
+                    look=look,
+                  )
+                  .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                })
+              },
+            )
           },
+        )
+
+        // Desktop hover quick actions (Star / Archive / Trash) on the right of Line 1
+        l1.pick(
+          fn() {
+            let ww = ui::window_size_now().0
+            body.pointed_in() && (ww == 0.0 || ww >= 960.0)
+          },
+          fn(act_slot : view::View, show_hover_acts : Bool) -> Unit {
+            if show_hover_acts {
+              let _ = act_slot.box(fn(acts : view::View) -> Unit {
+                let _ = acts
+                .row(view::Live::Is(true))
+                .shrink(view::Live::Is(0.0))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(2.0))
+
+                let _ = comma_ui::icon_button_control_node(
+                  acts,
+                  fn() { if item().starred { "取消标星" } else { "标星" } },
+                  fn(_v : view::View) { state.toggle_star_thread(tid, signals::untracked(item).starred) },
+                  width=22.0,
+                  height=20.0,
+                  radius=comma_tokens::radius_xs,
+                  fn(b : view::View, _btn : headless::Button) -> Unit {
+                    let _ = b.ground(view::Live::By(fn() {
+                      if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
+                    }))
+                    let starred = signals::untracked(item).starred
+                    let _ = comma_ui::icon_node(
+                      b,
+                      if starred { icon_star_filled } else { icon_star_outlined },
+                      13.0,
+                      fn() { if starred { 0xF79009FFL } else { comma_ui::colors().fg_tertiary } },
+                    )
+                  },
+                )
+
+                let _ = comma_ui::icon_button_control_node(
+                  acts,
+                  fn() { if item().folder == .Archive { "移回收件箱" } else { "归档" } },
+                  fn(_v : view::View) { state.archive_thread(tid) },
+                  width=22.0,
+                  height=20.0,
+                  radius=comma_tokens::radius_xs,
+                  fn(b : view::View, _btn : headless::Button) -> Unit {
+                    let _ = b.ground(view::Live::By(fn() {
+                      if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
+                    }))
+                    let _ = comma_ui::icon_node(b, comma_icons::outlined_archive_1, 13.0, fn() { comma_ui::colors().fg_tertiary })
+                  },
+                )
+
+                let _ = comma_ui::icon_button_control_node(
+                  acts,
+                  fn() { "移至回收站" },
+                  fn(_v : view::View) { state.trash_thread(tid) },
+                  width=22.0,
+                  height=20.0,
+                  radius=comma_tokens::radius_xs,
+                  fn(b : view::View, _btn : headless::Button) -> Unit {
+                    let _ = b.ground(view::Live::By(fn() {
+                      if b.pointed() { comma_ui::colors().bg_quaternary } else { 0L }
+                    }))
+                    let _ = comma_ui::icon_node(b, comma_icons::outlined_trash_can, 13.0, fn() { comma_ui::colors().fg_tertiary })
+                  },
+                )
+              })
+            }
+          },
+          at_once=true,
+          contents=true,
         )
       })
 
@@ -744,7 +911,7 @@ fn thread_row(
         let _ = lower
         .fills_across(view::Live::Is(true))
         .gap(view::Live::Is(2.0))
-        .on_press(fn() { state.select_thread(tid) })
+        .on_press(fn() { state.click_thread_row(tid, ui::mods_held()) })
         .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
 
         // Line 2: Subject + right-aligned star & attachment/invite icons
@@ -898,6 +1065,137 @@ fn thread_row(
     })
     let _ = content_col
   })
+
+  let _ = comma_ui::context_menu_on(row_box, cm)
+  comma_ui::context_menu_node(
+    layer,
+    row_box,
+    cm,
+    fn() {
+      let t = signals::untracked(item)
+      let unread = state.is_thread_unread(t)
+      let multi = state.selected_thread_ids.untracked()
+      let in_multi = multi.length() > 1 && multi.contains(tid)
+      let entries : Array[comma_ui::ContextEntry] = []
+      if !in_multi {
+        entries.push(
+          comma_ui::context_row(
+            comma_ui::menu_item(
+              "回复",
+              fn() {
+                state.select_thread(tid)
+                state.open_reply(reply_all=false)
+              },
+              icon=icon_reply,
+              shortcut="R",
+            ),
+          ),
+        )
+        entries.push(
+          comma_ui::context_row(
+            comma_ui::menu_item(
+              "全部回复",
+              fn() {
+                state.select_thread(tid)
+                state.open_reply(reply_all=true)
+              },
+              shortcut="A",
+            ),
+          ),
+        )
+        entries.push(
+          comma_ui::context_row(
+            comma_ui::menu_item(
+              "转发",
+              fn() {
+                state.select_thread(tid)
+                state.open_forward()
+              },
+              icon=comma_icons::outlined_arrow_right,
+              shortcut="F",
+            ),
+          ),
+        )
+      }
+      entries.push(
+        comma_ui::context_row(
+          comma_ui::menu_item(
+            if unread { "标为已读" } else { "标为未读" },
+            fn() {
+              if in_multi {
+                state.batch_set_read(unread)
+              } else {
+                state.toggle_read_thread(tid, unread)
+              }
+            },
+            icon=if unread { icon_mail_open } else { comma_icons::outlined_email_2_unread },
+            shortcut="U",
+            divided=!in_multi,
+          ),
+        ),
+      )
+      if !in_multi {
+        entries.push(
+          comma_ui::context_row(
+            comma_ui::menu_item(
+              if t.starred { "取消标星" } else { "标星" },
+              fn() { state.toggle_star_thread(tid, t.starred) },
+              icon=if t.starred { icon_star_filled } else { icon_star_outlined },
+              shortcut="S",
+            ),
+          ),
+        )
+      }
+      entries.push(
+        comma_ui::context_row(
+          comma_ui::menu_item(
+            if t.folder == .Archive { "移回收件箱" } else { "归档" },
+            fn() { state.archive_thread(tid) },
+            icon=comma_icons::outlined_archive_1,
+            shortcut="E",
+            divided=true,
+          ),
+        ),
+      )
+      entries.push(
+        comma_ui::context_row(
+          comma_ui::menu_item(
+            if t.folder == .Spam { "非垃圾邮件" } else { "标为垃圾邮件" },
+            fn() { state.spam_thread(tid, t.folder != .Spam) },
+            icon=comma_icons::outlined_exclamation_triangle,
+            shortcut="!",
+          ),
+        ),
+      )
+      entries.push(
+        comma_ui::context_row(
+          comma_ui::menu_item(
+            "移至回收站",
+            fn() { state.trash_thread(tid) },
+            icon=comma_icons::outlined_trash_can,
+            shortcut="#",
+            danger=true,
+          ),
+        ),
+      )
+      if !in_multi && !t.participants.is_empty() {
+        let sender_email = t.participants[t.participants.length() - 1].email
+        if sender_email.trim() != "" {
+          entries.push(
+            comma_ui::context_row(
+              comma_ui::menu_item(
+                "复制发件人邮箱",
+                fn() { state.copy_email_address(sender_email) },
+                divided=true,
+              ),
+            ),
+          )
+        }
+      }
+      entries
+    },
+    label="邮件操作菜单",
+  )
 
   row_box.reacts(
     is_selected,
