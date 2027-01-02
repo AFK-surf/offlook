@@ -45,7 +45,7 @@ fn settings_menu_rows(state : MailUiState) -> Array[comma_ui::MenuRow] {
     comma_ui::menu_item(
       "接入 Agent…",
       fn() { show_agent_dialog(state) },
-      leading=iv_menu_lead(invar_icons::sparkles()),
+      leading=iv_menu_lead(invar_icons::terminal()),
       divided=true,
     ),
     comma_ui::menu_item(
@@ -165,8 +165,8 @@ pub fn sidebar_pane(
         .words(
           view::Live::Is("Offlook"),
           look=comma_ui::words_in(
-            comma_tokens::TypeRole::{ size: 17.0, line: 22.0, tracking: -0.02 },
-            weight=comma_tokens::weight_semibold,
+            comma_tokens::TypeRole::{ size: 16.0, line: 22.0, tracking: -0.015 },
+            weight=comma_tokens::weight_medium,
             max_lines=1,
           ),
         )
@@ -239,18 +239,67 @@ pub fn sidebar_pane(
       })
     })
 
-    // Primary electric-blue Compose button (`#205BFF`) with animated writing pen
-    let _ = iv_button_node(
+    // High-contrast neutral-ink primary Compose CTA (95/5 neutral gray budget, zero loud blue block)
+    let _ = headless::button(
       side,
       fn() { "写邮件" },
-      fn() { state.open_compose() },
-      invar_icons::compose(),
-      hierarchy=comma_ui::Hierarchy::Primary,
-      size=comma_ui::Size::Sm,
-      full_width=true,
-      height=38.0,
-      icon_side=16.0,
-      corner=comma_tokens::radius_md,
+      fn(_v : view::View) { state.open_compose() },
+      fn(btn : view::View, b : headless::Button) -> Unit {
+        let hot_mix = lazy_hover_mix(btn, fn() { btn.pointed() || btn.focus_shown() || b.pressed() })
+        comma_ui::press_scale(btn, 0.98)
+        let _ = btn
+        .fills_across(view::Live::Is(true))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .height(view::Live::Is(Some(34.0)))
+        .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        .gap(view::Live::Is(8.0))
+        .shrink(view::Live::Is(0.0))
+        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+        comma_ui::face(
+          btn,
+          fn() { comma_tokens::radius_md },
+          fn() {
+            if comma_ui::is_dark() {
+              comma_ui::mix(0xE2E4E9FFL, hot_mix(), 0xF4F5F7FFL)
+            } else {
+              comma_ui::mix(0x2E3036FFL, hot_mix(), 0x1A1B1EFFL)
+            }
+          },
+          edge=fn() {
+            (
+              comma_tokens::border_width_default,
+              if comma_ui::is_dark() { 0xFFFFFF22L } else { 0x0000001FL },
+            )
+          },
+          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+        )
+        let cta_ink = fn() -> Int64 {
+          if comma_ui::is_dark() { 0x111214FFL } else { 0xFFFFFFFFL }
+        }
+        let _ = iv_icon_node(
+          btn,
+          invar_icons::compose(),
+          15.0,
+          cta_ink,
+          hover=fn() { btn.pointed() || btn.focus_shown() },
+          press=fn() { b.pressed() },
+        )
+        let _ = btn.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl
+          .words(
+            view::Live::Is("写邮件"),
+            look=comma_ui::words_in(
+              comma_tokens::type_small,
+              weight=comma_tokens::weight_medium,
+              max_lines=1,
+            ),
+          )
+          .ink(view::Live::By(cta_ink))
+        })
+        comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+      },
     )
 
     // Scrollable middle navigation region (folders + accounts) so 600pt-tall windows never squeeze footer
@@ -271,7 +320,6 @@ pub fn sidebar_pane(
             fn() { !state.effective_starred_only() && state.effective_folder() == .Inbox },
             fn() { state.select_folder(.Inbox) },
             count=fn() { folder_unread_count(state.snapshot.get(), .Inbox) },
-            brand_badge=true,
           )
 
           // 已加星
@@ -282,7 +330,6 @@ pub fn sidebar_pane(
             fn() { state.effective_starred_only() },
             fn() { state.select_starred() },
             count=fn() { starred_thread_count(state.snapshot.get()) },
-            brand_badge=false,
           )
 
           // 草稿
@@ -520,7 +567,6 @@ fn sidebar_folder_row(
   active : () -> Bool,
   on_press : () -> Unit,
   count~ : () -> Int = fn() { 0 },
-  brand_badge~ : Bool = false,
   active_icon? : invar_icons::Icon,
 ) -> Unit {
   let solid_icon = match active_icon {
@@ -599,37 +645,23 @@ fn sidebar_folder_row(
       })
 
       row.show(fn() { count() > 0 }, at_once=true, fn(slot : view::View) -> Unit {
-        let _ = slot.box(fn(pill : view::View) -> Unit {
-          let _ = pill
-          .min_width(view::Live::Is(Some(20.0)))
-          .height(view::Live::Is(Some(20.0)))
-          .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
-          .radius(view::Live::Is(10.0))
+        let _ = slot.box(fn(n : view::View) -> Unit {
+          let look = view::WordsLook::{
+            ..comma_ui::words_in(
+              comma_tokens::type_micro,
+              weight=comma_tokens::weight_medium,
+              max_lines=1,
+            ),
+            tabular: Some(true),
+          }
+          let _ = n
           .shrink(view::Live::Is(0.0))
-          .center()
-          .ground(view::Live::By(fn() {
-            if brand_badge {
-              if comma_ui::is_dark() { 0x1B3166FFL } else { 0xE0EBFFFFL }
-            } else {
-              if comma_ui::is_dark() { 0x2A2D33FFL } else { 0xE7E8EBFFL }
-            }
+          .padding(view::Live::Is((4.0, 0.0, 2.0, 0.0)))
+          .words(view::Live::By(fn() { "\{count()}" }), look=look)
+          .ink(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if active() { c.text_primary } else { c.text_tertiary }
           }))
-          let _ = pill.box(fn(n : view::View) -> Unit {
-            let look = view::WordsLook::{
-              ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1),
-              tabular: Some(true),
-            }
-            let _ = n
-            .words(view::Live::By(fn() { "\{count()}" }), look=look)
-            .ink(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if brand_badge {
-                if comma_ui::is_dark() { 0xA3C4FFFFL } else { 0x1644CCFFL }
-              } else {
-                c.text_secondary
-              }
-            }))
-          })
         })
       })
 
@@ -733,26 +765,19 @@ fn sidebar_account_row(
             let err_label = if badge_val == -2 { "需重新授权" } else { "同步遇到问题" }
             let _ = comma_ui::indicator_node(slot, comma_ui::Signal::Bad, label=err_label, size=1)
           } else if badge_val > 0 {
-            let _ = slot.box(fn(pill : view::View) -> Unit {
-              let _ = pill
-              .min_width(view::Live::Is(Some(20.0)))
-              .height(view::Live::Is(Some(20.0)))
-              .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
-              .radius(view::Live::Is(10.0))
+            let _ = slot.box(fn(n : view::View) -> Unit {
+              let look = view::WordsLook::{
+                ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_medium, max_lines=1),
+                tabular: Some(true),
+              }
+              let _ = n
               .shrink(view::Live::Is(0.0))
-              .center()
-              .ground(view::Live::By(fn() {
-                if comma_ui::is_dark() { 0x2A2D33FFL } else { 0xE7E8EBFFL }
+              .padding(view::Live::Is((4.0, 0.0, 2.0, 0.0)))
+              .words(view::Live::By(fn() { "\{badge_val}" }), look=look)
+              .ink(view::Live::By(fn() {
+                let c = comma_ui::colors()
+                if is_active() { c.text_primary } else { c.text_tertiary }
               }))
-              let _ = pill.box(fn(n : view::View) -> Unit {
-                let look = view::WordsLook::{
-                  ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_medium, max_lines=1),
-                  tabular: Some(true),
-                }
-                let _ = n
-                .words(view::Live::By(fn() { "\{badge_val}" }), look=look)
-                .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
-              })
             })
           }
         },

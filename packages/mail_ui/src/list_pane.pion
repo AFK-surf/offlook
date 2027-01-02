@@ -25,9 +25,9 @@ let list_panel_w_narrow : Double = 264.0
 let list_panel_w_tight : Double = 228.0
 
 ///| Single-source fixed row geometry shared by `thread_row`, O(1) windowing, and `scroll_index_into_view`.
-let thread_row_height : Double = 84.0
+let thread_row_height : Double = 76.0
 let thread_row_gap : Double = 2.0
-let thread_row_stride : Double = 86.0
+let thread_row_stride : Double = 78.0
 
 ///| Picks the primary avatar display name for a thread (latest non-self participant, falling back to last participant).
 fn thread_avatar_name(t : mail_core::ThreadSummary) -> String {
@@ -90,23 +90,26 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       at_start=false,
     )
 
-    // Top search bar row (+ sidebar expand button when sidebar is collapsed or window is narrow)
+    // Top search bar row: exact 48pt height matching `read_top_bar` so the 0.5pt hairline aligns across panes
     let _ = panel.box(fn(search_wrap : view::View) -> Unit {
       let sidebar_hidden = fn() -> Bool { is_narrow_window() || state.sidebar_collapsed.get() }
       let _ = search_wrap
       .row(view::Live::Is(true))
       .fills_across(view::Live::Is(true))
       .shrink(view::Live::Is(0.0))
+      .height(view::Live::By(fn() {
+        if sidebar_hidden() && ui::window_keys_left_now() && !ui::full_screen() { Some(70.0) } else { Some(48.0) }
+      }))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .key_context("MailSearch")
       .gap(view::Live::Is(8.0))
       .moves_window(view::Live::Is(true))
       .padding(view::Live::By(fn() {
-        let top = if sidebar_hidden() && ui::window_keys_left_now() && !ui::full_screen() { 34.0 } else { 8.0 }
+        let top = if sidebar_hidden() && ui::window_keys_left_now() && !ui::full_screen() { 30.0 } else { 8.0 }
         if is_narrow_window() {
-          (10.0, top, 10.0, 6.0)
+          (10.0, top, 10.0, 8.0)
         } else {
-          (12.0, top, 12.0, 6.0)
+          (12.0, top, 12.0, 8.0)
         }
       }))
 
@@ -131,7 +134,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
             hierarchy=comma_ui::Hierarchy::TertiaryGray,
             size=comma_ui::Size::Xs,
             icon_only=true,
-            height=34.0,
+            height=32.0,
             icon_side=16.0,
             corner=comma_tokens::radius_md,
           )
@@ -157,7 +160,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
           let _ = frame
           .row(view::Live::Is(true))
           .fills_across(view::Live::Is(true))
-          .height(view::Live::Is(Some(36.0)))
+          .height(view::Live::Is(Some(32.0)))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .padding(view::Live::Is((10.0, 0.0, 28.0, 0.0)))
           .gap(view::Live::Is(8.0))
@@ -239,6 +242,9 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       at_start=false,
     )
 
+    // 0.5pt hairline divider aligned horizontally with `read_top_bar` bottom hairline
+    let _ = comma_ui::divider_node(panel)
+
     // Filter row: Segmented ("全部 / 未读") + "全部标为已读" button (strictly tracks visible unread count)
     let _ = panel.box(fn(filter_row : view::View) -> Unit {
       let _ = filter_row
@@ -248,9 +254,9 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::By(fn() {
         if is_narrow_window() {
-          (10.0, 2.0, 10.0, 8.0)
+          (10.0, 8.0, 10.0, 4.0)
         } else {
-          (14.0, 2.0, 14.0, 10.0)
+          (12.0, 8.0, 12.0, 4.0)
         }
       }))
       .gap(view::Live::Is(6.0))
@@ -344,7 +350,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
                   let shown_n = if n > 1 { n } else { last_multi_count.v }
                   "已选 \{shown_n} 封"
                 }),
-                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_semibold, max_lines=1),
+                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1),
               )
               .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
             })
@@ -413,9 +419,6 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       contents=true,
     )
 
-    // 0.5pt hairline divider under list header
-    let _ = comma_ui::divider_node(panel)
-
     // O(1) windowed scrollable thread list (mounts only visible rows + 2-row overscan buffer)
     let visible_list = signals::broadcast_computed(fn(_) { state.visible_threads() })
     let _ = comma_ui::scroll_area_node(
@@ -423,7 +426,7 @@ pub fn list_pane(parent : view::View, layer : comma_ui::Layer, state : MailUiSta
       fn(list : view::View) -> Unit {
         let _ = list
         .fills_across(view::Live::Is(true))
-        .padding(view::Live::Is((8.0, 8.0, 8.0, 12.0)))
+        .padding(view::Live::Is((8.0, 4.0, 8.0, 12.0)))
 
         let is_row_selected = list.selected(fn() { state.effective_selected_tid() })
         let show_all_accounts = signals::broadcast_computed(fn(_) { state.effective_account_id() is None })
@@ -679,9 +682,9 @@ fn thread_row(
     .height(view::Live::Is(Some(thread_row_height)))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Start)))
-    .padding(view::Live::Is((10.0, 10.0, 12.0, 10.0)))
+    .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
     .gap(view::Live::Is(10.0))
-    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .radius(view::Live::Is(comma_tokens::radius_md))
     .edge(view::Live::By(fn() {
       if is_checked() { (1.0, comma_ui::colors().border_brand) } else { (0.0, 0L) }
     }))
@@ -697,13 +700,13 @@ fn thread_row(
       }
     }))
 
-    // Left 32x32 circular sender avatar (Comma AvatarSm)
+    // Left 28x28 circular sender avatar top-aligned to first line of text
     let _ = body.box(fn(av_wrap : view::View) -> Unit {
-      let _ = av_wrap.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+      let _ = av_wrap.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
       let _ = comma_ui::avatar_node(
         av_wrap,
         fn() { thread_avatar_name(item()) },
-        size=comma_ui::AvatarSize::AvatarSm,
+        size=comma_ui::AvatarSize::AvatarXs,
         ground=fn() {
           let c = comma_ui::colors()
           if is_selected() {
@@ -723,14 +726,14 @@ fn thread_row(
       .grow(view::Live::Is(1.0))
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
-      .gap(view::Live::Is(2.0))
+      .gap(view::Live::Is(1.0))
 
-      // Line 1: [clickable unread dot] + Sender(s) + [count pill] + right-aligned timestamp
+      // Line 1: [clickable unread dot] + Sender(s) + [count pill] + baseline-aligned timestamp
       let _ = col.box(fn(l1 : view::View) -> Unit {
         let _ = l1
         .row(view::Live::Is(true))
         .fills_across(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
         .gap(view::Live::Is(6.0))
 
         // Interactive unread dot (shown ONLY for unread threads; never mounts a hover hollow ring on read rows)
@@ -774,7 +777,7 @@ fn thread_row(
             .grow(view::Live::Is(1.0))
             .shrink(view::Live::Is(1.0))
             .min_width(view::Live::Is(Some(0.0)))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
             .gap(view::Live::Is(6.0))
             .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
 
@@ -786,12 +789,15 @@ fn thread_row(
                 view::Live::By(fn() { thread_who_label(item()) }),
                 look=comma_ui::words_in(
                   comma_tokens::type_small,
-                  weight=comma_tokens::weight_semibold,
+                  weight=comma_tokens::weight_medium,
                   max_lines=1,
                 ),
               )
               .allow_ellipsis(view::Live::Is(true))
-              .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              .ink(view::Live::By(fn() {
+                let c = comma_ui::colors()
+                if is_unread() || is_selected() { c.text_primary } else { c.text_secondary }
+              }))
             })
 
             // Thread message count pill (e.g. `3`, `2`)
@@ -847,6 +853,7 @@ fn thread_row(
                   }
                   let _ = ts
                   .shrink(view::Live::Is(0.0))
+                  .padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
                   .words(
                     view::Live::By(fn() { format_list_time(item().latest_at_ms, (state.now_ms)(), (state.tz_offset_min)()) }),
                     look=look,
