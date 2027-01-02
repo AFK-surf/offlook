@@ -30,6 +30,7 @@ pub enum WorkerResp {
   AddConnected(Int, String)
   AddFailed(Int, String)
   CidReady(String, String, String, String, ImmBytes)
+  CidFailed(String, String, String)
   RemoteImgReady(String, String, ImmBytes)
   RemoteImgFailed(String)
   ClearAccountCid(String)

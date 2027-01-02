@@ -30,6 +30,37 @@ fn site_error(status : Int, msg : String) -> SiteResponse {
   SiteResponse::{ status, content_type: "text/plain; charset=utf-8", body: msg.to_bytes() }
 }
 
+///| Validates a fetched image's MIME type and wraps it into a `SiteResponse` (`200` or `415`).
+pub fn validate_image_response(ctype : String, bytes : Bytes) -> SiteResponse {
+  let safe_ct = ctype.trim()
+  if !is_allowed_image_mime(safe_ct) {
+    site_error(415, "unsupported image mime type")
+  } else {
+    SiteResponse::{ status: 200, content_type: safe_ct, body: bytes }
+  }
+}
+
+///| Completes an active `ui::SiteReply` handle (immediate or deferred async) unless the page already let it go.
+pub fn complete_site_reply(reply : ui::SiteReply, resp : SiteResponse) -> Unit {
+  if reply.gone() {
+    return
+  }
+  let is_img = resp.status == 200 && resp.content_type.starts_with("image/")
+  let headers : Array[(String, String)] = [
+    ("Content-Type", resp.content_type),
+    ("Cache-Control", if is_img { "private, max-age=3600" } else { "no-store" }),
+    ("X-Content-Type-Options", "nosniff"),
+  ]
+  if resp.content_type.starts_with("text/html") {
+    headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
+  }
+  reply.head(resp.status, headers)
+  if resp.body.length() > 0 {
+    reply.chunk(resp.body)
+  }
+  reply.end()
+}
+
 ///| Strict raster `image/*` MIME whitelist for `/cid/` and `/rimg/` (blocks `image/svg+xml` XSS).
 pub fn is_allowed_image_mime(raw_ct : String) -> Bool {
   let base = match strs::split_once(raw_ct, ";") {
@@ -288,10 +319,9 @@ fn mount_email_site_host(
   on_open_link : (String) -> Unit,
   fill_viewport : Bool,
   is_dark_fn : () -> Bool,
-  media_rev_fn : () -> Int,
-  load_cid : (String, String, String) -> Option[(String, Bytes)],
+  serve_cid : (String, String, String, ui::SiteReply) -> Unit,
   register_rimg : (String) -> String,
-  load_rimg : (String) -> Option[(String, Bytes)],
+  serve_rimg : (String, ui::SiteReply) -> Unit,
 ) -> Unit {
   parent.pick(
     fn() {
@@ -306,31 +336,55 @@ fn mount_email_site_host(
         return
       }
       let serve = fn(req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+        let raw_path = req.path
+        if raw_path.length() == 0 || raw_path.length() > 512 {
+          complete_site_reply(reply, site_error(400, "invalid request path length"))
+          return
+        }
+        let path = strip_path_query(raw_path)
+        if path.contains("..") || path.contains("\\") {
+          complete_site_reply(reply, site_error(400, "path traversal rejected"))
+          return
+        }
         let msg = signals::untracked(msg_fn)
         let allow_img = signals::untracked(images_allowed)
         let dark = signals::untracked(is_dark_fn)
-        let resp = serve_email_site_request(
-          req.path,
-          msg,
-          allow_img,
-          dark,
-          load_cid,
-          register_rimg=register_rimg,
-          load_rimg=load_rimg,
-        )
-        let headers : Array[(String, String)] = [
-          ("Content-Type", resp.content_type),
-          ("Cache-Control", "no-store"),
-          ("X-Content-Type-Options", "nosniff"),
-        ]
-        if resp.content_type.starts_with("text/html") {
-          headers.push(("Content-Security-Policy", EMAIL_SITE_CSP))
+        if path == "/" || path == "/index.html" {
+          let resp = serve_email_site_request(
+            raw_path,
+            msg,
+            allow_img,
+            dark,
+            fn(_, _, _) { None },
+            register_rimg=register_rimg,
+          )
+          complete_site_reply(reply, resp)
+          return
         }
-        reply.head(resp.status, headers)
-        if resp.body.length() > 0 {
-          reply.chunk(resp.body)
+        if path.starts_with("/cid/") {
+          let encoded = path.slice(5, path.length())
+          let decoded = url::percent_decode_str(encoded)
+          if !validate_cid_segment(decoded) {
+            complete_site_reply(reply, site_error(400, "invalid cid segment"))
+            return
+          }
+          serve_cid(msg.account_id, msg.id, decoded, reply)
+          return
         }
-        reply.end()
+        if path.starts_with("/rimg/") {
+          let token = path.slice(6, path.length())
+          if !validate_cid_segment(token) {
+            complete_site_reply(reply, site_error(400, "invalid rimg token"))
+            return
+          }
+          if !allow_img {
+            complete_site_reply(reply, site_error(403, "remote images disabled"))
+            return
+          }
+          serve_rimg(token, reply)
+          return
+        }
+        complete_site_reply(reply, site_error(404, "not found"))
       }
       let leave = fn(href : String) -> Unit {
         if is_allowed_external_url(href) {
@@ -359,17 +413,18 @@ fn mount_email_site_host(
         }))
       }
 
+      // Reload ONLY when the message itself, remote-image permission, or theme changes —
+      // NEVER when individual `/cid/` or `/rimg/` images finish streaming!
       slot.reacts(
         fn() {
           let m = msg_fn()
           let img = images_allowed()
           let dark = is_dark_fn()
-          let rev = media_rev_fn()
           let hlen = match m.body_html {
             Some(h) => h.length()
             None => 0
           }
-          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string() + "|" + rev.to_string()
+          m.id + "|" + img.to_string() + "|" + dark.to_string() + "|" + hlen.to_string()
         },
         fn(_key : String) -> Unit {
           nv.set_background(if signals::untracked(is_dark_fn) { 0x18191BFFL } else { 0xFFFFFFFFL })
@@ -384,14 +439,13 @@ fn mount_email_site_host(
 }
 
 ///| Builds the production `mail_ui::MessageBodySlot` backed by Invar `ui::NativeView::site` for HTML
-///| messages (including single-scroll Flex fill mode with zero outer `ScrollArea`) and pure GPU
-///| `mail_ui::default_message_body` for plain-text messages.
+///| messages (streaming `/cid/` and `/rimg/` via deferred `ui::SiteReply` with zero WebView reloads)
+///| and pure GPU `mail_ui::default_message_body` for plain-text messages.
 pub fn offlook_html_body_slot(
   is_dark_fn : () -> Bool,
-  media_rev_fn : () -> Int,
-  load_cid : (String, String, String) -> Option[(String, Bytes)],
+  serve_cid : (String, String, String, ui::SiteReply) -> Unit,
   register_rimg : (String) -> String,
-  load_rimg : (String) -> Option[(String, Bytes)],
+  serve_rimg : (String, ui::SiteReply) -> Unit,
 ) -> mail_ui::MessageBodySlot {
   mail_ui::MessageBodySlot::new(
     fn(
@@ -407,10 +461,9 @@ pub fn offlook_html_body_slot(
         on_open_link,
         false,
         is_dark_fn,
-        media_rev_fn,
-        load_cid,
+        serve_cid,
         register_rimg,
-        load_rimg,
+        serve_rimg,
       )
     },
     render_fill=fn(
@@ -426,10 +479,9 @@ pub fn offlook_html_body_slot(
         on_open_link,
         true,
         is_dark_fn,
-        media_rev_fn,
-        load_cid,
+        serve_cid,
         register_rimg,
-        load_rimg,
+        serve_rimg,
       )
     },
   )

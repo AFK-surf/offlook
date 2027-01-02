@@ -1395,6 +1395,35 @@ test "R2 remote image /rimg/ proxy fetches raster image over loopback and reject
       if rimg_resp.status != 200 || rimg_resp.body != png_bytes {
         return Err("expected /rimg/<token> to return 200 + PNG bytes")
       }
+      let ok_v = validate_image_response(ct, fetched)
+      if ok_v.status != 200 || ok_v.body != png_bytes {
+        return Err("expected validate_image_response 200 for image/png")
+      }
+      if validate_image_response("image/svg+xml", "<svg/>".to_bytes()).status != 415 {
+        return Err("expected validate_image_response 415 for image/svg+xml")
+      }
+      if validate_image_response("text/html", "<html>".to_bytes()).status != 415 {
+        return Err("expected validate_image_response 415 for text/html")
+      }
+      // Verify 45-image digest email deduplicates tokens cleanly without losing a single `<img src>`
+      let digest_sb = StringBuilder::with_capacity(4096)
+      digest_sb.write_string("<div>")
+      let mut idx = 0
+      while idx < 45 {
+        let slot_id = idx % 15
+        digest_sb.write_string("<img src=\"" + base + "/digest-" + slot_id.to_string() + ".png\" alt=\"d\">")
+        idx = idx + 1
+      }
+      digest_sb.write_string("</div>")
+      let seen_digest : Map[String, String] = Map::new()
+      let rewritten_digest = rewrite_remote_images_to_proxy(digest_sb.to_string(), fn(u : String) -> String {
+        let t = rimg_token_for_url(u)
+        seen_digest.set(t, u)
+        t
+      })
+      if seen_digest.length() != 15 || strs::index_of_from(rewritten_digest, "http://", 0) >= 0 {
+        return Err("expected 45-image digest to deduplicate into 15 /rimg/ tokens with zero raw http URLs left")
+      }
       // Reject non-image HTML and SVG XSS
       match fetch_remote_image(base + "/not-image", tls) {
         Ok(_) => return Err("text/html must be rejected by fetch_remote_image")
